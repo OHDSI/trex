@@ -15,6 +15,7 @@ import jakarta.persistence.EntityManagerFactory;
 import jakarta.servlet.http.HttpServlet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -55,7 +56,10 @@ public class TrexSQLAutoConfiguration {
     @Bean
     public ServletRegistrationBean<HttpServlet> trexServlet(
             Environment env, ApplicationContext ctx) throws Exception {
-        String cachePath = env.getProperty("trexsql.cache-path", "./data/cache");
+        // Resolved once at startup: plugins sharing this process may change the
+        // working directory later, which would redirect a relative path.
+        String cachePath = Paths.get(env.getProperty("trexsql.cache-path", "./data/cache"))
+                .toAbsolutePath().normalize().toString();
         String extensionsPath = env.getProperty("trexsql.extensions-path", "");
 
         Map<String, Object> config = new HashMap<>();
