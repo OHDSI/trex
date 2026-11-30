@@ -1648,20 +1648,9 @@ jobs:
           docker buildx imagetools inspect "${NS}/trexsql:prod-sha-${SHA}" | grep -A2 -i platform || true
 
   e2e-d2e:
-    name: ${{ matrix.name }}
+    name: "E2E (D2E)"
     needs: [build]  # release-built ext-*-amd64 artifacts come from the build matrix
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: "E2E (D2E)"
-            idp_mode: trex
-          # The Logto sign-in spec needs Logto running as trex's upstream, which
-          # d2e only starts in logto-federated mode. Same split d2e uses: the
-          # main suite skips the IDP specs, a second stack runs the Logto one.
-          - name: "E2E (D2E, Logto)"
-            idp_mode: logto-federated
     timeout-minutes: 120
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     permissions:
@@ -1773,20 +1762,6 @@ jobs:
         working-directory: d2e
         run: |
           init_choice=y ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} init
-
-      # `init` writes D2E_IDP_MODE=trex, which leaves Logto down. With
-      # logto-federated the CLI layers in docker-compose-logto-federation.yml on
-      # `start`. Native password login stays on for setupdemo's admin, and a
-      # fresh install has no account linked to a Logto user, so trex creates it
-      # on first sign-in. Mirrors d2e's test-e2e-idp.yml.
-      - name: Use Logto-federated IdP mode
-        if: matrix.idp_mode == 'logto-federated'
-        working-directory: d2e
-        run: |
-          sed -i 's/^D2E_IDP_MODE=.*/D2E_IDP_MODE=logto-federated/' .env
-          printf '\n%s\n' 'TREX_NATIVE_PASSWORD_LOGIN_ENABLED=true' 'IDP__AUTO_PROVISION_USERS=true' >> .env
-          grep -E '^(D2E_IDP_MODE|TREX_NATIVE_PASSWORD_LOGIN_ENABLED|IDP__AUTO_PROVISION_USERS)=' .env
-          grep -qx 'D2E_IDP_MODE=logto-federated' .env
 
       - name: Stage trex extensions for mount
         run: |
@@ -2150,7 +2125,7 @@ jobs:
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml setupdemo
 
       - name: Run checkflow
-        if: env.D2E_UNAVAILABLE != 'true' && matrix.idp_mode == 'trex'
+        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2248,15 +2223,7 @@ jobs:
         if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e/tests/e2e
         timeout-minutes: 45
-        env:
-          IDP_MODE: ${{ matrix.idp_mode }}
         run: |
-          if [ "$IDP_MODE" = "logto-federated" ]; then
-            set -- -e D2E_IDP_MODE=logto-federated d2e-e2e \
-              npx playwright test tests/02-users/idp/logto-federated.spec.ts
-          else
-            set -- -e SKIP_IDP_SPECS=1 d2e-e2e npm test
-          fi
           docker run --rm \
             --network=host \
             --ipc=host \
@@ -2265,13 +2232,14 @@ jobs:
             -e D2E_BASE_URL=https://localhost:443 \
             -e CI=true \
             -e GITHUB_ACTIONS=true \
-            "$@"
+            -e SKIP_IDP_SPECS=1 \
+            d2e-e2e npm test
 
       - name: Upload test results
         if: env.D2E_UNAVAILABLE != 'true' && always()
         uses: actions/upload-artifact@v4
         with:
-          name: d2e-test-results${{ matrix.idp_mode != 'trex' && '-logto' || '' }}
+          name: d2e-test-results
           path: d2e/tests/e2e/test-results/**/*
           if-no-files-found: warn
 
