@@ -1133,8 +1133,16 @@ jobs:
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
+      # native-image peaks at ~14.3 GB RSS on a 15.3 GB runner. Uncapped, that
+      # pushes the runner agent itself into swap until it stops answering and
+      # the job dies as "lost communication with the server". Capping the
+      # builder makes the build swap its own pages instead.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            memory=13g
+            memory-swap=28g
       # Registry-backed layer cache. Without it this job re-downloaded the pinned
       # 500 MB GraalVM tarball, re-resolved all of Maven (the Dockerfile's
       # --mount=type=cache,target=/root/.m2 dies with the builder) and re-ran
