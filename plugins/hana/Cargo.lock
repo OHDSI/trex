@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "duckdb-loadable-macros"
 version = "1.20000.1"
-source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.2#5be98042c16bf5746c8b986c404de21739f0b2c1"
+source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.3#1df832e1149a2e63b1f7808df1da21643772a891"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -243,7 +243,7 @@ dependencies = [
 [[package]]
 name = "duckdb-neo"
 version = "0.20000.1"
-source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.2#5be98042c16bf5746c8b986c404de21739f0b2c1"
+source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.3#1df832e1149a2e63b1f7808df1da21643772a891"
 dependencies = [
  "duckdb-loadable-macros",
  "libduckdb-sys",
@@ -595,7 +595,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 [[package]]
 name = "libduckdb-sys"
 version = "1.20000.1"
-source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.2#5be98042c16bf5746c8b986c404de21739f0b2c1"
+source = "git+https://github.com/p-hoffmann/trexsql-rs?tag=v2.0.0-trex.3#1df832e1149a2e63b1f7808df1da21643772a891"
 dependencies = [
  "flate2",
  "prettyplease",
