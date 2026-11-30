@@ -116,7 +116,30 @@ echo "[webapi-native] building native shared library"
 # aborts before the multi-hour native-image step rather than after it. This is
 # the only Maven invocation for this module in CI, so it is the only place the
 # unit tests can run automatically.
-( cd "$WRAPPER_DIR" && mvn -B -DskipTests=false -Dtrexsql.version="$TREXSQL_VERSION" -Dwebapi.version="$WEBAPI_VERSION" package )
+#
+# native-image's points-to analysis has a race in its heap scanner: registering
+# a reflective field as unsafe-accessed can read the field's slot before the
+# type's layout is assigned, and the build dies seconds into [2/8] with
+#   Fatal error: java.lang.ArrayIndexOutOfBoundsException: Index -1 ...
+#     at com.oracle.graal.pointsto.heap.TypeData.getFieldValue
+# Same sources and same GraalVM pass on the next run, so retry on exactly that
+# signature. Any other failure is real and aborts at once.
+NATIVE_BUILD_ATTEMPTS="${NATIVE_BUILD_ATTEMPTS:-3}"
+NATIVE_BUILD_LOG="$(mktemp)"
+attempt=1
+while :; do
+  if ( cd "$WRAPPER_DIR" && mvn -B -DskipTests=false -Dtrexsql.version="$TREXSQL_VERSION" -Dwebapi.version="$WEBAPI_VERSION" package ) 2>&1 | tee "$NATIVE_BUILD_LOG"; then
+    break
+  fi
+  if [ "$attempt" -lt "$NATIVE_BUILD_ATTEMPTS" ] && grep -q 'com\.oracle\.graal\.pointsto\.heap\.TypeData\.getFieldValue' "$NATIVE_BUILD_LOG"; then
+    attempt=$((attempt + 1))
+    echo "[webapi-native] native-image hit the points-to heap scanner race; retrying (attempt $attempt/$NATIVE_BUILD_ATTEMPTS)"
+    continue
+  fi
+  echo "[webapi-native] ERROR: native build failed (attempt $attempt/$NATIVE_BUILD_ATTEMPTS)" >&2
+  exit 1
+done
+rm -f "$NATIVE_BUILD_LOG"
 
 kill "$(cat /tmp/oidc_mock.pid 2>/dev/null)" 2>/dev/null || true
 service postgresql stop || true
