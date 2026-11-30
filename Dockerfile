@@ -373,22 +373,25 @@ RUN ldconfig
 # library is resolved at call time rather than linked in. Without it the AI
 # extension fails the moment a model is used. MIT (microsoft/onnxruntime).
 #
-# Only libonnxruntime.so* is kept — the release tarball also carries headers and
-# static archives that nothing here links against. Same version the bao plugin
-# image pins.
+# Taken from the NuGet package, which ships the same build as the GitHub release
+# tarball. Same version the bao plugin image pins.
 ARG ONNXRUNTIME_VERSION=1.20.1
+ARG ONNXRUNTIME_SHA256_AMD64=a5faaf78a37590d3fe640f887620e74f6022d34550172b91ad2131bf0ad77d64
+ARG ONNXRUNTIME_SHA256_ARM64=f8407a59e7e4c4dddf3b6e01198a24444aa66ac4ad93b4b4284b6e98d1f938b1
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) ONNX_ARCH=x64 ;; \
-      arm64) ONNX_ARCH=aarch64 ;; \
+      amd64) ONNX_RID=linux-x64; ONNX_SHA256="$ONNXRUNTIME_SHA256_AMD64" ;; \
+      arm64) ONNX_RID=linux-arm64; ONNX_SHA256="$ONNXRUNTIME_SHA256_ARM64" ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH for onnxruntime" >&2; exit 1 ;; \
     esac; \
-    NAME="onnxruntime-linux-${ONNX_ARCH}-${ONNXRUNTIME_VERSION}"; \
-    cd /tmp && curl -fsSL \
-      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${NAME}.tgz" \
-      | tar xz && \
-    cp -a "${NAME}/lib/libonnxruntime.so"* /usr/lib/ && \
-    rm -rf "$NAME" && ldconfig && \
+    cd /tmp && curl -fsSL -o onnxruntime.nupkg \
+      "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg" && \
+    unzip -q -j onnxruntime.nupkg "runtimes/${ONNX_RID}/native/libonnxruntime.so" -d onnxruntime && \
+    echo "${ONNX_SHA256}  onnxruntime/libonnxruntime.so" | sha256sum -c - && \
+    install -m 0644 onnxruntime/libonnxruntime.so "/usr/lib/libonnxruntime.so.${ONNXRUNTIME_VERSION}" && \
+    ln -sf "libonnxruntime.so.${ONNXRUNTIME_VERSION}" /usr/lib/libonnxruntime.so.1 && \
+    ln -sf libonnxruntime.so.1 /usr/lib/libonnxruntime.so && \
+    rm -rf onnxruntime onnxruntime.nupkg && ldconfig && \
     test -s /usr/lib/libonnxruntime.so
 
 # Native driver for the `snowflake` DuckDB extension, which does not bundle it:
