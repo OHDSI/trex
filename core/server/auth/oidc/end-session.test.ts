@@ -29,6 +29,7 @@ async function load() {
       seed: await import("./seed-client.ts"),
       db: await import("../../db.ts"),
       auth: (await import("../better-auth.ts")).auth,
+      jwt: await import("../jwt.ts"),
     };
   } finally {
     if (prior === undefined) Deno.env.delete("TREX_ROOT_KEY");
@@ -401,6 +402,105 @@ test("a federated logout with no verifying cookie leaves the upstream alone", as
     const next = new URL(out.location!);
     assertEquals(next.origin + next.pathname, POST_LOGOUT_URI);
   } finally {
+    await restore();
+  }
+});
+
+/**
+ * sb-access-token is signed with a secret derived from TREX_ROOT_KEY, which
+ * load() only sets while the modules import. Minting one and having the handler
+ * verify it both need the key for the length of the test.
+ */
+async function withRootKey<T>(fn: () => Promise<T>): Promise<T> {
+  const { _resetRootKeyCache } = await import("../keys.ts");
+  const prior = Deno.env.get("TREX_ROOT_KEY");
+  Deno.env.set("TREX_ROOT_KEY", VALID_ROOT);
+  try {
+    return await fn();
+  } finally {
+    if (prior === undefined) Deno.env.delete("TREX_ROOT_KEY");
+    else Deno.env.set("TREX_ROOT_KEY", prior);
+    _resetRootKeyCache();
+    mod!.jwt._resetJwtSecretCache();
+  }
+}
+
+async function accessTokenFor(m: NonNullable<typeof mod>, userId: string, email: string) {
+  return await m.jwt.signAccessToken({ id: userId, email, role: "user" }, crypto.randomUUID());
+}
+
+/** A federated logout that also carries `accessToken` as sb-access-token. */
+async function logoutWithAccessToken(
+  m: NonNullable<typeof mod>,
+  f: Fixture,
+  accessToken: (m: NonNullable<typeof mod>, f: Fixture) => Promise<string>,
+) {
+  return await withRootKey(async () => {
+    const session = await signedInWithIdToken(m, f);
+    const token = await accessToken(m, f);
+    const out = await endSession(
+      f,
+      { ...session, cookie: `${session.cookie}; sb-access-token=${token}` },
+      { post_logout_redirect_uri: POST_LOGOUT_URI },
+    );
+    assertEquals(out.status, 302);
+    const next = new URL(out.location!);
+    return next.origin + next.pathname;
+  });
+}
+
+test("a federated logout reaches the upstream when both cookies name the same account", async (m, f) => {
+  // The first hour of every session: sb-access-token and the session cookie
+  // arrive together.
+  const upstreamEnd = "https://upstream.test/oidc/session/end";
+  const restore = await federated(m, f, upstreamEnd);
+  try {
+    const target = await logoutWithAccessToken(m, f, (m, f) => accessTokenFor(m, f.userId, f.email));
+    assertEquals(target, upstreamEnd);
+  } finally {
+    await restore();
+  }
+});
+
+test("a federated logout survives an sb-access-token that no longer verifies", async (m, f) => {
+  const upstreamEnd = "https://upstream.test/oidc/session/end";
+  const restore = await federated(m, f, upstreamEnd);
+  try {
+    const target = await logoutWithAccessToken(m, f, async (m, f) => {
+      const token = await accessTokenFor(m, f.userId, f.email);
+      return token.slice(0, token.lastIndexOf(".") + 1) + "not-the-signature";
+    });
+    assertEquals(target, upstreamEnd);
+  } finally {
+    await restore();
+  }
+});
+
+test("cookies naming different accounts leave the upstream alone", async (m, f) => {
+  // The token names the federated account while the session belongs to
+  // someone else. Trusting the token alone would send the session's browser
+  // to the upstream with the federated account's id_token.
+  const restore = await federated(m, f, "https://upstream.test/oidc/session/end");
+  const email = `end-session-other-${crypto.randomUUID().slice(0, 8)}@example.test`;
+  const other = await m.auth.api.signUpEmail({
+    body: { email, password: PASSWORD, name: "End Session Other" },
+  });
+  try {
+    const target = await withRootKey(async () => {
+      const session = await signedInWithIdToken(m, { ...f, email });
+      const token = await accessTokenFor(m, f.userId, f.email);
+      const out = await endSession(
+        f,
+        { ...session, cookie: `${session.cookie}; sb-access-token=${token}` },
+        { post_logout_redirect_uri: POST_LOGOUT_URI },
+      );
+      assertEquals(out.status, 302);
+      const next = new URL(out.location!);
+      return next.origin + next.pathname;
+    });
+    assertEquals(target, POST_LOGOUT_URI);
+  } finally {
+    await m.db.pool.query(`DELETE FROM trexdb."user" WHERE id = $1`, [other.user.id]);
     await restore();
   }
 });

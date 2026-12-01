@@ -169,6 +169,9 @@ async function verifyHintLocally(hint: string): Promise<HintVerdict> {
  * is the session /oauth2/authorize itself trusts, and it slides for days. It
  * has to be read BEFORE the handler runs, because a successful end-session
  * deletes that session row.
+ *
+ * Both are read whenever both are present, and they must agree: a token for
+ * one account presented with another account's session resolves to nobody.
  */
 async function verifiedSubject(req: express.Request): Promise<string | null> {
   const cookies = req.headers.cookie;
@@ -181,10 +184,22 @@ async function verifiedSubject(req: express.Request): Promise<string | null> {
     .slice(1)
     .join("=");
   const claims = accessToken ? await verifyAccessToken(accessToken) : null;
-  if (claims?.sub) return claims.sub;
   const live = await auth.api.getSession({ headers: new Headers({ cookie: cookies }) })
-    .catch(() => null);
-  return live?.user?.id ?? null;
+    .catch((err) => {
+      console.error("[oidc] end-session: session lookup failed:", err);
+      return null;
+    });
+  const tokenSubject = claims?.sub ?? null;
+  const sessionSubject = live?.user?.id ?? null;
+  if (tokenSubject && sessionSubject && tokenSubject !== sessionSubject) {
+    // Two verifying credentials naming different accounts: neither is a safe
+    // choice of whose upstream id_token to put in the redirect.
+    console.warn(
+      "[oidc] end-session: sb-access-token and the session cookie name different accounts",
+    );
+    return null;
+  }
+  return tokenSubject ?? sessionSubject;
 }
 
 export function oidcHandler(): express.RequestHandler {
