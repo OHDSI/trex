@@ -3,6 +3,7 @@
    Exposes TrexServlet class that can be registered in Spring Boot."
   (:require [trexsql.webapi :as webapi]
             [trexsql.core :as core]
+            [trexsql.identity :as identity]
             [ring.util.jakarta.servlet :as servlet]
             [ring.middleware.params :refer [wrap-params]]
             [ring.middleware.keyword-params :refer [wrap-keyword-params]]
@@ -38,22 +39,48 @@
             prefix))
         webapi/agent-proxy-external-prefixes))
 
-(defn- wrap-strip-context
-  "Middleware to strip /WebAPI/trexsql prefix from URI for Reitit routing.
+(def ^:private trex-proxy-external-prefix "/WebAPI/trex")
 
-   Also normalizes the Pythia agent-proxy prefixes (both the canonical
-   /WebAPI/trex/pythia mount and the /WebAPI/trexsql/agent back-compat
-   alias — see webapi/agent-proxy-external-prefixes) onto the internal
-   /agent/*path route, ahead of the generic strip, so a single Reitit route
-   and handler (trexsql.webapi/agent-proxy-handler) serves both."
+(defn- proxy-uri?
+  "True for the internal route of the general proxy to the trex node."
+  [uri]
+  (or (= uri "/trex-proxy") (str/starts-with? uri "/trex-proxy/")))
+
+(defn- wrap-strip-context
+  "Middleware to turn the external URI into the one Reitit routes on.
+
+   Three external mounts share this servlet, checked most specific first:
+
+   - the Pythia agent-proxy prefixes (the canonical /WebAPI/trex/pythia and
+     the /WebAPI/trexsql/agent back-compat alias — see
+     webapi/agent-proxy-external-prefixes) become /agent/*path;
+   - anything else under /WebAPI/trex becomes /trex-proxy/*path, the general
+     proxy to the trex node (trexsql.webapi/trex-proxy-handler);
+   - /WebAPI/trexsql is stripped for the plugin's own routes."
   [handler]
   (fn [request]
     (let [uri (:uri request)
           agent-prefix (matching-agent-proxy-prefix uri)
-          stripped (if agent-prefix
+          stripped (cond
+                     agent-prefix
                      (str "/agent" (subs uri (count agent-prefix)))
-                     (str/replace uri #"^/WebAPI/trexsql" ""))]
+
+                     (or (= uri trex-proxy-external-prefix)
+                         (str/starts-with? uri (str trex-proxy-external-prefix "/")))
+                     (str "/trex-proxy" (subs uri (count trex-proxy-external-prefix)))
+
+                     :else
+                     (let [inner (str/replace uri #"^/WebAPI/trexsql" "")]
+                       ;; /trex-proxy is an internal route name. Reached as
+                       ;; /WebAPI/trexsql/trex-proxy it would be a second,
+                       ;; undocumented way into the general proxy.
+                       (if (proxy-uri? inner) "/not-found" inner)))]
       (handler (assoc request :uri (if (str/blank? stripped) "/" stripped))))))
+
+(defn- principal-name
+  "The login WebAPI authenticated this request as, or nil."
+  [^java.security.Principal principal]
+  (some-> principal .getName))
 
 (defn- wrap-db
   "Middleware to inject db and config into request."
@@ -86,18 +113,34 @@
                       :query-params params
                       :body-params (if (map? body-params) body-params {}))))))
 
+(defn- dispatch-by-body-handling
+  "Requests for the general proxy go to `raw`; everything else to `parsed`."
+  [parsed raw]
+  (fn [request]
+    (if (proxy-uri? (:uri request))
+      (raw request)
+      (parsed request))))
+
 (defn- create-app
-  "Create Ring app with middleware stack."
+  "Create Ring app with middleware stack.
+
+   The plugin's own routes get their parameters and JSON bodies parsed. A
+   request for the general proxy does not: that middleware reads form and JSON
+   bodies off the stream, and the trex node has to receive the bytes the client
+   sent (a form-encoded token request, an upload). It only gets responses
+   rendered, for the proxy's own errors."
   [db-atom config-atom]
-  (-> (webapi/create-router)
-      (wrap-db db-atom config-atom)
-      wrap-exception-handler
-      wrap-reitit-params
-      wrap-keyword-params
-      wrap-params
-      (wrap-json-body {:keywords? true})
-      wrap-json-response
-      wrap-strip-context))
+  (let [router (-> (webapi/create-router)
+                   (wrap-db db-atom config-atom)
+                   wrap-exception-handler)
+        parsed (-> router
+                   wrap-reitit-params
+                   wrap-keyword-params
+                   wrap-params
+                   (wrap-json-body {:keywords? true})
+                   wrap-json-response)
+        raw (wrap-json-response router)]
+    (wrap-strip-context (dispatch-by-body-handling parsed raw))))
 
 (defn -initTrex
   ([this source-repo]
@@ -113,6 +156,7 @@
      (reset! (:config state) (or config-map {}))
      (webapi/set-source-repository! source-repo)
      (webapi/set-config! config-map)
+     (identity/set-authorizer! (when config (get config "authorizer")))
      (reset! (:handler state) (create-app (:db state) (:config state)))
      (log/info "TrexServlet initialized successfully"))))
 
@@ -122,7 +166,8 @@
   [this ^HttpServletRequest request ^HttpServletResponse response]
   (let [handler @(:handler (.state this))]
     (if handler
-      (let [request-map (servlet/build-request-map request)
+      (let [request-map (assoc (servlet/build-request-map request)
+                               :trex/login (principal-name (.getUserPrincipal request)))
             response-map (handler request-map)]
         (servlet/update-servlet-response response response-map))
       (do

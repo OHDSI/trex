@@ -99,17 +99,28 @@ public class TrexSQLAutoConfiguration {
         Map<String, Object> servletConfig = new HashMap<>();
         servletConfig.put("cache-path", cachePath);
 
+        // WebAPI's permission check, for the proxies that forward to the trex
+        // node (trexsql.identity). Looked up by name like SourceRepository; a
+        // WebAPI without it leaves the proxies denying, which is the safe side.
+        try {
+            Class<?> authzClass = Class.forName("org.ohdsi.webapi.security.authz.AuthorizationService");
+            servletConfig.put("authorizer", ctx.getBean(authzClass));
+        } catch (Exception | LinkageError e) {
+            log.warn("No WebAPI AuthorizationService available; trex proxy permission checks will deny", e);
+        }
+
         servletClass.getMethod("initTrex", Object.class, Map.class)
             .invoke(servlet, sourceRepo, servletConfig);
 
-        // /trex/pythia/* is the canonical mount for the Pythia agent-proxy
-        // (trexsql.webapi/agent-proxy-handler); it's served by this same
-        // servlet so the Clojure router can forward both the new prefix and
-        // the /trexsql/agent/* back-compat alias to the agents plugin.
+        // /trex/* is the mount for the proxies to the trex node, served by this
+        // same servlet: /trex/pythia/* is the Pythia agent-proxy
+        // (trexsql.webapi/agent-proxy-handler, which also answers the
+        // /trexsql/agent/* back-compat alias), and the rest of /trex/* is the
+        // general proxy (trexsql.webapi/trex-proxy-handler).
         ServletRegistrationBean<HttpServlet> reg =
-            new ServletRegistrationBean<>(servlet, "/trexsql/*", "/trex/pythia/*");
+            new ServletRegistrationBean<>(servlet, "/trexsql/*", "/trex/*");
         reg.setLoadOnStartup(1);
-        log.info("TrexSQL servlet registered at /trexsql/* and /trex/pythia/*");
+        log.info("TrexSQL servlet registered at /trexsql/* and /trex/*");
         return reg;
     }
 
@@ -130,7 +141,7 @@ public class TrexSQLAutoConfiguration {
         };
         FilterRegistrationBean<OpenEntityManagerInViewFilter> reg =
             new FilterRegistrationBean<>(filter);
-        reg.addUrlPatterns("/trexsql/*", "/trex/pythia/*");
+        reg.addUrlPatterns("/trexsql/*", "/trex/*");
         reg.setName("trexsqlOpenEntityManagerInViewFilter");
         reg.setOrder(Ordered.HIGHEST_PRECEDENCE);
         return reg;
