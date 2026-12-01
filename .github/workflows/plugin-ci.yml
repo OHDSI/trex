@@ -2016,6 +2016,11 @@ jobs:
               build: !reset null
               image: ${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}d2e-trex:${DOCKER_TAG_NAME:-develop}
               pull_policy: always
+              # Replaces d2e's own docker-compose-ci.yml, so carry its limit:
+              # the whole suite runs from one address and exhausts the default
+              # per-IP bucket of 5000 requests per 15 minutes.
+              environment:
+                TREX_API_RATE_LIMIT_MAX: "50000"
               volumes:
                 - ./.ci-overlay/trexas.trex:/usr/src/node_modules/@trex/as/trexas.trex:ro
                 - ./.ci-overlay/circe.trex:/usr/src/node_modules/@trex/circe/circe.trex:ro
