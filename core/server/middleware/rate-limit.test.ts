@@ -1,5 +1,5 @@
-import { assertEquals } from "jsr:@std/assert";
-import { apiRateLimitMax, authRateLimitMax } from "./rate-limit.ts";
+import { assertEquals, assertNotEquals } from "jsr:@std/assert";
+import { apiRateLimitMax, authRateLimitMax, skipsVouchLimit, vouchLimitKey } from "./rate-limit.ts";
 
 // Both parsers take the raw env value as a parameter so the ceiling can be
 // checked without mutating the process environment (the limiters themselves
@@ -34,4 +34,25 @@ Deno.test("both parsers accept exponent notation, since Number() does", () => {
   // does, and the two must not disagree about what a valid value is.
   assertEquals(authRateLimitMax("1e3"), 1000);
   assertEquals(apiRateLimitMax("1e4"), 10000);
+});
+
+Deno.test("vouchLimiter ignores requests that vouch for nobody", () => {
+  // deno-lint-ignore no-explicit-any
+  assertEquals(skipsVouchLimit({ headers: { apikey: "k" } } as any), true);
+  // deno-lint-ignore no-explicit-any
+  assertEquals(skipsVouchLimit({ headers: { "x-trex-vouched-login": "jane" } } as any), false);
+  // deno-lint-ignore no-explicit-any
+  assertEquals(skipsVouchLimit({ headers: { "x-trex-vouched-role": "admin" } } as any), false);
+});
+
+Deno.test("vouchLimiter counts per vouched login, not per front-end address", () => {
+  // Every vouched request arrives from the one front end, so a per-IP bucket
+  // would make all of its users share a limit and let one of them spend it.
+  const req = (login: string) =>
+    // deno-lint-ignore no-explicit-any
+    ({ ip: "10.0.0.5", headers: { "x-trex-vouched-login": login } }) as any;
+  assertEquals(vouchLimitKey(req("jane")), vouchLimitKey(req("jane")));
+  assertNotEquals(vouchLimitKey(req("jane")), vouchLimitKey(req("joe")));
+  // deno-lint-ignore no-explicit-any
+  assertEquals(typeof vouchLimitKey({ ip: "10.0.0.5", headers: { "x-trex-vouched-role": "admin" } } as any), "string");
 });
