@@ -23,6 +23,14 @@ pub use hana_session_pool::HanaEvictSessionScalar;
 pub use hana_materialize::{run_materialize, HanaMaterializeCohortScalar};
 pub use hdbconnect::Connection as HanaConnection;
 
+/// What the catalog declares for a table next to what the scan binds it to, for checking the two against a live
+/// HANA. Not a stable interface.
+#[doc(hidden)]
+pub mod catalog_parity {
+    pub use crate::hana_catalog::{load_schema_columns, scan_query, SchemaColumns, TableColumns};
+    pub use crate::hana_scan::scan_columns;
+}
+
 #[duckdb_entrypoint_c_api_v2(extension_name = "hana_scan", api_version = "v2.0.0")]
 pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>> {
     TableFunctionBuilder::new("trex_hana_scan", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
