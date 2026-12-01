@@ -223,6 +223,8 @@ jobs:
   #   service-up     — shell command to start service container(s) before tests
   #   service-wait   — shell command to wait for service readiness
   #   service-down   — shell command to tear down services (runs always())
+  #   libtrexsql     — true to run the nodes on libtrexsql instead of the duckdb
+  #                    wheel (needed for engine APIs the wheel lacks, e.g. ATTACH ... TYPE)
   #
   # pg_trex is intentionally NOT in this matrix — it has unique needs
   # (different artifact paths, extra submodules, packages: write) and
@@ -236,6 +238,7 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     env:
       TREX_COVERAGE: ${{ matrix.coverage != false && '1' || '' }}
+      TREXSQL_LIB: ${{ matrix.libtrexsql && '/tmp/trexsql/libtrexsql.so' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +291,7 @@ jobs:
           - name: hana
             exts: pool hana
             tests: test_hana_standalone.py
+            libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |
               echo "Waiting for HANA Express to be fully ready..."
@@ -313,6 +317,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+
+      - uses: ./.github/actions/setup-libtrexsql
+        if: matrix.libtrexsql
+        with:
+          version: v2.0.0-trex.5
 
       - name: Pre-test step
         if: matrix.pre-test
