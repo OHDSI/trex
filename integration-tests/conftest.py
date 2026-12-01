@@ -1,4 +1,3 @@
-import duckdb
 import multiprocessing as mp
 import pathlib
 import pytest
@@ -6,6 +5,8 @@ import tempfile
 import time
 import os
 import logging
+
+import trexsql_capi
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +101,24 @@ def _node_worker(ext_paths, cmd_queue, result_queue):
     db_dir = tempfile.mkdtemp(dir=_db_base)
     db_file = os.path.join(db_dir, "fhir.db")
     try:
-        conn = duckdb.connect(db_file, config={
+        config = {
             "allow_unsigned_extensions": "true",
             "allow_extensions_metadata_mismatch": "true",
-        })
+        }
+        # TREXSQL_LIB runs the node on libtrexsql instead of the upstream duckdb
+        # wheel, which lacks the storage extension API that ATTACH ... (TYPE x) needs.
+        trexsql_lib = os.environ.get("TREXSQL_LIB")
+        if trexsql_lib:
+            # Otherwise libtrexsql downloads its default extension set on open.
+            os.environ.setdefault("TREX_EXTENSIONS", "none")
+            conn = trexsql_capi.Connection(trexsql_lib, db_file, config)
+            run = conn.execute
+        else:
+            import duckdb
+            conn = duckdb.connect(db_file, config=config)
+            run = lambda sql: _fetchall(conn.execute(sql))
         for path in ext_paths:
-            conn.execute(f"LOAD '{path}'")
+            run(f"LOAD '{path}'")
         result_queue.put(("ready", db_file))
     except Exception as e:
         result_queue.put(("init_error", str(e)))
@@ -118,18 +131,20 @@ def _node_worker(ext_paths, cmd_queue, result_queue):
         if cmd is None:
             break
         try:
-            result = conn.execute(cmd)
-            try:
-                rows = result.fetchall()
-            except Exception:
-                rows = []
-            result_queue.put(("ok", rows))
+            result_queue.put(("ok", run(cmd)))
         except Exception as e:
             result_queue.put(("error", str(e)))
 
     conn.close()
     import shutil
     shutil.rmtree(db_dir, ignore_errors=True)
+
+
+def _fetchall(result):
+    try:
+        return result.fetchall()
+    except Exception:
+        return []
 
 
 class Node:
