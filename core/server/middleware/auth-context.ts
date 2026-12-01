@@ -21,12 +21,47 @@ function getPool(): InstanceType<typeof Pool> {
   return pool!;
 }
 
+async function applicationRolesFor(userId: string): Promise<string[]> {
+  try {
+    const p = getPool();
+    if (!p) return [];
+    const result = await p.query(
+      `SELECT r.name FROM trexdb.user_role ur
+       JOIN trexdb.role r ON ur."roleId" = r.id
+       WHERE ur."userId" = $1`,
+      [userId],
+    );
+    return result.rows.map((row: any) => row.name);
+  } catch {
+    return [];
+  }
+}
+
 export async function authContext(
   req: Request,
   _res: Response,
   next: NextFunction,
 ) {
   try {
+    // 0. A user a trusted front end vouched for. vouch-exchange.ts verified the
+    // service key and resolved the user before any route ran; the identity is
+    // taken from its marker rather than from the headers because the
+    // Authorization header on such a request may be the front end's own token,
+    // which trex cannot verify.
+    const vouched = (req as any).vouched as
+      | { userId: string; role: "admin" | "user"; claims: Record<string, unknown> }
+      | undefined;
+    if (vouched) {
+      (req as any).pgSettings = {
+        role: pgRoleForUserRole(vouched.role),
+        "app.user_id": vouched.userId,
+        "app.user_role": vouched.role,
+        "request.jwt.claims": JSON.stringify(vouched.claims),
+      };
+      (req as any).applicationRoles = await applicationRolesFor(vouched.userId);
+      return next();
+    }
+
     // 1. Check Bearer token (Authorization header) or sb-access-token cookie.
     // The ?token= query parameter is intentionally NOT accepted: URLs leak
     // through access logs, browser history, and Referer headers, so any
@@ -58,25 +93,7 @@ export async function authContext(
           "request.jwt.claims": JSON.stringify(claims),
         };
 
-        // Fetch application roles
-        try {
-          const p = getPool();
-          if (p) {
-            const result = await p.query(
-              `SELECT r.name FROM trexdb.user_role ur
-               JOIN trexdb.role r ON ur."roleId" = r.id
-               WHERE ur."userId" = $1`,
-              [claims.sub],
-            );
-            (req as any).applicationRoles = result.rows.map(
-              (row: any) => row.name,
-            );
-          } else {
-            (req as any).applicationRoles = [];
-          }
-        } catch {
-          (req as any).applicationRoles = [];
-        }
+        (req as any).applicationRoles = await applicationRolesFor(claims.sub);
 
         return next();
       }

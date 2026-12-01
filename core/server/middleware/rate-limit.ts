@@ -92,3 +92,41 @@ export const adminLimiter = rateLimit({
   legacyHeaders: false,
   skip: (req) => isServiceRoleBearer(req.headers.authorization),
 });
+
+const VOUCH_HEADERS = ["x-trex-vouched-login", "x-trex-vouched-role", "x-trex-vouched-issuer"];
+
+function firstHeader(v: string | string[] | undefined): string {
+  return (Array.isArray(v) ? v[0] : v) ?? "";
+}
+
+/** True for a request that names no vouched user: vouchLimiter has nothing to count. */
+export function skipsVouchLimit(req: { headers: Record<string, string | string[] | undefined> }): boolean {
+  return !VOUCH_HEADERS.some((h) => req.headers[h] !== undefined);
+}
+
+/** The bucket a vouching request counts against: the login it names. */
+export function vouchLimitKey(
+  req: { ip?: string; headers: Record<string, string | string[] | undefined> },
+): string {
+  return `vouched:${firstHeader(req.headers["x-trex-vouched-login"]).slice(0, 256)}`;
+}
+
+/**
+ * Limiter in front of the vouch exchange (vouch-exchange.ts), which verifies a
+ * key and may look a user up for every request that names one.
+ *
+ * Keyed on the vouched login rather than the address: every such request comes
+ * from the one front end, so a per-IP bucket would make all of its users share
+ * a limit and let one of them spend it for everyone. Same ceiling as apiLimiter
+ * (TREX_API_RATE_LIMIT_MAX). A caller without the service key can name any
+ * login and so fill any bucket, but only by reaching this node directly, which
+ * a deployment that vouches does not allow.
+ */
+export const vouchLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: apiRateLimitMax(),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => skipsVouchLimit(req),
+  keyGenerator: (req) => vouchLimitKey(req),
+});

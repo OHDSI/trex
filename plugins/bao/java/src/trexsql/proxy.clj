@@ -58,11 +58,26 @@
         (finally
           (try (.close out) (catch IOException _ nil))))))))
 
-(defn- request-body->string [body]
+(defn- stream-or-nil
+  "An InputStream request body as it should go upstream: the stream itself,
+   unread, or nil when it is empty.
+
+   Never a string. Decoding arbitrary bytes through a charset corrupts an
+   upload on its way through. And never an empty stream: a bodyless request
+   (GET) arrives with an empty servlet stream, and sending that as a body
+   makes the upstream reject a GET with a body."
+  [^InputStream in]
+  (let [pb (java.io.PushbackInputStream. in 1)
+        b (.read pb)]
+    (when-not (neg? b)
+      (.unread pb b)
+      pb)))
+
+(defn- request-body [body]
   (cond
     (nil? body) nil
     (string? body) body
-    (instance? java.io.InputStream body) (slurp body)
+    (instance? InputStream body) (stream-or-nil body)
     :else (str body)))
 
 (defn proxy-request
@@ -79,14 +94,14 @@
         method-kw (if (keyword? request-method)
                     request-method
                     (keyword (str/lower-case (name request-method))))
-        body-str (request-body->string body)]
+        body-out (request-body body)]
     (log/debug (str "Proxying " (str/upper-case (name method-kw)) " " target-url))
     (try
       (let [response (client/request
                        (merge {:method method-kw
                                :url target-url
                                :headers forwarded-headers
-                               :body body-str
+                               :body body-out
                                :throw-exceptions false
                                :as :stream
                                :socket-timeout 30000

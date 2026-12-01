@@ -3,6 +3,7 @@
    the client while it is still open."
   (:require [clojure.test :refer [deftest is testing]]
             [trexsql.proxy]
+            [trexsql.http-client]
             [ring.core.protocols :as ring-protocols])
   (:import [java.io ByteArrayOutputStream InputStream IOException]))
 
@@ -58,3 +59,27 @@
                 ([_ _ _] (throw (IOException. "Broken pipe")))))]
     ;; Closing the tab mid-turn is routine; it must not surface as a servlet error.
     (is (nil? (ring-protocols/write-body-to-stream body {} out)))))
+
+(deftest a-stream-request-body-is-sent-as-a-stream
+  ;; Slurping it to a string would run arbitrary bytes through a charset
+  ;; decoder and corrupt an upload on its way to the upstream.
+  (let [sent (atom nil)
+        bytes (byte-array [(byte 0) (unchecked-byte 0xFF) (byte 0x10) (unchecked-byte 0x80)])]
+    (with-redefs [trexsql.http-client/request (fn [req] (reset! sent req) {:status 204 :headers {} :body nil})]
+      (trexsql.proxy/proxy-request {:request-method :post
+                                    :uri "/x"
+                                    :headers {}
+                                    :body (java.io.ByteArrayInputStream. bytes)}
+                                   "http://upstream"))
+    (is (instance? InputStream (:body @sent)))
+    (is (= (seq bytes) (seq (.readAllBytes ^InputStream (:body @sent)))))))
+
+(deftest an-empty-stream-request-body-is-sent-as-no-body
+  (let [sent (atom nil)]
+    (with-redefs [trexsql.http-client/request (fn [req] (reset! sent req) {:status 204 :headers {} :body nil})]
+      (trexsql.proxy/proxy-request {:request-method :get
+                                    :uri "/x"
+                                    :headers {}
+                                    :body (java.io.ByteArrayInputStream. (byte-array 0))}
+                                   "http://upstream"))
+    (is (nil? (:body @sent)))))

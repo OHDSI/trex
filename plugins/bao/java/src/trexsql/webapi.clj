@@ -8,6 +8,7 @@
             [trexsql.circe :as circe]
             [trexsql.db :as db]
             [trexsql.proxy :as proxy]
+            [trexsql.identity :as identity]
             [trexsql.config :as config]
             [clojure.string :as str]
             [trexsql.json :as json]
@@ -1509,47 +1510,100 @@
 ;; bearer. The native in-lib agent handler (trexsql.agent.routes) is no
 ;; longer mounted.
 
-(def agent-upstream-candidates
-  "Candidate mounts for the Pythia agent function, probed in order. @ohdsi
-   first: that is the published/registry form; the @trex form is the
-   dev-checkout fallback and the pre-@ohdsi default."
-  ["http://localhost:8001/plugins/ohdsi/pythia"
-   "http://localhost:8001/plugins/trex/pythia"])
+(def ^:dynamic *trex-upstream-base-override*
+  "Tests bind this to a base URL, or to :unset for \"not configured\"; nil
+   means read the environment."
+  nil)
 
-(defn resolve-agent-upstream
-  "Pick the agent upstream base. The BAO_AGENT_UPSTREAM_BASE env var
-   overrides probing entirely; otherwise take the first candidate whose
-   mount answers anything but 404 for GET /eve/v1/info (401 means mounted
-   but unauthenticated, which still identifies the mount — the probe sends
-   no credentials on purpose). Falls back to the @trex mount (the
-   pre-@ohdsi behavior) when no candidate answers, e.g. the node is still
-   booting; the resulting 502s resolve once it is up, and the next process
-   restart re-probes.
+(defn trex-upstream-base
+  "Base URL of the trex node the proxies forward to (TREX_UPSTREAM_BASE, e.g.
+   http://trex:8001), without a trailing slash, or nil when not configured.
+   Set it when trex runs beside WebAPI rather than hosting it."
+  []
+  (let [raw (cond
+              (= :unset *trex-upstream-base-override*) nil
+              (some? *trex-upstream-base-override*) *trex-upstream-base-override*
+              :else (System/getenv "TREX_UPSTREAM_BASE"))]
+    (when-not (str/blank? raw)
+      (str/replace raw #"/+$" ""))))
+
+(defn agent-upstream-candidates
+  "Candidate mounts for the Pythia agent function on the trex node at
+   node-base (default: this host), probed in order. @ohdsi first: that is the
+   published/registry form; the @trex form is the dev-checkout fallback and
+   the pre-@ohdsi default."
+  ([] (agent-upstream-candidates nil))
+  ([node-base]
+   (let [base (or node-base "http://localhost:8001")]
+     [(str base "/plugins/ohdsi/pythia")
+      (str base "/plugins/trex/pythia")])))
+
+(defn- http-probe [url]
+  (try
+    (:status (client/request {:method :get
+                              :url url
+                              :throw-exceptions false
+                              :socket-timeout 3000
+                              :connection-timeout 2000}))
+    (catch Exception _ nil)))
+
+(defn probe-agent-upstream
+  "Find the agent mount on the trex node at node-base. Returns
+   {:base <url> :answered? <bool>}: the first candidate whose mount answers
+   anything but 404 for GET /eve/v1/info (401 means mounted but
+   unauthenticated, which still identifies the mount — the probe sends no
+   credentials on purpose), or, when none answers, the @trex mount (the
+   pre-@ohdsi behavior) with :answered? false so the caller knows it was a
+   guess. BAO_AGENT_UPSTREAM_BASE overrides probing entirely.
 
    probe-fn is injectable for tests: (probe-fn url) -> status int or nil."
-  ([] (resolve-agent-upstream
-        (fn [url]
-          (try
-            (:status (client/request {:method :get
-                                      :url url
-                                      :throw-exceptions false
-                                      :socket-timeout 3000
-                                      :connection-timeout 2000}))
-            (catch Exception _ nil)))))
-  ([probe-fn]
-   (let [override (System/getenv "BAO_AGENT_UPSTREAM_BASE")]
-     (if-not (str/blank? override)
-       override
-       (or (some (fn [base]
-                   (let [status (probe-fn (str base "/eve/v1/info"))]
-                     (when (and status (not= 404 status)) base)))
-                 agent-upstream-candidates)
-           (last agent-upstream-candidates))))))
+  [probe-fn node-base]
+  (let [override (System/getenv "BAO_AGENT_UPSTREAM_BASE")
+        candidates (agent-upstream-candidates node-base)]
+    (if-not (str/blank? override)
+      {:base override :answered? true}
+      (if-let [found (some (fn [base]
+                             (let [status (probe-fn (str base "/eve/v1/info"))]
+                               (when (and status (not= 404 status)) base)))
+                           candidates)]
+        {:base found :answered? true}
+        {:base (last candidates) :answered? false}))))
+
+(defn resolve-agent-upstream
+  "The agent upstream base as a string; see probe-agent-upstream. The
+   candidates are on the trex node named by TREX_UPSTREAM_BASE, or on this
+   host when that is unset."
+  ([] (resolve-agent-upstream http-probe))
+  ([probe-fn] (resolve-agent-upstream probe-fn (trex-upstream-base)))
+  ([probe-fn node-base] (:base (probe-agent-upstream probe-fn node-base))))
+
+(defn- cached-when
+  "A derefable that calls f on each deref until its result satisfies ok?, then
+   keeps that result.
+
+   The service key and the agent mount used to be read once, on the first
+   request, and kept whatever came back. With trex in the same process that
+   was safe: it was up before WebAPI was. With trex beside WebAPI the first
+   request can arrive before trex has written its key or mounted the agent,
+   and a remembered nil key or guessed mount then failed every request until
+   WebAPI was restarted."
+  [ok? f]
+  (let [settled (atom nil)]
+    (reify clojure.lang.IDeref
+      (deref [_]
+        (if-let [[v] @settled]
+          v
+          (let [v (f)]
+            (when (ok? v) (reset! settled [v]))
+            v))))))
+
+(def ^:private agent-upstream
+  "The probed agent mount, settled once a mount has actually answered."
+  (cached-when :answered? #(probe-agent-upstream http-probe (trex-upstream-base))))
 
 (def ^:private agent-upstream-base
-  "Resolved once on the first agent request (same lifecycle as
-   service-role-key)."
-  (delay (resolve-agent-upstream)))
+  (reify clojure.lang.IDeref
+    (deref [_] (:base @agent-upstream))))
 
 (defn- jdbc-url-from-database-url
   "Convert a postgres:// connection URL (DATABASE_URL) into a jdbc:postgresql
@@ -1599,8 +1653,8 @@
         env-key))))
 
 (def ^:private service-role-key
-  "Cached service_role key — read once on first agent request."
-  (delay (read-service-role-key)))
+  "The service_role key, kept once it has been read."
+  (cached-when #(not (str/blank? %)) read-service-role-key))
 
 (defn- normalize-proxy-body
   "Normalize a ring request :body for re-sending upstream. The servlet
@@ -1630,10 +1684,41 @@
      /WebAPI/trexsql/agent -> back-compat alias for stale frontend bundles"
   ["/WebAPI/trex/pythia" "/WebAPI/trexsql/agent"])
 
+(def ^:private proxy-timeouts
+  ;; Long socket timeout: a single agent turn can stream over many seconds
+  ;; (tool execution between deltas).
+  {:socket-timeout 300000
+   :connection-timeout 10000})
+
+(defn- vouched-forward
+  "Forward `request` to `base` as the WebAPI user `login`: the service_role
+   key and the headers that name the user to trex. Whatever the browser sent
+   under those names is dropped first — the vouch is the proxy's to make.
+
+   The user's own Authorization goes along only with :relay-authorization?.
+   The agent needs it (its tools call WebAPI back with it). Nothing else on
+   the node can verify a WebAPI token, and routes there that prefer
+   Authorization over apikey would reject the request on it; without it the
+   node gives the request the vouched user's own credentials."
+  [request base key login {:keys [relay-authorization?]}]
+  (let [auth (get-in request [:headers "authorization"])
+        extra (cond-> (merge {"apikey" key}
+                             (identity/vouch-headers login (identity/permitted? "trex:admin")))
+                (and relay-authorization? (not (str/blank? auth))) (assoc "authorization" auth))]
+    (proxy/proxy-request (update request :headers
+                                 #(dissoc (identity/strip-untrusted %) "authorization"))
+                         base extra proxy-timeouts)))
+
+(defn- unauthorized [message]
+  (response 401 {:error "UNAUTHORIZED" :message message}))
+
+(defn- forbidden [message]
+  (response 403 {:error "FORBIDDEN" :message message}))
+
 (defn- agent-proxy-handler
-  "Reverse-proxy the Pythia agent-proxy prefixes → the :8001 Pythia function.
-   Injects the service_role apikey, relays the incoming Authorization
-   bearer, and streams the SSE response back unbuffered.
+  "Reverse-proxy the Pythia agent-proxy prefixes → the Pythia function on the
+   trex node. Injects the service_role apikey, relays the incoming
+   Authorization bearer, and streams the SSE response back unbuffered.
 
    Both external prefixes (/WebAPI/trex/pythia/* canonical,
    /WebAPI/trexsql/agent/* back-compat) are normalized by
@@ -1641,15 +1726,27 @@
    Reitit route, so :uri here is always \"/agent/<remainder>\" regardless of
    which prefix the browser used. We build the upstream path from the
    Reitit wildcard capture (:path-params :path) rather than from :uri, so
-   the internal \"/agent\" segment never leaks into the upstream URL."
+   the internal \"/agent\" segment never leaks into the upstream URL.
+
+   With TREX_WEBAPI_AUTH=true (WebAPI hosting trex behind its own login) the
+   caller must be a logged-in WebAPI user holding `trex:pythia`, and the
+   request is forwarded as that user — see vouched-forward."
   [request]
-  (let [key @service-role-key]
-    (if (str/blank? key)
+  (let [key @service-role-key
+        vouching? (identity/webapi-auth-enabled?)
+        login (identity/login request)]
+    (cond
+      (str/blank? key)
       (service-unavailable "Agent service_role key unavailable")
-      (let [auth (get-in request [:headers "authorization"])
-            extra (cond-> {"apikey" key}
-                    (not (str/blank? auth)) (assoc "authorization" auth))
-            ;; The servlet middleware parses JSON request bodies into a
+
+      (and vouching? (nil? login))
+      (unauthorized "Sign in to WebAPI to use Pythia")
+
+      (and vouching? (not (identity/permitted? "trex:pythia")))
+      (forbidden "Missing permission trex:pythia")
+
+      :else
+      (let [;; The servlet middleware parses JSON request bodies into a
             ;; keyword-keyed Clojure map; re-encode it to JSON so the upstream
             ;; node gets valid JSON (the proxy's generic (str body) would emit
             ;; {:k ...}). Bodyless requests (GET /eve/v1/health) leave :body
@@ -1657,14 +1754,46 @@
             ;; instead of handing to the JSON encoder.
             body (normalize-proxy-body (:body request))
             remainder (or (get-in request [:path-params :path]) "")
-            upstream-uri (str "/" remainder)]
-        ;; Long socket timeout: a single agent turn can stream over many
-        ;; seconds (tool execution between deltas). :as :stream keeps the
-        ;; body unbuffered so SSE chunks flow through as they arrive.
-        (proxy/proxy-request (assoc request :body body :uri upstream-uri)
-                             @agent-upstream-base extra
-                             {:socket-timeout 300000
-                              :connection-timeout 10000})))))
+            upstream (assoc request :body body :uri (str "/" remainder))]
+        (if vouching?
+          (vouched-forward upstream @agent-upstream-base key login
+                           {:relay-authorization? true})
+          (let [auth (get-in request [:headers "authorization"])
+                extra (cond-> {"apikey" key}
+                        (not (str/blank? auth)) (assoc "authorization" auth))]
+            ;; :as :stream keeps the body unbuffered so SSE chunks flow
+            ;; through as they arrive. The identity headers are dropped here
+            ;; too: the node honours them next to the service key, so a
+            ;; browser that could pass them through would choose who it is.
+            (proxy/proxy-request (update upstream :headers identity/strip-untrusted)
+                                 @agent-upstream-base extra proxy-timeouts)))))))
+
+(defn- trex-proxy-handler
+  "Reverse-proxy /WebAPI/trex/* → the trex node at TREX_UPSTREAM_BASE, as the
+   WebAPI user making the call. This is how every trex endpoint sits behind
+   WebAPI's login when trex runs beside WebAPI: the node itself is not
+   reachable from outside.
+
+   Always authenticated, whatever TREX_WEBAPI_AUTH says: without a vouched
+   user this would hand any caller the service_role key's reach. The caller
+   needs `trex:access`; `trex:admin` additionally makes them a trex admin.
+
+   The body is the stream the client sent, unread (trexsql.servlet/create-app
+   keeps the parsing middleware off this route), so forms and uploads arrive
+   as they were."
+  [request]
+  (let [base (trex-upstream-base)
+        key (when base @service-role-key)
+        login (identity/login request)]
+    (cond
+      (nil? base) (not-found "Endpoint not found")
+      (nil? login) (unauthorized "Sign in to WebAPI to use trex")
+      (not (identity/permitted? "trex:access")) (forbidden "Missing permission trex:access")
+      (str/blank? key) (service-unavailable "trex service_role key unavailable")
+      :else
+      (let [remainder (or (get-in request [:path-params :path]) "")]
+        (vouched-forward (assoc request :uri (str "/" remainder))
+                         base key login {:relay-authorization? false})))))
 
 ;; Router
 
@@ -1701,7 +1830,12 @@
        ;; agent-proxy-external-prefixes — /WebAPI/trex/pythia/* (canonical)
        ;; and /WebAPI/trexsql/agent/* (back-compat) — are normalized onto
        ;; this same internal route by trexsql.servlet/wrap-strip-context.
-       ["/agent/*path" {:handler agent-proxy-handler :no-doc true}]])))
+       ["/agent/*path" {:handler agent-proxy-handler :no-doc true}]
+       ;; Everything else under /WebAPI/trex/* (normalized onto /trex-proxy by
+       ;; trexsql.servlet/wrap-strip-context) goes to the trex node as the
+       ;; calling WebAPI user.
+       ["/trex-proxy" {:handler trex-proxy-handler :no-doc true}]
+       ["/trex-proxy/*path" {:handler trex-proxy-handler :no-doc true}]])))
 
 (defn- create-proxy-handler [target-url]
   (fn [request]

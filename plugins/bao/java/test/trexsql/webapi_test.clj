@@ -3,6 +3,8 @@
   (:require [clojure.test :refer :all]
             [trexsql.webapi :as webapi]
             [trexsql.core :as core]
+            [trexsql.identity]
+            [trexsql.proxy]
             [reitit.core :as r]
             [cheshire.core :as json]))
 
@@ -345,3 +347,211 @@
             ok (#'webapi/queued-preview (fn [_] {:status 200}))]
         (is (= 500 (:status (boom (preview-request "a")))))
         (is (= 200 (:status (deref (future (ok (preview-request "b"))) 2000 :stuck))))))))
+
+;; WebAPI auth on the proxies to the trex node: permission check, then the
+;; proxy vouches for the user (trexsql.identity).
+
+(definterface TestAuthorizer
+  (^boolean isPermitted [^String permission]))
+
+(defn- with-proxy-env
+  "Run f with the service key stubbed, the upstream call captured and the
+   given WebAPI permissions. Returns [response captured-calls]."
+  [{:keys [enabled permissions upstream] :or {enabled true permissions #{}}} f]
+  (let [calls (atom [])]
+    (trexsql.identity/set-authorizer!
+      (reify TestAuthorizer (isPermitted [_ p] (contains? permissions p))))
+    (try
+      (with-redefs [webapi/service-role-key (delay "service-key")
+                    webapi/agent-upstream-base (delay "http://trex:8001/plugins/ohdsi/pythia")
+                    trexsql.proxy/proxy-request
+                    (fn [request base extra opts]
+                      (swap! calls conj {:request request :base base :extra extra :opts opts})
+                      {:status 200 :headers {} :body "upstream"})]
+        (binding [trexsql.identity/*enabled-override* enabled
+                  webapi/*trex-upstream-base-override* (or upstream :unset)]
+          [(f) @calls]))
+      (finally (trexsql.identity/set-authorizer! nil)))))
+
+(defn- agent-request [login & [headers]]
+  (cond-> {:request-method :get
+           :uri "/agent/eve/v1/health"
+           :path-params {:path "eve/v1/health"}
+           :headers (merge {"authorization" "Bearer webapi-token"} headers)}
+    login (assoc :trex/login login)))
+
+(defn- sent-headers
+  "What actually leaves for the upstream: the request's own headers with the
+   proxy's extra headers laid over them, as proxy-request merges them."
+  [{:keys [request extra]}]
+  (merge (:headers request) extra))
+
+(deftest agent-proxy-requires-a-webapi-login-when-auth-is-on
+  (let [[resp calls] (with-proxy-env {:permissions #{"trex:pythia"}}
+                       #(#'webapi/agent-proxy-handler (agent-request nil)))]
+    (is (= 401 (:status resp)))
+    (is (empty? calls))))
+
+(deftest agent-proxy-refuses-a-user-without-the-pythia-permission
+  (let [[resp calls] (with-proxy-env {:permissions #{}}
+                       #(#'webapi/agent-proxy-handler (agent-request "jane")))]
+    (is (= 403 (:status resp)))
+    (is (empty? calls))))
+
+(deftest agent-proxy-vouches-for-a-permitted-user
+  (let [[resp calls] (with-proxy-env {:permissions #{"trex:pythia"}}
+                       #(#'webapi/agent-proxy-handler (agent-request "jane")))
+        sent (sent-headers (first calls))]
+    (is (= 200 (:status resp)))
+    (is (= 1 (count calls)))
+    (is (= "http://trex:8001/plugins/ohdsi/pythia" (:base (first calls))))
+    (is (= "/eve/v1/health" (get-in (first calls) [:request :uri])))
+    (is (= "service-key" (get sent "apikey")))
+    (is (= "jane" (get sent "x-trex-vouched-login")))
+    (is (= "user" (get sent "x-trex-vouched-role")))
+    (is (= "webapi" (get sent "x-trex-vouched-issuer")))
+    (is (= "Bearer webapi-token" (get sent "authorization")))))
+
+(deftest agent-proxy-vouches-an-admin-as-admin
+  (let [[_ calls] (with-proxy-env {:permissions #{"trex:pythia" "trex:admin"}}
+                    #(#'webapi/agent-proxy-handler (agent-request "root")))]
+    (is (= "admin" (get (sent-headers (first calls)) "x-trex-vouched-role")))))
+
+(deftest agent-proxy-ignores-identity-headers-the-browser-sent
+  (let [[_ calls] (with-proxy-env {:permissions #{"trex:pythia"}}
+                    #(#'webapi/agent-proxy-handler
+                      (agent-request "jane" {"Apikey" "evil"
+                                             "X-Trex-Vouched-Role" "admin"
+                                             "x-trex-vouched-login" "root"})))
+        sent (sent-headers (first calls))
+        lowered (into {} (map (fn [[k v]] [(clojure.string/lower-case k) v]) sent))]
+    (is (= (count sent) (count lowered)) "no header survives twice under different case")
+    (is (= "service-key" (get lowered "apikey")))
+    (is (= "jane" (get lowered "x-trex-vouched-login")))
+    (is (= "user" (get lowered "x-trex-vouched-role")))))
+
+(deftest agent-proxy-is-unchanged-when-auth-is-off
+  (let [[resp calls] (with-proxy-env {:enabled false :permissions #{}}
+                       #(#'webapi/agent-proxy-handler (agent-request nil)))
+        sent (sent-headers (first calls))]
+    (is (= 200 (:status resp)))
+    (is (= "service-key" (get sent "apikey")))
+    (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
+
+(deftest agent-proxy-drops-browser-identity-headers-even-when-auth-is-off
+  ;; The node honours those headers next to the service key, so a browser that
+  ;; could pass them through would choose who it is there.
+  (let [[_ calls] (with-proxy-env {:enabled false}
+                    #(#'webapi/agent-proxy-handler
+                      (agent-request nil {"x-trex-vouched-login" "root"
+                                          "x-trex-vouched-role" "admin"
+                                          "x-trex-vouched-issuer" "webapi"})))
+        sent (sent-headers (first calls))]
+    (is (= "service-key" (get sent "apikey")))
+    (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
+
+(deftest a-value-that-could-not-be-read-yet-is-asked-for-again
+  (let [answers (atom [nil nil "key"])
+        calls (atom 0)
+        v (#'webapi/cached-when some? (fn [] (swap! calls inc)
+                                        (let [a (first @answers)] (swap! answers rest) a)))]
+    (is (nil? @v))
+    (is (nil? @v))
+    (is (= "key" @v))
+    (is (= "key" @v))
+    (is (= 3 @calls) "once it has an answer it stops asking")))
+
+(deftest agent-upstream-is-not-settled-while-the-node-is-down
+  (testing "nothing answered: use the fallback mount, but say it was a guess"
+    (is (= {:base "http://trex:8001/plugins/trex/pythia" :answered? false}
+           (webapi/probe-agent-upstream (constantly nil) "http://trex:8001"))))
+  (testing "a mount answered: that is the mount"
+    (is (= {:base "http://trex:8001/plugins/ohdsi/pythia" :answered? true}
+           (webapi/probe-agent-upstream (constantly 401) "http://trex:8001")))))
+
+(deftest agent-upstream-follows-the-trex-upstream-base
+  (testing "with TREX_UPSTREAM_BASE the agent mounts are probed on that node"
+    (let [seen (atom [])
+          probe (fn [url] (swap! seen conj url) (when (re-find #"/plugins/trex/" url) 401))]
+      (is (= "http://trex:8001/plugins/trex/pythia"
+             (webapi/resolve-agent-upstream probe "http://trex:8001")))
+      (is (= ["http://trex:8001/plugins/ohdsi/pythia/eve/v1/info"
+              "http://trex:8001/plugins/trex/pythia/eve/v1/info"] @seen))))
+  (testing "without it the node is this host, as before"
+    (is (= "http://localhost:8001/plugins/ohdsi/pythia"
+           (webapi/resolve-agent-upstream (constantly 401) nil)))))
+
+(deftest trex-upstream-base-drops-a-trailing-slash
+  (binding [webapi/*trex-upstream-base-override* "http://trex:8001/"]
+    (is (= "http://trex:8001" (webapi/trex-upstream-base))))
+  (binding [webapi/*trex-upstream-base-override* :unset]
+    (is (nil? (webapi/trex-upstream-base)))))
+
+;; General /WebAPI/trex/* proxy
+
+(defn- trex-request [login path & [headers]]
+  (cond-> {:request-method :get
+           :uri (str "/trex-proxy/" path)
+           :path-params {:path path}
+           :headers (merge {"authorization" "Bearer webapi-token"} headers)}
+    login (assoc :trex/login login)))
+
+(deftest trex-proxy-is-absent-without-an-upstream
+  (let [[resp calls] (with-proxy-env {:permissions #{"trex:access"}}
+                       #(#'webapi/trex-proxy-handler (trex-request "jane" "api/ready")))]
+    (is (= 404 (:status resp)))
+    (is (empty? calls))))
+
+(deftest trex-proxy-requires-a-login-even-when-pythia-auth-is-off
+  (let [[resp calls] (with-proxy-env {:enabled false :upstream "http://trex:8001"
+                                      :permissions #{"trex:access"}}
+                       #(#'webapi/trex-proxy-handler (trex-request nil "api/ready")))]
+    (is (= 401 (:status resp)))
+    (is (empty? calls))))
+
+(deftest trex-proxy-refuses-a-user-without-access
+  (let [[resp calls] (with-proxy-env {:upstream "http://trex:8001"
+                                      :permissions #{"trex:pythia"}}
+                       #(#'webapi/trex-proxy-handler (trex-request "jane" "api/ready")))]
+    (is (= 403 (:status resp)))
+    (is (empty? calls))))
+
+(deftest trex-proxy-forwards-a-permitted-user
+  (let [[resp calls] (with-proxy-env {:upstream "http://trex:8001"
+                                      :permissions #{"trex:access"}}
+                       #(#'webapi/trex-proxy-handler
+                         (trex-request "jane" "api/ready" {"apikey" "evil"
+                                                           "x-trex-vouched-role" "admin"})))
+        sent (sent-headers (first calls))]
+    (is (= 200 (:status resp)))
+    (is (= "http://trex:8001" (:base (first calls))))
+    (is (= "/api/ready" (get-in (first calls) [:request :uri])))
+    (is (= "service-key" (get sent "apikey")))
+    (is (= "jane" (get sent "x-trex-vouched-login")))
+    (is (= "user" (get sent "x-trex-vouched-role")))
+    (testing "the WebAPI token stays behind: trex cannot verify it, and routes that
+              prefer Authorization over apikey would reject the request on it"
+      (is (not (contains? sent "authorization"))))))
+
+(deftest trex-proxy-vouches-an-admin-as-admin
+  (let [[_ calls] (with-proxy-env {:upstream "http://trex:8001"
+                                   :permissions #{"trex:access" "trex:admin"}}
+                    #(#'webapi/trex-proxy-handler (trex-request "root" "api/ready")))]
+    (is (= "admin" (get (sent-headers (first calls)) "x-trex-vouched-role")))))
+
+(deftest trex-proxy-passes-a-binary-body-through-untouched
+  (let [bytes (byte-array [(byte 0) (unchecked-byte 0xFF) (byte 0x10) (unchecked-byte 0x80)])
+        [_ calls] (with-proxy-env {:upstream "http://trex:8001"
+                                   :permissions #{"trex:access"}}
+                    #(#'webapi/trex-proxy-handler
+                      (assoc (trex-request "jane" "storage/v1/object/x")
+                             :request-method :post
+                             :body (java.io.ByteArrayInputStream. bytes))))
+        body (get-in (first calls) [:request :body])]
+    (is (instance? java.io.InputStream body))
+    (is (= (seq bytes) (seq (.readAllBytes ^java.io.InputStream body))))))
+
+(deftest trex-proxy-route-exists
+  (let [router (r/router webapi/routes {:conflicts nil})]
+    (is (= "api/ready" (get-in (r/match-by-path router "/trex-proxy/api/ready")
+                               [:path-params :path])))))
