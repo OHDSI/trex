@@ -19,6 +19,7 @@ import { initDek } from "./auth/dek.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
 import { authContext } from "./middleware/auth-context.ts";
+import { vouchExchange } from "./middleware/vouch-exchange.ts";
 import { Plugins } from "./plugin/plugin.ts";
 import { addPluginRoutes } from "./routes/plugin.ts";
 import { functionsRouter } from "./routes/functions.ts";
@@ -80,6 +81,11 @@ app.use(cors({
   origin: trustedOrigins.length > 0 ? trustedOrigins : false,
   credentials: true,
 }));
+
+// Before every route, including the ones mounted ahead of authContext that
+// read `apikey` themselves: a service-key request that names a user continues
+// with that user's credentials, not the key's. See vouch-exchange.ts.
+app.use(vouchExchange);
 
 const _TREX_DEBUG = (Deno.env.get("TREX_DEBUG") || "").toLowerCase().split(",").map((s) => s.trim());
 const DEBUG_STUDIO = _TREX_DEBUG.includes("studio") || _TREX_DEBUG.includes("all");
