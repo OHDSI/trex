@@ -313,6 +313,39 @@ Deno.test("ensureSourceAttached attaches HANA as a read-only hana catalog", asyn
   );
 });
 
+async function withHanaWritableEnv<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const prev = Deno.env.get("TREX_HANA_WRITABLE");
+  if (value === undefined) Deno.env.delete("TREX_HANA_WRITABLE");
+  else Deno.env.set("TREX_HANA_WRITABLE", value);
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) Deno.env.delete("TREX_HANA_WRITABLE");
+    else Deno.env.set("TREX_HANA_WRITABLE", prev);
+  }
+}
+
+Deno.test("HANA ATTACH adds WRITABLE true only when TREX_HANA_WRITABLE is exactly true", async () => {
+  const hana: SourceCredential = {
+    id: "hanadb",
+    dialect: "hana",
+    host: "hana.example",
+    port: 39041,
+    name: "HXE",
+    adminUsername: "ADMIN",
+    adminPassword: "pw",
+  };
+  const url = "hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE";
+  const readOnly = `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana)`;
+  assertEquals(await withHanaWritableEnv(undefined, () => captureSql(hana)), [readOnly]);
+  for (const v of ["false", "TRUE", "1", ""]) {
+    assertEquals(await withHanaWritableEnv(v, () => captureSql(hana)), [readOnly]);
+  }
+  assertEquals(await withHanaWritableEnv("true", () => captureSql(hana)), [
+    `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, WRITABLE true)`,
+  ]);
+});
+
 Deno.test("redactSecrets strips the HANA password from an ATTACH url", () => {
   const out = redactSecrets("Connection failed for 'hdbsqls://ADMIN:s3cret@hana:39041/HXE?db=HXE'");
   assertEquals(out.includes("s3cret"), false, out);

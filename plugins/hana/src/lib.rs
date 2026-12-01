@@ -10,6 +10,7 @@ mod hana_scan;
 mod hana_execute;
 mod hana_materialize;
 mod hana_catalog;
+mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
 
@@ -21,6 +22,7 @@ pub use hana_scan::{
 pub use hana_execute::{execute_hana_statement, HanaExecuteScalar};
 pub use hana_session_pool::HanaEvictSessionScalar;
 pub use hana_materialize::{run_materialize, HanaMaterializeCohortScalar};
+pub use hana_write::{delete_rows, HanaInsert};
 pub use hdbconnect::Connection as HanaConnection;
 
 /// What the catalog declares for a table next to what the scan binds it to, for checking the two against a live

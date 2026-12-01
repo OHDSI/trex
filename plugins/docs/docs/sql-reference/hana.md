@@ -71,12 +71,14 @@ DETACH omop;
 ## Attaching HANA
 
 ```sql
-ATTACH '<hdbsql(s) url>' AS <name> (TYPE hana [, SCHEMA '<schema>']);
+ATTACH '<hdbsql(s) url>' AS <name> (TYPE hana [, SCHEMA '<schema>'] [, WRITABLE true]);
 ATTACH 'hana:<hdbsql(s) url>' AS <name>;   -- the hana: prefix selects the type too
 ```
 
 ATTACH connects once, so a bad URL or bad credentials fail the ATTACH
-itself. The attached database is a read-only catalog:
+itself. The attached database is a catalog of HANA's schemas and tables,
+read-only unless attached with `WRITABLE true` (see
+[Writing to HANA](#writing-to-hana)):
 
 - **Schemas** are the HANA schemas you have privileges on (`SYS.SCHEMAS`).
 - **Tables** are the tables and views of each schema (`SYS.TABLES`,
@@ -101,8 +103,80 @@ itself. The attached database is a read-only catalog:
   probe binds it.
 - A table you cannot select from now appears in listings with its catalog
   columns, and fails when queried.
-- `CREATE`, `INSERT`, `UPDATE`, `DELETE`, `DROP` against it fail as read-only;
-  use `trex_hana_execute` to change HANA.
+- Without `WRITABLE true`, `INSERT` and `DELETE` fail with
+  `Cannot modify HANA database: it was attached read-only (ATTACH ... (TYPE hana, WRITABLE true) to allow INSERT and DELETE)`.
+  `UPDATE` and DDL (`CREATE`, `ALTER`, `DROP`) fail either way; use
+  `trex_hana_execute` for those.
+
+### Writing to HANA
+
+```sql
+ATTACH 'hdbsqls://user:pass@hana:39015/HDB' AS h (TYPE hana, SCHEMA 'APP', WRITABLE true);
+
+INSERT INTO h.ITEMS VALUES (1, 'first', 1.50, '2024-01-15');
+INSERT INTO h.ITEMS SELECT * FROM local_items;
+DELETE FROM h.ITEMS WHERE ID = 2;                -- returns the number of rows deleted
+DELETE FROM h.ITEMS WHERE CREATED < '2024-01-01' AND NOTE IS NULL;
+```
+
+`WRITABLE` (`true` or `false`, default `false`) allows `INSERT` and `DELETE`
+against the attached tables. It needs an engine whose storage extension API
+supports writes; on an older engine, `WRITABLE true` fails the ATTACH and the
+catalog stays read-only. `COPY <table> FROM ...` into an attached table is an
+`INSERT` and behaves like one.
+
+HANA databases that trex attaches for its data sources are read-only unless
+the server runs with
+[`TREX_HANA_WRITABLE=true`](../deployment/environment#core-server), which
+attaches every one of them with `WRITABLE true`.
+
+- **INSERT** runs on its own HANA connection as one HANA transaction, which
+  commits when the statement succeeds and rolls back when it fails, so a
+  failed INSERT leaves no rows behind. If the connection is lost before HANA
+  confirms the commit, the INSERT fails, although HANA may still have
+  committed the rows.
+- **Every column is written.** Columns the INSERT does not name are written as
+  NULL, not with their HANA default. An INSERT into a table with an identity
+  column (`GENERATED ... AS IDENTITY`) or a `NOT NULL` column with a default
+  therefore fails unless it names that column with a value, and nullable
+  columns with a default (such as `DEFAULT CURRENT_UTCTIMESTAMP`) get NULL.
+- **Values** arrive with the types the table is read with:
+  - HANA date and time columns take text HANA can parse (`'2024-01-15'`,
+    `'2024-01-15 12:34:56.789'`).
+  - DECIMAL columns are read and written as DOUBLE, so digits beyond a
+    DOUBLE's precision are not kept.
+  - TINYINT columns are read as SMALLINT; a value outside 0 to 255 is left to
+    HANA, which rejects it.
+  - NaN and infinite floating-point values are rejected for every column.
+- **DELETE** sends its `WHERE` clause to HANA as SQL and commits right away.
+  The clause may use comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`),
+  `BETWEEN`, `IN` lists, `IS [NOT] NULL` and boolean columns, combined with
+  `AND`, `OR` and `NOT`. Their operands are columns of the table or
+  constants (prepared-statement parameters count as constants). DECIMAL,
+  REAL and DOUBLE columns can be compared with whole-number constants only,
+  up to 2^53 in magnitude: `AMOUNT = 5`, `AMOUNT = 5.0` and
+  `AMOUNT IN (1, 2, 3)` work, `AMOUNT = 1.5` fails before anything is
+  deleted. HANA's own numeric semantics decide the comparison. A `WHERE`
+  clause with a function call on a column, a subquery, a cast other than a
+  numeric widening, a `USING` join or a `RETURNING` clause fails before
+  anything is deleted. HANA evaluates the clause, so its collation and type
+  conversions decide which rows match. `DELETE` without `WHERE` deletes every
+  row.
+- **Names that differ only by case are refused.** Trex matches table and
+  schema names ignoring case and keeps one spelling of each, so when HANA has
+  two schemas, or two tables or views in one schema, whose names differ only
+  by case (such as `"cohort_x"` and `"COHORT_X"`), a write could reach the
+  wrong one. Before each `INSERT` and `DELETE` the plugin looks the name up on
+  HANA and refuses the write when another spelling exists, with an error that
+  names the colliding objects. Rename one of them, or write with
+  `trex_hana_execute`.
+- **Views are not written to.** `INSERT` and `DELETE` against a HANA view
+  fail.
+- **Not supported**: `UPDATE`, `MERGE`, `RETURNING`, `ON CONFLICT`, and DDL
+  (`CREATE TABLE`, `CREATE TABLE AS`, `ALTER`, `DROP`) fail with an error.
+- **No transactions across statements**: each statement commits on HANA on
+  its own. `ROLLBACK` of a Trex transaction does not undo INSERTs or DELETEs
+  that already ran against HANA.
 
 ## Functions
 

@@ -49,6 +49,7 @@ plugin loaders.
 | `TREX_WEB_NAV_EXTRA` | — | JSON array of extra nav entries (`{path,label,plugin}`) for the web UI, merged on top of the entries plugins declare themselves via `trex.ui.nav`. An entry with the same `path` overrides the declared one. |
 | `ADMIN_EMAIL` | — | Email auto-promoted to `admin` on registration. |
 | `TREX_INITIAL_API_KEY_NAME` | — | Bootstrap API key issued on first start. |
+| `TREX_HANA_WRITABLE` | off | When set to exactly `true`, every HANA database trex attaches is attached with `WRITABLE true`. That makes every schema the configured HANA credential can write to writable by `INSERT` and `DELETE` for anyone who can run SQL against that catalog, not only a results schema. Any other value, or leaving it unset, keeps HANA catalogs read-only. It applies from the next attach: a catalog that is already attached keeps its mode until it is detached. See [SAP HANA](../sql-reference/hana#writing-to-hana). |
 
 ## Authentication
 

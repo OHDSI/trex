@@ -326,10 +326,13 @@ export async function ensureSourceAttached(
     return true;
   }
   if (dialect === "hana") {
-    // Read-only catalog: every HANA schema the user can see is
-    // `<id>__srcdb.<schema>`, read through trex_hana_scan.
+    // Every HANA schema the user can see is `<id>__srcdb.<schema>`. The catalog
+    // is read-only (reads go through trex_hana_scan) unless TREX_HANA_WRITABLE=true.
+    const attachOptions = Deno.env.get("TREX_HANA_WRITABLE") === "true"
+      ? "TYPE hana, WRITABLE true"
+      : "TYPE hana";
     await opts.exec(
-      `ATTACH IF NOT EXISTS '${sqlQuote(hanaConnectionUrl(c))}' AS ${alias} (TYPE hana)`,
+      `ATTACH IF NOT EXISTS '${sqlQuote(hanaConnectionUrl(c))}' AS ${alias} (${attachOptions})`,
     );
     return true;
   }

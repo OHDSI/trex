@@ -431,3 +431,171 @@ def test_attach_type_hana_rejects_unknown_option(node_factory):
     _require_attach_type_hana(node)
     with pytest.raises(RuntimeError, match="Unrecognized option"):
         node.execute(f"ATTACH '{HANA_TEST_URL}' AS h (TYPE hana, FOO 1)")
+
+
+# ---------------------------------------------------------------------------
+# ATTACH ... (TYPE hana, WRITABLE true): INSERT and DELETE through the catalog
+# ---------------------------------------------------------------------------
+
+WRITE_SCHEMA = "TREX_TEST_WRITE"
+
+
+def _hana_exec(node, sql, ignore_errors=False):
+    """Run one HANA statement through trex_hana_execute."""
+    escaped = sql.replace("'", "''")
+    try:
+        node.execute(f"SELECT trex_hana_execute('{HANA_TEST_URL}', '{escaped}')")
+    except RuntimeError as e:
+        if not ignore_errors:
+            raise
+        logger.debug("ignoring %s: %s", type(e).__name__, e)
+
+
+def _create_write_table(node):
+    _hana_exec(node, f"CREATE SCHEMA {WRITE_SCHEMA}", ignore_errors=True)
+    _hana_exec(node, f"DROP TABLE {WRITE_SCHEMA}.W1", ignore_errors=True)
+    _hana_exec(
+        node,
+        f"CREATE COLUMN TABLE {WRITE_SCHEMA}.W1 "
+        "(ID INTEGER, NOTE NVARCHAR(50), AMOUNT DECIMAL(10,2), CREATED DATE)",
+    )
+
+
+def _drop_write_schema(node):
+    _hana_exec(node, f"DROP SCHEMA {WRITE_SCHEMA} CASCADE", ignore_errors=True)
+
+
+def _detach(node, name):
+    try:
+        node.execute(f"DETACH {name}")
+    except RuntimeError as e:
+        logger.debug("ignoring %s: %s", type(e).__name__, e)
+
+
+def _require_attach_writable(node):
+    """Skip unless the engine supports INSERT and DELETE on storage extension catalogs."""
+    _require_attach_type_hana(node)
+    try:
+        node.execute(
+            "ATTACH 'hdbsql://probe:probe@127.0.0.1:1/HDB' AS hana_probe (TYPE hana, WRITABLE true)"
+        )
+    except RuntimeError as e:
+        if "needs an engine that supports INSERT and DELETE" in str(e):
+            pytest.skip("engine has no storage extension write API")
+        return
+    node.execute("DETACH hana_probe")
+
+
+def test_attach_writable_insert_and_delete(node_factory):
+    """INSERT and DELETE against a catalog attached with WRITABLE true reach HANA."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_writable(node)
+    try:
+        _create_write_table(node)
+        node.execute(
+            f"ATTACH '{HANA_TEST_URL}' AS hw (TYPE hana, SCHEMA '{WRITE_SCHEMA}', WRITABLE true)"
+        )
+
+        assert node.execute(
+            "INSERT INTO hw.W1 (ID, NOTE, AMOUNT, CREATED) "
+            "VALUES (1, 'first', 1.5, '2024-01-15'), (2, NULL, 2.25, '2024-01-16')"
+        ) == [(2,)]
+        # AMOUNT and CREATED are omitted, so they are written as NULL.
+        assert node.execute("INSERT INTO hw.W1 (ID, NOTE) VALUES (3, 'O''Brien')") == [(1,)]
+        assert node.execute("SELECT ID, NOTE, AMOUNT, CREATED FROM hw.W1 ORDER BY ID") == [
+            (1, "first", 1.5, "2024-01-15"),
+            (2, None, 2.25, "2024-01-16"),
+            (3, "O'Brien", None, None),
+        ]
+
+        # 5000 rows span several engine chunks, so the sink receives more than one batch.
+        node.execute(
+            "CREATE TEMP TABLE w_src AS SELECT "
+            "(i + 100)::INTEGER AS id, "
+            "'row ' || i AS note, "
+            "(i % 100) / 4 AS amount, "
+            "strftime(DATE '2024-01-01' + (i % 365)::INTEGER, '%Y-%m-%d') AS created "
+            "FROM range(5000) t(i)"
+        )
+        assert node.execute("INSERT INTO hw.W1 SELECT * FROM w_src") == [(5000,)]
+        assert node.execute(
+            "SELECT ID, NOTE, AMOUNT, CREATED FROM hw.W1 WHERE ID >= 100 ORDER BY ID"
+        ) == node.execute("SELECT id, note, amount, created FROM w_src ORDER BY id")
+
+        assert node.execute("DELETE FROM hw.W1 WHERE ID = 2") == [(1,)]
+        assert node.execute(
+            "DELETE FROM hw.W1 WHERE ID IN (100, 101, 102, 103, 104, 99999)"
+        ) == [(5,)]
+        assert node.execute("SELECT count(*) FROM hw.W1") == [(4997,)]
+        assert node.execute("SELECT ID FROM hw.W1 WHERE ID < 100 ORDER BY ID") == [(1,), (3,)]
+        assert node.execute("DELETE FROM hw.W1") == [(4997,)]
+        assert node.execute("SELECT count(*) FROM hw.W1") == [(0,)]
+    finally:
+        _detach(node, "hw")
+        _drop_write_schema(node)
+
+
+def test_attach_without_writable_rejects_insert_and_delete(node_factory):
+    """Without WRITABLE true, INSERT and DELETE fail and HANA is left unchanged."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_writable(node)
+    try:
+        _create_write_table(node)
+        _hana_exec(node, f"INSERT INTO {WRITE_SCHEMA}.W1 (ID) VALUES (1)")
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hr (TYPE hana, SCHEMA '{WRITE_SCHEMA}')")
+        read_only = (
+            r"Cannot modify HANA database: it was attached read-only "
+            r"\(ATTACH \.\.\. \(TYPE hana, WRITABLE true\) to allow INSERT and DELETE\)"
+        )
+        with pytest.raises(RuntimeError, match=read_only):
+            node.execute("INSERT INTO hr.W1 (ID) VALUES (2)")
+        with pytest.raises(RuntimeError, match=read_only):
+            node.execute("DELETE FROM hr.W1 WHERE ID = 1")
+        assert node.execute("SELECT ID FROM hr.W1") == [(1,)]
+        _detach(node, "hr")
+
+        with pytest.raises(RuntimeError, match="WRITABLE must be true or false"):
+            node.execute(f"ATTACH '{HANA_TEST_URL}' AS hm (TYPE hana, WRITABLE 'maybe')")
+    finally:
+        _detach(node, "hr")
+        _detach(node, "hm")
+        _drop_write_schema(node)
+
+
+def _hana_ids(node, quoted_table):
+    """IDs of a HANA table read directly, bypassing the catalog."""
+    query = f"SELECT ID FROM {WRITE_SCHEMA}.{quoted_table} ORDER BY ID".replace("'", "''")
+    return node.execute(f"SELECT * FROM trex_hana_scan('{query}', '{HANA_TEST_URL}')")
+
+
+def test_attach_writable_refuses_names_differing_only_by_case(node_factory):
+    """INSERT and DELETE are refused when two HANA tables differ only by case."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_writable(node)
+    try:
+        _hana_exec(node, f"CREATE SCHEMA {WRITE_SCHEMA}", ignore_errors=True)
+        for table, first_id in (('"cohort_x"', 1), ('"COHORT_X"', 2)):
+            _hana_exec(node, f"DROP TABLE {WRITE_SCHEMA}.{table}", ignore_errors=True)
+            _hana_exec(node, f"CREATE COLUMN TABLE {WRITE_SCHEMA}.{table} (ID INTEGER)")
+            _hana_exec(node, f"INSERT INTO {WRITE_SCHEMA}.{table} (ID) VALUES ({first_id})")
+        node.execute(
+            f"ATTACH '{HANA_TEST_URL}' AS hw (TYPE hana, SCHEMA '{WRITE_SCHEMA}', WRITABLE true)"
+        )
+
+        ambiguous = (
+            rf'"{WRITE_SCHEMA}"\."COHORT_X" and "{WRITE_SCHEMA}"\."cohort_x" differ only by case, '
+            r"so the name is ambiguous and writes are refused"
+        )
+        for table in ('"cohort_x"', '"COHORT_X"'):
+            with pytest.raises(RuntimeError, match=ambiguous):
+                node.execute(f"DELETE FROM hw.{table}")
+            with pytest.raises(RuntimeError, match=ambiguous):
+                node.execute(f"DELETE FROM hw.{table} WHERE ID = 1")
+            with pytest.raises(RuntimeError, match=ambiguous):
+                node.execute(f"INSERT INTO hw.{table} (ID) VALUES (3)")
+
+        assert _hana_ids(node, '"cohort_x"') == [(1,)]
+        assert _hana_ids(node, '"COHORT_X"') == [(2,)]
+    finally:
+        _detach(node, "hw")
+        _drop_write_schema(node)
