@@ -86,8 +86,21 @@ itself. The attached database is a read-only catalog:
 - Schemas and tables are listed lazily and cached until `DETACH`; detach and
   attach again to see new HANA tables.
 - Each table is read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
-  Its columns are learned on first use with a `LIMIT 1` probe, so listing a
-  whole schema (e.g. `SHOW ALL TABLES`) probes every table in it.
+- **Columns** come from HANA's catalog (`SYS.TABLE_COLUMNS`,
+  `SYS.VIEW_COLUMNS`), read with one query per schema and reused for 60
+  seconds, so listing a whole schema (e.g. `SHOW ALL TABLES`,
+  `information_schema.tables`) costs one round trip per schema rather than one
+  per table. A table created in HANA after its schema was read is found by
+  reading the schema again. A table's columns are fixed when it is first used
+  and kept until `DETACH`.
+- A table whose columns cannot be read from the catalog (no privilege on the
+  `SYS` views, a server older than data format version 8) or whose column
+  types cannot be mapped with certainty (spatial types, `BINTEXT`, arrays,
+  user-defined types) falls back to probing the table with a `LIMIT 1` query
+  on first use, as `trex_hana_scan` does; it shows up in listings as that
+  probe binds it.
+- A table you cannot select from now appears in listings with its catalog
+  columns, and fails when queried.
 - `CREATE`, `INSERT`, `UPDATE`, `DELETE`, `DROP` against it fail as read-only;
   use `trex_hana_execute` to change HANA.
 

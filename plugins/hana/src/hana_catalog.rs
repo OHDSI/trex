@@ -1,20 +1,243 @@
 //! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'])`: a read-only catalog of HANA schemas, tables and views,
 //! each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
+//!
+//! A table's columns are declared from HANA's catalog (`SYS.TABLE_COLUMNS`, `SYS.VIEW_COLUMNS`), read once per
+//! schema, so listing tables does not probe each one. A table whose columns cannot be read or whose types cannot be
+//! declared with certainty is left to the scan's own bind.
 
 use duckdb_neo::{
-    Error as NeoError, FromValue, Result, ToValue,
-    connection::Context,
+    Error as NeoError, FromValue, Parameters, Result, ToValue,
+    connection::{Context, FFILink},
     extension::Extension,
+    logical_type::LogicalTypeID as LogicalTypeId,
     storage_extension::{AttachInfo, NameList, StorageExtensionBuilder, StorageExtensionCallbacks, TableBind},
 };
+use hdbconnect::{Connection as HanaConnection, TypeId};
+use std::collections::HashMap;
 use std::error::Error;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::hana_scan::{safe_hana_connect, validate_hana_connection};
+use crate::hana_scan::{HanaLogger, engine_type, safe_hana_connect, validate_hana_connection};
 
 pub struct HanaStorage;
 
 pub struct HanaCatalog {
     url: String,
+    columns: ColumnCache,
+}
+
+/// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
+/// own bind: its columns could not be read, or one of them has a type that cannot be declared with certainty.
+pub type TableColumns = Option<Vec<(String, LogicalTypeId)>>;
+
+/// The columns of every table and view of one schema, by object name.
+pub type SchemaColumns = HashMap<String, TableColumns>;
+
+/// The data format version the type mapping is written for. hdbconnect asks for it; an older server answers with a
+/// lower one, under which several types travel under other wire types (BOOLEAN as TINYINT, for instance).
+const CATALOG_DATA_FORMAT_VERSION: u8 = 8;
+
+/// The HANA wire type the scan sees for a column declared as `type_name`, at [`CATALOG_DATA_FORMAT_VERSION`].
+/// `length` and `scale` are the catalog's `LENGTH` (the precision, for DECIMAL) and `SCALE`. `None` for every type
+/// whose wire type is not known with certainty.
+pub(crate) fn catalog_type_id(type_name: &str, length: Option<i32>, scale: Option<i32>) -> Option<TypeId> {
+    Some(match type_name {
+        "BOOLEAN" => TypeId::BOOLEAN,
+        "TINYINT" => TypeId::TINYINT,
+        "SMALLINT" => TypeId::SMALLINT,
+        "INTEGER" => TypeId::INT,
+        "BIGINT" => TypeId::BIGINT,
+        "REAL" => TypeId::REAL,
+        "DOUBLE" => TypeId::DOUBLE,
+        "DECIMAL" => match (length, scale) {
+            (Some(precision), Some(_)) if precision <= 18 => TypeId::FIXED8,
+            (Some(precision), Some(_)) if precision <= 28 => TypeId::FIXED12,
+            (Some(precision), Some(_)) if precision <= 38 => TypeId::FIXED16,
+            _ => TypeId::DECIMAL,
+        },
+        "SMALLDECIMAL" => TypeId::DECIMAL,
+        "CHAR" => TypeId::CHAR,
+        "VARCHAR" => TypeId::VARCHAR,
+        "NCHAR" => TypeId::NCHAR,
+        "NVARCHAR" => TypeId::NVARCHAR,
+        "ALPHANUM" => TypeId::ALPHANUM,
+        "SHORTTEXT" => TypeId::SHORTTEXT,
+        "CLOB" => TypeId::CLOB,
+        "NCLOB" => TypeId::NCLOB,
+        "TEXT" => TypeId::TEXT,
+        "BINARY" => TypeId::BINARY,
+        "VARBINARY" => TypeId::VARBINARY,
+        "BLOB" => TypeId::BLOB,
+        "DATE" | "DAYDATE" => TypeId::DAYDATE,
+        "TIME" | "SECONDTIME" => TypeId::SECONDTIME,
+        "SECONDDATE" => TypeId::SECONDDATE,
+        "TIMESTAMP" | "LONGDATE" => TypeId::LONGDATE,
+        _ => return None,
+    })
+}
+
+/// The engine type the scan binds a column declared as `type_name` to, or `None` when it is not known.
+pub(crate) fn catalog_engine_type(type_name: &str, length: Option<i32>, scale: Option<i32>) -> Option<LogicalTypeId> {
+    catalog_type_id(type_name, length, scale).map(engine_type)
+}
+
+/// One row of [`schema_columns_query`]. `column` is `None` for an object without column rows.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CatalogRow {
+    pub object: String,
+    pub column: Option<String>,
+    pub position: Option<i32>,
+    pub type_name: Option<String>,
+    pub length: Option<i32>,
+    pub scale: Option<i32>,
+}
+
+/// Every table and view of `schema`, each with its columns. Objects without column rows still come back (with NULL
+/// columns), so a table missing from the result was created after it was read.
+pub(crate) fn schema_columns_query(schema: &str) -> String {
+    let schema = quote_literal(schema);
+    format!(
+        "SELECT T.TABLE_NAME, C.COLUMN_NAME, C.POSITION, C.DATA_TYPE_NAME, C.LENGTH, C.SCALE \
+         FROM SYS.TABLES T LEFT JOIN SYS.TABLE_COLUMNS C \
+         ON C.SCHEMA_NAME = T.SCHEMA_NAME AND C.TABLE_NAME = T.TABLE_NAME \
+         WHERE T.SCHEMA_NAME = {schema} \
+         UNION ALL \
+         SELECT V.VIEW_NAME, C.COLUMN_NAME, C.POSITION, C.DATA_TYPE_NAME, C.LENGTH, C.SCALE \
+         FROM SYS.VIEWS V LEFT JOIN SYS.VIEW_COLUMNS C \
+         ON C.SCHEMA_NAME = V.SCHEMA_NAME AND C.VIEW_NAME = V.VIEW_NAME \
+         WHERE V.SCHEMA_NAME = {schema} \
+         ORDER BY 1, 3"
+    )
+}
+
+/// Groups catalog rows into the columns of each object, in `POSITION` order.
+pub(crate) fn group_rows(rows: impl IntoIterator<Item = CatalogRow>) -> SchemaColumns {
+    type Positioned = Vec<(i32, String, LogicalTypeId)>;
+    let mut objects: HashMap<String, Option<Positioned>> = HashMap::new();
+    for row in rows {
+        let columns = objects.entry(row.object).or_insert_with(|| Some(Vec::new()));
+        let Some(name) = row.column else { continue };
+        let declared = match (row.position, row.type_name.as_deref()) {
+            (Some(position), Some(type_name)) => {
+                catalog_engine_type(type_name, row.length, row.scale).map(|engine| (position, name, engine))
+            }
+            _ => None,
+        };
+        match (columns.as_mut(), declared) {
+            (Some(list), Some(column)) => list.push(column),
+            _ => *columns = None,
+        }
+    }
+    objects
+        .into_iter()
+        .map(|(object, columns)| {
+            let columns = columns.filter(|list| !list.is_empty()).map(|mut list| {
+                list.sort_by_key(|(position, _, _)| *position);
+                list.into_iter().map(|(_, name, engine)| (name, engine)).collect()
+            });
+            (object, columns)
+        })
+        .collect()
+}
+
+/// Reads the columns of every table and view of `schema` in one query.
+pub fn load_schema_columns(connection: &HanaConnection, schema: &str) -> std::result::Result<SchemaColumns, String> {
+    let version =
+        connection.data_format_version_2().map_err(|e| format!("cannot read the data format version: {e}"))?;
+    if version < CATALOG_DATA_FORMAT_VERSION {
+        return Err(format!(
+            "data format version {version} is below {CATALOG_DATA_FORMAT_VERSION}, column types are probed instead"
+        ));
+    }
+    let result_set =
+        connection.query(schema_columns_query(schema)).map_err(|e| format!("HANA column catalog query failed: {e}"))?;
+    let mut rows = Vec::new();
+    for row in result_set {
+        let row = row.map_err(|e| format!("HANA column catalog row read failed: {e}"))?;
+        let text = |i: usize| row[i].clone().try_into::<Option<String>>().ok().flatten();
+        let int = |i: usize| row[i].clone().try_into::<Option<i32>>().ok().flatten();
+        let Some(object) = text(0) else { continue };
+        rows.push(CatalogRow {
+            object,
+            column: text(1),
+            position: int(2),
+            type_name: text(3),
+            length: int(4),
+            scale: int(5),
+        });
+    }
+    Ok(group_rows(rows))
+}
+
+/// How long a schema's column catalog is trusted. A table altered or recreated in HANA after its schema was read
+/// would otherwise be declared with its old columns, and every query of it would fail until DETACH.
+const SCHEMA_COLUMNS_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+enum SchemaState {
+    Loaded(Arc<SchemaColumns>),
+    Unavailable,
+}
+
+/// The column catalog of each schema with the time it was read. The lock is held only to read or replace an entry,
+/// never across a load: two callbacks asking for the same schema at once may both load it, and the later answer wins.
+#[derive(Default)]
+struct ColumnCache {
+    schemas: Mutex<HashMap<String, (SchemaState, Instant)>>,
+}
+
+impl ColumnCache {
+    fn get(&self, schema: &str, now: Instant) -> Option<SchemaState> {
+        let schemas = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, loaded_at) = schemas.get(schema)?;
+        (now.saturating_duration_since(*loaded_at) < SCHEMA_COLUMNS_TTL).then(|| state.clone())
+    }
+
+    fn store(&self, schema: &str, state: SchemaState, now: Instant) {
+        self.schemas.lock().unwrap_or_else(|e| e.into_inner()).insert(schema.to_owned(), (state, now));
+    }
+
+    fn load<F>(&self, schema: &str, now: Instant, load: &F) -> Option<Arc<SchemaColumns>>
+    where
+        F: Fn(&str) -> std::result::Result<SchemaColumns, String>,
+    {
+        match load(schema) {
+            Ok(columns) => {
+                let columns = Arc::new(columns);
+                self.store(schema, SchemaState::Loaded(columns.clone()), now);
+                Some(columns)
+            }
+            Err(e) => {
+                HanaLogger::warn("CATALOG", &format!("columns of schema {schema} are probed per table: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The declared columns of `schema.table` at `now`. A schema is loaded on first use and again once its entry is
+    /// older than [`SCHEMA_COLUMNS_TTL`]; a table missing from an entry loaded earlier reloads the schema once. A
+    /// schema whose load failed is not retried until its entry expires.
+    fn table_columns<F>(&self, schema: &str, table: &str, now: Instant, load: F) -> TableColumns
+    where
+        F: Fn(&str) -> std::result::Result<SchemaColumns, String>,
+    {
+        let columns = match self.get(schema, now) {
+            Some(SchemaState::Unavailable) => return None,
+            Some(SchemaState::Loaded(columns)) => columns,
+            None => {
+                let Some(columns) = self.load(schema, now, &load) else {
+                    self.store(schema, SchemaState::Unavailable, now);
+                    return None;
+                };
+                return columns.get(table).cloned().flatten();
+            }
+        };
+        if let Some(table_columns) = columns.get(table) {
+            return table_columns.clone();
+        }
+        self.load(schema, now, &load)?.get(table).cloned().flatten()
+    }
 }
 
 fn neo_error(error: Box<dyn Error>) -> NeoError {
@@ -30,7 +253,7 @@ fn quote_identifier(value: &str) -> String {
 }
 
 /// The query that reads one table, as passed to `trex_hana_scan`.
-pub(crate) fn scan_query(schema: &str, table: &str) -> String {
+pub fn scan_query(schema: &str, table: &str) -> String {
     format!("SELECT * FROM {}.{}", quote_identifier(schema), quote_identifier(table))
 }
 
@@ -80,7 +303,7 @@ impl StorageExtensionCallbacks for HanaStorage {
         }
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
-        Ok(HanaCatalog { url })
+        Ok(HanaCatalog { url, columns: ColumnCache::default() })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
@@ -109,7 +332,15 @@ impl StorageExtensionCallbacks for HanaStorage {
     ) -> Result<()> {
         bind.set_function_name("trex_hana_scan")?;
         bind.add_parameter(scan_query(schema, table).as_str().value(context)?)?;
-        bind.add_parameter(catalog.url.as_str().value(context)?)
+        bind.add_parameter(catalog.url.as_str().value(context)?)?;
+        let columns = catalog.columns.table_columns(schema, table, Instant::now(), |schema| {
+            let connection = safe_hana_connect(catalog.url.clone()).map_err(|e| e.to_string())?;
+            load_schema_columns(&connection, schema)
+        });
+        for (name, engine) in columns.unwrap_or_default() {
+            bind.add_column(&name, &context.logical_type_create_from_id(engine, Parameters::None)?)?;
+        }
+        Ok(())
     }
 }
 
@@ -162,6 +393,7 @@ fn engine_has_storage_extension_api() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn scan_query_quotes_identifiers() {
@@ -180,5 +412,311 @@ mod tests {
     #[test]
     fn quote_literal_escapes() {
         assert_eq!(quote_literal("O'Brien"), "'O''Brien'");
+    }
+
+    /// A catalog type name with its LENGTH and SCALE, the wire types the scan may see for it, and the engine type.
+    type CoveredType = (&'static str, Option<i32>, Option<i32>, Vec<TypeId>, LogicalTypeId);
+
+    fn covered_types() -> Vec<CoveredType> {
+        use LogicalTypeId::*;
+        vec![
+            ("BOOLEAN", None, None, vec![TypeId::BOOLEAN], Boolean),
+            ("TINYINT", None, None, vec![TypeId::TINYINT], SmallInt),
+            ("SMALLINT", None, None, vec![TypeId::SMALLINT], SmallInt),
+            ("INTEGER", None, None, vec![TypeId::INT], Integer),
+            ("BIGINT", None, None, vec![TypeId::BIGINT], BigInt),
+            ("REAL", None, None, vec![TypeId::REAL], Float),
+            ("DOUBLE", None, None, vec![TypeId::DOUBLE], Double),
+            ("DECIMAL", Some(10), Some(2), vec![TypeId::FIXED8, TypeId::DECIMAL], Double),
+            ("DECIMAL", Some(18), Some(0), vec![TypeId::FIXED8, TypeId::DECIMAL], Double),
+            ("DECIMAL", Some(28), Some(4), vec![TypeId::FIXED12, TypeId::DECIMAL], Double),
+            ("DECIMAL", Some(38), Some(10), vec![TypeId::FIXED16, TypeId::DECIMAL], Double),
+            ("DECIMAL", Some(34), None, vec![TypeId::DECIMAL], Double),
+            ("SMALLDECIMAL", Some(16), None, vec![TypeId::DECIMAL], Double),
+            ("CHAR", Some(1), None, vec![TypeId::CHAR], Varchar),
+            ("VARCHAR", Some(50), None, vec![TypeId::VARCHAR, TypeId::NVARCHAR, TypeId::STRING], Varchar),
+            ("NCHAR", Some(1), None, vec![TypeId::NCHAR], Varchar),
+            ("NVARCHAR", Some(50), None, vec![TypeId::NVARCHAR, TypeId::NSTRING], Varchar),
+            ("ALPHANUM", Some(10), None, vec![TypeId::ALPHANUM, TypeId::NVARCHAR], Varchar),
+            ("SHORTTEXT", Some(10), None, vec![TypeId::SHORTTEXT, TypeId::NVARCHAR], Varchar),
+            ("CLOB", None, None, vec![TypeId::CLOB], Varchar),
+            ("NCLOB", None, None, vec![TypeId::NCLOB], Varchar),
+            ("TEXT", None, None, vec![TypeId::TEXT, TypeId::NCLOB], Varchar),
+            ("BINARY", Some(16), None, vec![TypeId::BINARY], Blob),
+            ("VARBINARY", Some(16), None, vec![TypeId::VARBINARY], Blob),
+            ("BLOB", None, None, vec![TypeId::BLOB, TypeId::BLOCATOR], Blob),
+            ("DATE", None, None, vec![TypeId::DAYDATE], Varchar),
+            ("DAYDATE", None, None, vec![TypeId::DAYDATE], Varchar),
+            ("TIME", None, None, vec![TypeId::SECONDTIME], Varchar),
+            ("SECONDTIME", None, None, vec![TypeId::SECONDTIME], Varchar),
+            ("SECONDDATE", None, None, vec![TypeId::SECONDDATE], Varchar),
+            ("TIMESTAMP", Some(27), Some(7), vec![TypeId::LONGDATE], Varchar),
+            ("LONGDATE", None, None, vec![TypeId::LONGDATE], Varchar),
+        ]
+    }
+
+    #[test]
+    fn catalog_types_match_the_scan() {
+        for (name, length, scale, wire_types, expected) in covered_types() {
+            let wire = catalog_type_id(name, length, scale).unwrap_or_else(|| panic!("{name} is not mapped"));
+            assert!(wire_types.contains(&wire), "{name}: wire type {wire:?} not in {wire_types:?}");
+            for wire in wire_types {
+                assert_eq!(engine_type(wire), expected, "{name} sent as {wire:?}");
+            }
+            assert_eq!(catalog_engine_type(name, length, scale), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_scan_type_is_covered_or_wire_only() {
+        let covered: Vec<TypeId> = covered_types()
+            .into_iter()
+            .filter_map(|(name, length, scale, _, _)| catalog_type_id(name, length, scale))
+            .collect();
+        // Transport forms that never appear as a declared DATA_TYPE_NAME; covered through the names above.
+        let wire_only = [
+            TypeId::STRING,
+            TypeId::NSTRING,
+            TypeId::BLOCATOR,
+            TypeId::BSTRING,
+            TypeId::FIXED8,
+            TypeId::FIXED12,
+            TypeId::FIXED16,
+        ];
+        // Declared types whose wire type is not certain; left to the scan's own bind.
+        let fallback = [TypeId::BINTEXT, TypeId::GEOMETRY, TypeId::POINT];
+        let all = [
+            TypeId::TINYINT,
+            TypeId::SMALLINT,
+            TypeId::INT,
+            TypeId::BIGINT,
+            TypeId::DECIMAL,
+            TypeId::REAL,
+            TypeId::DOUBLE,
+            TypeId::CHAR,
+            TypeId::VARCHAR,
+            TypeId::NCHAR,
+            TypeId::NVARCHAR,
+            TypeId::BINARY,
+            TypeId::VARBINARY,
+            TypeId::CLOB,
+            TypeId::NCLOB,
+            TypeId::BLOB,
+            TypeId::BOOLEAN,
+            TypeId::STRING,
+            TypeId::NSTRING,
+            TypeId::BLOCATOR,
+            TypeId::BSTRING,
+            TypeId::TEXT,
+            TypeId::SHORTTEXT,
+            TypeId::BINTEXT,
+            TypeId::ALPHANUM,
+            TypeId::LONGDATE,
+            TypeId::SECONDDATE,
+            TypeId::DAYDATE,
+            TypeId::SECONDTIME,
+            TypeId::GEOMETRY,
+            TypeId::POINT,
+            TypeId::FIXED8,
+            TypeId::FIXED12,
+            TypeId::FIXED16,
+        ];
+        for id in all {
+            assert!(
+                covered.contains(&id) || wire_only.contains(&id) || fallback.contains(&id),
+                "{id:?} is neither declared, wire-only nor a fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_types_fall_back() {
+        for name in [
+            "ST_GEOMETRY",
+            "ST_POINT",
+            "BINTEXT",
+            "FLOAT",
+            "ARRAY",
+            "INTEGER ARRAY",
+            "TABLE",
+            "MY_STRUCTURED_TYPE",
+            "integer",
+            "",
+        ] {
+            assert_eq!(catalog_type_id(name, Some(10), Some(2)), None, "{name}");
+        }
+    }
+
+    fn row(object: &str, column: &str, position: i32, type_name: &str) -> CatalogRow {
+        CatalogRow {
+            object: object.into(),
+            column: Some(column.into()),
+            position: Some(position),
+            type_name: Some(type_name.into()),
+            length: None,
+            scale: None,
+        }
+    }
+
+    #[test]
+    fn group_rows_orders_columns_by_position() {
+        let columns = group_rows(vec![
+            row("PERSON", "BIRTH", 3, "DATE"),
+            row("CONCEPT", "CONCEPT_ID", 1, "INTEGER"),
+            row("PERSON", "PERSON_ID", 1, "BIGINT"),
+            row("PERSON", "GENDER", 2, "NVARCHAR"),
+        ]);
+        assert_eq!(
+            columns["PERSON"],
+            Some(vec![
+                ("PERSON_ID".to_string(), LogicalTypeId::BigInt),
+                ("GENDER".to_string(), LogicalTypeId::Varchar),
+                ("BIRTH".to_string(), LogicalTypeId::Varchar),
+            ])
+        );
+        assert_eq!(columns["CONCEPT"], Some(vec![("CONCEPT_ID".to_string(), LogicalTypeId::Integer)]));
+    }
+
+    #[test]
+    fn group_rows_leaves_unknown_tables_to_the_scan() {
+        let columns = group_rows(vec![
+            row("SHAPES", "ID", 1, "INTEGER"),
+            row("SHAPES", "SHAPE", 2, "ST_GEOMETRY"),
+            row("SHAPES", "NAME", 3, "NVARCHAR"),
+            CatalogRow { object: "BROKEN_VIEW".into(), ..Default::default() },
+            CatalogRow { position: None, ..row("NO_POSITION", "A", 1, "INTEGER") },
+        ]);
+        assert_eq!(columns.len(), 3);
+        assert_eq!(columns["SHAPES"], None);
+        assert_eq!(columns["BROKEN_VIEW"], None);
+        assert_eq!(columns["NO_POSITION"], None);
+    }
+
+    fn schema_with(tables: &[&str]) -> SchemaColumns {
+        tables.iter().map(|t| (t.to_string(), Some(vec![("ID".to_string(), LogicalTypeId::Integer)]))).collect()
+    }
+
+    #[test]
+    fn cache_loads_a_schema_once() {
+        let cache = ColumnCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            Ok(schema_with(&["A", "B"]))
+        };
+        assert!(cache.table_columns("S", "A", now, load).is_some());
+        assert!(cache.table_columns("S", "B", now, load).is_some());
+        assert_eq!(loads.get(), 1);
+        assert!(cache.table_columns("T", "A", now, load).is_some());
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn cache_miss_reloads_once() {
+        let cache = ColumnCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            Ok(if loads.get() == 1 { schema_with(&["A"]) } else { schema_with(&["A", "NEW"]) })
+        };
+        assert!(cache.table_columns("S", "A", now, load).is_some());
+        assert!(cache.table_columns("S", "NEW", now, load).is_some());
+        assert_eq!(loads.get(), 2);
+        assert!(cache.table_columns("S", "NEW", now, load).is_some());
+        assert_eq!(loads.get(), 2);
+        assert!(cache.table_columns("S", "GONE", now, load).is_none());
+        assert_eq!(loads.get(), 3);
+    }
+
+    #[test]
+    fn cache_does_not_reload_a_table_missing_from_a_fresh_load() {
+        let cache = ColumnCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            Ok(schema_with(&["A"]))
+        };
+        assert!(cache.table_columns("S", "MISSING", now, load).is_none());
+        assert_eq!(loads.get(), 1);
+    }
+
+    #[test]
+    fn cache_does_not_retry_a_schema_that_failed() {
+        let cache = ColumnCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            Err("insufficient privilege".to_string())
+        };
+        assert!(cache.table_columns("S", "A", now, load).is_none());
+        assert!(cache.table_columns("S", "B", now, load).is_none());
+        assert_eq!(loads.get(), 1);
+    }
+
+    #[test]
+    fn cache_keeps_a_loaded_schema_when_a_reload_fails() {
+        let cache = ColumnCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            if loads.get() == 1 { Ok(schema_with(&["A"])) } else { Err("connection lost".to_string()) }
+        };
+        assert!(cache.table_columns("S", "A", now, load).is_some());
+        assert!(cache.table_columns("S", "NEW", now, load).is_none());
+        assert!(cache.table_columns("S", "A", now, load).is_some());
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn cache_reloads_an_expired_schema_once() {
+        let cache = ColumnCache::default();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            Ok(schema_with(&["A", "B"]))
+        };
+        let start = Instant::now();
+        assert!(cache.table_columns("S", "A", start, load).is_some());
+        let fresh = start + SCHEMA_COLUMNS_TTL - Duration::from_secs(1);
+        assert!(cache.table_columns("S", "B", fresh, load).is_some());
+        assert_eq!(loads.get(), 1);
+        let expired = start + SCHEMA_COLUMNS_TTL;
+        assert!(cache.table_columns("S", "A", expired, load).is_some());
+        assert!(cache.table_columns("S", "B", expired, load).is_some());
+        assert_eq!(loads.get(), 2);
+        assert!(cache.table_columns("S", "NEW", expired, load).is_none());
+        assert_eq!(loads.get(), 3);
+    }
+
+    #[test]
+    fn cache_retries_a_failed_schema_once_it_expires() {
+        let cache = ColumnCache::default();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            if loads.get() == 1 { Err("connection lost".to_string()) } else { Ok(schema_with(&["A"])) }
+        };
+        let start = Instant::now();
+        assert!(cache.table_columns("S", "A", start, load).is_none());
+        assert!(cache.table_columns("S", "A", start + Duration::from_secs(1), load).is_none());
+        assert_eq!(loads.get(), 1);
+        assert!(cache.table_columns("S", "A", start + SCHEMA_COLUMNS_TTL, load).is_some());
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn schema_columns_query_reads_tables_and_views_of_one_schema() {
+        let query = schema_columns_query("O'S");
+        assert!(query.contains("WHERE T.SCHEMA_NAME = 'O''S'"));
+        assert!(query.contains("WHERE V.SCHEMA_NAME = 'O''S'"));
+        assert!(query.contains("SYS.TABLE_COLUMNS"));
+        assert!(query.contains("SYS.VIEW_COLUMNS"));
+        assert!(query.ends_with("ORDER BY 1, 3"));
+        assert!(!query.contains("  "));
     }
 }

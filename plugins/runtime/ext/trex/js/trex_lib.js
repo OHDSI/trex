@@ -8,7 +8,7 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { redactSecrets } from "ext:trex/redact.js";
+import { buildPostgresAttachSql, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 
 const ops = core.ops;
@@ -123,7 +123,7 @@ export class DatabaseManager {
 		try {
 			op_execute_query("memory", `SELECT update_db_credentials('${btoa(JSON.stringify(credentials))}')`, []);
 		} catch (e) {
-			console.error("Failed to update database credentials:", e);
+			console.error(`Failed to update database credentials: ${redactSecrets(e?.message ?? String(e))}`);
 		}
 		this.#updatePublications();
 	}
@@ -144,9 +144,7 @@ export class DatabaseManager {
         
 		op_execute_query("memory","INSTALL postgres",[]);
 		op_execute_query("memory","LOAD postgres",[]);
-		op_execute_query("memory",
-        `ATTACH IF NOT EXISTS 'host=${credentials.host} port=${credentials.port} dbname=${credentials.databaseName} user=${credentials.user} password=${credentials.password}' AS ${name} (TYPE postgres)`, []
-        );
+		op_execute_query("memory", buildPostgresAttachSql(name, credentials), []);
     }
 
 	#add_bigquery(
@@ -215,7 +213,7 @@ export class DatabaseManager {
 				}
 				this.#add_duckdb(`${c.id}`);
 			} catch(e) {
-				console.log(`TREX WARN: failed to attach database ${c.id}: ${e.message}`);
+				console.log(`TREX WARN: failed to attach database ${c.id}: ${redactSecrets(e?.message ?? String(e))}`);
 			}
 		}
 	}

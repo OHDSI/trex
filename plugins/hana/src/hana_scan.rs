@@ -510,6 +510,42 @@ pub fn safe_hana_connect(url: String) -> Result<HanaConnection, Box<dyn Error>> 
     }
 }
 
+/// The result columns of `query` as the scan binds them: the name and HANA wire type of each, read from the
+/// metadata of a one-row probe.
+fn probe_columns(connection: &HanaConnection, query: &str) -> Result<Vec<(String, hdbconnect::TypeId)>, String> {
+    connection
+        .prepare(query)
+        .map_err(|e| format!("Query prepare failed: {:?}", e))?;
+    let result_set = connection
+        .query(format!("SELECT * FROM ({}) AS subquery LIMIT 1", query))
+        .map_err(|e| format!("Schema detection failed: {:?}", e))?;
+    // metadata() clones an Arc, so the probe ResultSet can be dropped immediately. Releasing its cursor here is
+    // required because init reuses this same pooled connection for the real query.
+    let metadata = result_set.metadata();
+    drop(result_set);
+    Ok(metadata
+        .iter()
+        .map(|field| {
+            let name = if field.displayname().is_empty() { field.columnname() } else { field.displayname() };
+            (name.to_string(), field.type_id())
+        })
+        .collect())
+}
+
+/// The engine type of a result column of HANA wire type `hana_type`, as the scan declares it.
+pub(crate) fn engine_type(hana_type: hdbconnect::TypeId) -> LogicalTypeId {
+    output_type(map_hana_type(hana_type))
+}
+
+/// The columns the scan of `query` binds to, with their engine types; an error when the query cannot be probed
+/// (the scan then falls back to a single VARCHAR column).
+pub fn scan_columns(connection: &HanaConnection, query: &str) -> Result<Vec<(String, LogicalTypeId)>, String> {
+    Ok(probe_columns(connection, query)?
+        .into_iter()
+        .map(|(name, hana_type)| (name, engine_type(hana_type)))
+        .collect())
+}
+
 pub struct HanaScanVTab;
 
 impl HanaScanVTab {
@@ -555,44 +591,21 @@ impl HanaScanVTab {
             )
         };
         let (column_names, column_types, temporal_cols) = match crate::hana_session_pool::get_or_create(session_id, &url) {
-            Ok(connection) => match connection.prepare(&query) {
-                Ok(_prepared) => {
-                    match connection.query(&format!("SELECT * FROM ({}) AS subquery LIMIT 1", query)) {
-                        Ok(result_set) => {
-                            // metadata() clones an Arc, so the probe ResultSet
-                            // can be dropped immediately. Releasing its cursor
-                            // here is required because init reuses this same
-                            // pooled connection for the real query.
-                            let metadata = result_set.metadata();
-                            drop(result_set);
-                            let mut names = Vec::new();
-                            let mut types = Vec::new();
-                            let mut temporal = Vec::new();
-                            for field_metadata in metadata.iter() {
-                                let column_name = if field_metadata.displayname().is_empty() {
-                                    field_metadata.columnname().to_string()
-                                } else {
-                                    field_metadata.displayname().to_string()
-                                };
-                                let hana_type = field_metadata.type_id();
-                                names.push(column_name);
-                                types.push(map_hana_type(hana_type));
-                                temporal.push(is_temporal_type(hana_type));
-                            }
-                            if names.is_empty() {
-                                fallback()
-                            } else {
-                                (names, types, temporal)
-                            }
-                        }
-                        Err(e) => {
-                            hana_warn!("SCHEMA", "Schema detection failed: {:?}", e);
-                            fallback()
-                        }
+            Ok(connection) => match probe_columns(&connection, &query) {
+                Ok(columns) if !columns.is_empty() => {
+                    let mut names = Vec::with_capacity(columns.len());
+                    let mut types = Vec::with_capacity(columns.len());
+                    let mut temporal = Vec::with_capacity(columns.len());
+                    for (name, hana_type) in columns {
+                        names.push(name);
+                        types.push(map_hana_type(hana_type));
+                        temporal.push(is_temporal_type(hana_type));
                     }
+                    (names, types, temporal)
                 }
+                Ok(_) => fallback(),
                 Err(e) => {
-                    hana_warn!("SCHEMA", "Query prepare failed: {:?}", e);
+                    hana_warn!("SCHEMA", "{}", e);
                     fallback()
                 }
             },
