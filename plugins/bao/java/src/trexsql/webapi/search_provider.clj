@@ -13,7 +13,12 @@
 
 (defn -init-state [^Environment env]
   [[] {:env env
-       :cache-path (.getProperty env "trexsql.cache-path" "./data/cache")}])
+       ;; Absolute, as the servlet resolves it: a plugin sharing this process may
+       ;; change the working directory after startup.
+       :cache-path (-> (java.nio.file.Paths/get
+                        (.getProperty env "trexsql.cache-path" "./data/cache")
+                        (make-array String 0))
+                       .toAbsolutePath .normalize str)}])
 
 (defn -supports [this vocabulary-version-key]
   (boolean (some? @core/current-database)))
@@ -36,13 +41,15 @@
 (defn- map-results-to-concepts [results]
   (java.util.ArrayList. ^java.util.Collection (mapv row->concept results)))
 
+;; Returns nil for a source without a cache file (HANA is attached live and
+;; never gets one), so the caller can hand the search to another provider.
 (defn -executeSearch [this ^SearchProviderConfig config ^String query ^String rows]
   (let [{:keys [cache-path]} (.state this)
         source-key (.getSourceKey config)
         cache-file (java.io.File. (str cache-path "/" source-key ".db"))]
     (if-not (.exists cache-file)
-      (do (log/warn (str "TrexSQL cache not available for source: " source-key))
-          (java.util.ArrayList.))
+      (do (log/debug (str "No TrexSQL cache for source: " source-key))
+          nil)
       (let [max-rows (try (min (Integer/parseInt (or rows "1000")) 10000)
                           (catch Exception _ 1000))
             db (core/get-database)

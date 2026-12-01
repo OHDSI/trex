@@ -2,6 +2,7 @@ package org.trex.webapi;
 
 import org.ohdsi.vocabulary.SearchProvider;
 import org.ohdsi.webapi.plugins.WebApiPlugin;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -32,9 +33,11 @@ public class TrexSQLAutoConfiguration {
     }
 
     @Bean
-    public SearchProvider trexsqlSearchProvider(Environment env) throws Exception {
-        return (SearchProvider) Class.forName("org.trex.webapi.TrexSQLSearchProvider")
+    public SearchProvider trexsqlSearchProvider(
+            Environment env, ObjectProvider<SearchProvider> searchProviders) throws Exception {
+        SearchProvider cacheProvider = (SearchProvider) Class.forName("org.trex.webapi.TrexSQLSearchProvider")
             .getDeclaredConstructor(Environment.class).newInstance(env);
+        return new CacheFirstSearchProvider(cacheProvider, searchProviders);
     }
 
     /**
