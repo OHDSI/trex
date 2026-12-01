@@ -1,16 +1,20 @@
-//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'])`: a read-only catalog of HANA schemas, tables and views,
-//! each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
+//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, WRITABLE true])`: a catalog of HANA schemas, tables and
+//! views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`. Read-only unless attached with
+//! `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`).
 //!
 //! A table's columns are declared from HANA's catalog (`SYS.TABLE_COLUMNS`, `SYS.VIEW_COLUMNS`), read once per
 //! schema, so listing tables does not probe each one. A table whose columns cannot be read or whose types cannot be
 //! declared with certainty is left to the scan's own bind.
 
 use duckdb_neo::{
-    Error as NeoError, FromValue, Parameters, Result, ToValue,
+    DuckDBType, Error as NeoError, FromValue, Parameters, Result, ToValue,
     connection::{Context, FFILink},
     extension::Extension,
     logical_type::LogicalTypeID as LogicalTypeId,
-    storage_extension::{AttachInfo, NameList, StorageExtensionBuilder, StorageExtensionCallbacks, TableBind},
+    storage_extension::{
+        AttachInfo, DeleteInfo, InsertInfo, InsertSink, NameList, StorageExtensionBuilder, StorageExtensionCallbacks,
+        TableBind,
+    },
 };
 use hdbconnect::{Connection as HanaConnection, TypeId};
 use std::collections::HashMap;
@@ -19,12 +23,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::hana_scan::{HanaLogger, engine_type, safe_hana_connect, validate_hana_connection};
+use crate::hana_write;
 
-pub struct HanaStorage;
+/// The `hana` storage type. `WRITES` is false on an engine without the storage extension write API, where only the
+/// read callbacks are registered.
+pub struct HanaStorage<const WRITES: bool>;
 
 pub struct HanaCatalog {
     url: String,
     columns: ColumnCache,
+    writable: bool,
 }
 
 /// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
@@ -240,15 +248,42 @@ impl ColumnCache {
     }
 }
 
+/// The `WRITABLE` ATTACH option: `None` when it was not given (read-only), `Some(None)` for SQL NULL, otherwise its
+/// text.
+fn parse_writable(value: Option<Option<&str>>) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(Some(v)) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Some(v)) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(Some(v)) => Err(NeoError::invalid_input(format!(
+            "HANA ATTACH option WRITABLE must be true or false, got \"{v}\""
+        ))),
+        Some(None) => Err(NeoError::invalid_input(
+            "HANA ATTACH option WRITABLE must be true or false, got NULL",
+        )),
+    }
+}
+
+fn require_writable(catalog: &HanaCatalog) -> Result<()> {
+    if catalog.writable {
+        Ok(())
+    } else {
+        Err(NeoError::invalid_input(
+            "Cannot modify HANA database: it was attached read-only (ATTACH ... (TYPE hana, WRITABLE true) to allow \
+             INSERT and DELETE)",
+        ))
+    }
+}
+
 fn neo_error(error: Box<dyn Error>) -> NeoError {
     NeoError::invalid_input(error.to_string())
 }
 
-fn quote_literal(value: &str) -> String {
+pub(crate) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quote_identifier(value: &str) -> String {
+pub(crate) fn quote_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
@@ -262,7 +297,8 @@ pub fn scan_query(schema: &str, table: &str) -> String {
 /// catalog-wide listing (information_schema, duckdb_tables(), a JDBC getTables) would probe every one of them.
 const LIST_SCHEMAS_QUERY: &str = "SELECT SCHEMA_NAME FROM SYS.SCHEMAS \
      WHERE HAS_PRIVILEGES = 'TRUE' \
-     AND SCHEMA_OWNER <> 'SYS' AND SCHEMA_OWNER NOT LIKE '\\_SYS\\_%' ESCAPE '\\'";
+     AND SCHEMA_OWNER <> 'SYS' AND SCHEMA_OWNER NOT LIKE '\\_SYS\\_%' ESCAPE '\\' \
+     ORDER BY SCHEMA_NAME";
 
 /// Runs a one-column query and reports every non-NULL string it returns.
 fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
@@ -279,12 +315,15 @@ fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
     Ok(())
 }
 
-impl StorageExtensionCallbacks for HanaStorage {
+impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
     type Catalog = HanaCatalog;
 
-    fn attach(&self, _context: &Context, info: &AttachInfo<'_>) -> Result<HanaCatalog> {
+    const WRITABLE: bool = WRITES;
+
+    fn attach(&self, context: &Context, info: &AttachInfo<'_>) -> Result<HanaCatalog> {
         let url = info.path()?.to_owned();
         validate_hana_connection(&url).map_err(neo_error)?;
+        let mut writable = false;
         for (name, value) in info.options()? {
             match name.as_str() {
                 "schema" => {
@@ -294,16 +333,28 @@ impl StorageExtensionCallbacks for HanaStorage {
                     }
                     info.set_default_schema(&schema)?;
                 }
+                "writable" => {
+                    let text = context
+                        .value_cast(&value, &String::logical_type(context)?)?
+                        .get::<String>()?;
+                    writable = parse_writable(Some(text.as_deref()))?;
+                    if writable && !WRITES {
+                        return Err(NeoError::invalid_input(
+                            "HANA ATTACH option WRITABLE true needs an engine that supports INSERT and DELETE on \
+                             attached databases",
+                        ));
+                    }
+                }
                 other => {
                     return Err(NeoError::invalid_input(format!(
-                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA)"
+                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, WRITABLE)"
                     )));
                 }
             }
         }
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
-        Ok(HanaCatalog { url, columns: ColumnCache::default() })
+        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
@@ -316,7 +367,7 @@ impl StorageExtensionCallbacks for HanaStorage {
             &catalog.url,
             &format!(
                 "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
-                 UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema}"
+                 UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
             ),
             names,
         )
@@ -342,22 +393,40 @@ impl StorageExtensionCallbacks for HanaStorage {
         }
         Ok(())
     }
+
+    fn insert(&self, _context: &Context, catalog: &HanaCatalog, info: &InsertInfo<'_>) -> Result<Box<dyn InsertSink>> {
+        require_writable(catalog)?;
+        hana_write::begin_insert(&catalog.url, info)
+    }
+
+    fn delete(&self, _context: &Context, catalog: &HanaCatalog, info: &DeleteInfo<'_>) -> Result<u64> {
+        require_writable(catalog)?;
+        hana_write::delete(&catalog.url, info)
+    }
 }
 
 pub fn register(ext: &Extension) -> std::result::Result<(), Box<dyn Error>> {
     // An engine without the storage extension API (e.g. upstream DuckDB) hands over a shorter function table, so
     // calling into it would jump through garbage: leave ATTACH out instead.
-    if !engine_has_storage_extension_api() {
+    // The same holds for the write API, which came later: without it only the read callbacks are registered.
+    if !engine_exports(&[c"duckdb_v2_storage_extension_create"]) {
         return Ok(());
     }
-    StorageExtensionBuilder::new(HanaStorage).register(ext, "hana")?;
+    if engine_exports(&[
+        c"duckdb_v2_storage_extension_set_insert",
+        c"duckdb_v2_storage_extension_set_delete",
+    ]) {
+        StorageExtensionBuilder::new(HanaStorage::<true>).register(ext, "hana")?;
+    } else {
+        StorageExtensionBuilder::new(HanaStorage::<false>).register(ext, "hana")?;
+    }
     Ok(())
 }
 
-/// Whether the engine binary exports the storage extension API, found through the shared object holding the static
+/// Whether the engine binary exports every one of `symbols`, found through the shared object holding the static
 /// library version string. Uses only functions every v2 engine has.
 #[cfg(unix)]
-fn engine_has_storage_extension_api() -> bool {
+fn engine_exports(symbols: &[&std::ffi::CStr]) -> bool {
     use duckdb_neo::ffi;
     use std::ptr::null_mut;
 
@@ -379,14 +448,16 @@ fn engine_has_storage_extension_api() -> bool {
         if handle.is_null() {
             return false;
         }
-        let symbol = libc::dlsym(handle, c"duckdb_v2_storage_extension_create".as_ptr());
+        let found = symbols
+            .iter()
+            .all(|symbol| !libc::dlsym(handle, symbol.as_ptr()).is_null());
         libc::dlclose(handle);
-        !symbol.is_null()
+        found
     }
 }
 
 #[cfg(not(unix))]
-fn engine_has_storage_extension_api() -> bool {
+fn engine_exports(_symbols: &[&std::ffi::CStr]) -> bool {
     false
 }
 
@@ -405,8 +476,45 @@ mod tests {
     fn list_schemas_query_leaves_out_system_schemas() {
         assert_eq!(
             LIST_SCHEMAS_QUERY,
-            r"SELECT SCHEMA_NAME FROM SYS.SCHEMAS WHERE HAS_PRIVILEGES = 'TRUE' AND SCHEMA_OWNER <> 'SYS' AND SCHEMA_OWNER NOT LIKE '\_SYS\_%' ESCAPE '\'"
+            r"SELECT SCHEMA_NAME FROM SYS.SCHEMAS WHERE HAS_PRIVILEGES = 'TRUE' AND SCHEMA_OWNER <> 'SYS' AND SCHEMA_OWNER NOT LIKE '\_SYS\_%' ESCAPE '\' ORDER BY SCHEMA_NAME"
         );
+    }
+
+    #[test]
+    fn writable_option_parsing() {
+        assert!(!parse_writable(None).unwrap());
+        assert!(parse_writable(Some(Some("true"))).unwrap());
+        assert!(parse_writable(Some(Some("TRUE"))).unwrap());
+        assert!(!parse_writable(Some(Some("false"))).unwrap());
+        assert_eq!(
+            parse_writable(Some(Some("yes"))).unwrap_err().message,
+            "HANA ATTACH option WRITABLE must be true or false, got \"yes\""
+        );
+        assert!(parse_writable(Some(Some(""))).is_err());
+        assert_eq!(
+            parse_writable(Some(None)).unwrap_err().message,
+            "HANA ATTACH option WRITABLE must be true or false, got NULL"
+        );
+    }
+
+    #[test]
+    fn read_only_catalog_rejects_writes() {
+        let read_only = HanaCatalog {
+            url: String::new(),
+            columns: ColumnCache::default(),
+            writable: false,
+        };
+        assert_eq!(
+            require_writable(&read_only).unwrap_err().message,
+            "Cannot modify HANA database: it was attached read-only (ATTACH ... (TYPE hana, WRITABLE true) to allow \
+             INSERT and DELETE)"
+        );
+        let writable = HanaCatalog {
+            url: String::new(),
+            columns: ColumnCache::default(),
+            writable: true,
+        };
+        assert!(require_writable(&writable).is_ok());
     }
 
     #[test]

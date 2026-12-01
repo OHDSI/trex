@@ -224,7 +224,7 @@ fn stringify(value: HdbValue<'static>) -> HdbValue<'static> {
 /// coerce the value to the target type. A `STRING` binds to any target, so it is
 /// the fallback when the numeric value does not fit the (narrower) target width or
 /// the target is a character type.
-fn coerce_to_target(value: HdbValue<'static>, target: TypeId) -> HdbValue<'static> {
+pub(crate) fn coerce_to_target(value: HdbValue<'static>, target: TypeId) -> HdbValue<'static> {
     if matches!(value, HdbValue::NULL) {
         return value;
     }
