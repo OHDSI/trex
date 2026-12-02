@@ -23,7 +23,7 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64) A=x64 ;; arm64)
 ENV JAVA_HOME=/opt/graalvm
 ENV PATH=$JAVA_HOME/bin:$PATH
 
-RUN curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein -o /usr/local/bin/lein \
+RUN curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bin/lein -o /usr/local/bin/lein \
     && chmod +x /usr/local/bin/lein && lein version
 
 # libtrexsql (the DuckDB fork) — headers for the cargo build, .so for runtime linking.

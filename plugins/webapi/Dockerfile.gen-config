@@ -33,7 +33,7 @@ ENV PATH=$JAVA_HOME/bin:$PATH
 
 # Leiningen builds + installs the bao trexsql jar (org.trex:trexsql) so WebAPI's
 # Boot jar resolves it and the /trexsql/* servlet registers under the agent.
-RUN curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein \
+RUN curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bin/lein \
       -o /usr/local/bin/lein \
     && chmod +x /usr/local/bin/lein \
     && lein version
