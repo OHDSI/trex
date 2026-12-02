@@ -599,3 +599,27 @@ def test_attach_writable_refuses_names_differing_only_by_case(node_factory):
     finally:
         _detach(node, "hw")
         _drop_write_schema(node)
+
+
+def test_catalog_query_runs_on_hana_through_an_attached_catalog(node_factory):
+    """trex_hana_catalog_query sends a HANA query verbatim to the system an attached catalog points to."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    node.execute(f"ATTACH '{HANA_TEST_URL}' AS Hq (TYPE hana)")
+    try:
+        # HANA-only syntax (DUMMY, TOP) proves the query is not rewritten.
+        rows = node.execute(
+            "SELECT * FROM trex_hana_catalog_query('hq', "
+            f"'SELECT TOP 1 ID, NAME FROM \"{ATTACH_SCHEMA}\".\"T1\" WHERE NAME LIKE ''hel%'' ORDER BY ID')"
+        )
+        assert rows == [(42, "hello")]
+        assert node.execute("SELECT * FROM trex_hana_catalog_query('HQ', 'SELECT 7 AS X FROM DUMMY')") == [(7,)]
+        with pytest.raises(RuntimeError, match="single SELECT or WITH"):
+            node.execute(f"SELECT * FROM trex_hana_catalog_query('hq', 'DELETE FROM \"{ATTACH_SCHEMA}\".\"T1\"')")
+        with pytest.raises(RuntimeError, match="single SELECT or WITH"):
+            node.execute("SELECT * FROM trex_hana_catalog_query('hq', 'SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY')")
+        with pytest.raises(RuntimeError, match="No HANA catalog named"):
+            node.execute("SELECT * FROM trex_hana_catalog_query('not_attached', 'SELECT 1 FROM DUMMY')")
+    finally:
+        _detach(node, "Hq")

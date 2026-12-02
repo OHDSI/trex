@@ -354,6 +354,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         }
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
+        crate::hana_passthrough::remember_catalog(info.name()?, &url);
         Ok(HanaCatalog { url, columns: ColumnCache::default(), writable })
     }
 

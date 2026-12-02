@@ -131,9 +131,27 @@ impl TrexDatabase {
             }
         });
         unsafe {
+            // The session only forwards statements; the server does the work. Worker threads would
+            // just sit next to the one task that waits on the server, one set per JDBC connection.
+            let mut config: ffi::duckdb_config = ptr::null_mut();
+            if ffi::duckdb_create_config(&mut config) != ffi::DuckDBSuccess {
+                return Err("Failed to create database config".into());
+            }
+            let threads_set = ffi::duckdb_set_config(config, c"threads".as_ptr(), c"1".as_ptr()) == ffi::DuckDBSuccess;
             let mut raw_db: ffi::duckdb_database = ptr::null_mut();
-            if ffi::duckdb_open(ptr::null(), &mut raw_db) != ffi::DuckDBSuccess {
-                return Err("Failed to open database".into());
+            let mut open_error: *mut std::os::raw::c_char = ptr::null_mut();
+            let opened = threads_set
+                && ffi::duckdb_open_ext(ptr::null(), &mut raw_db, config, &mut open_error) == ffi::DuckDBSuccess;
+            ffi::duckdb_destroy_config(&mut config);
+            if !opened {
+                let message = if open_error.is_null() {
+                    "Failed to open database".to_string()
+                } else {
+                    let message = std::ffi::CStr::from_ptr(open_error).to_string_lossy().into_owned();
+                    ffi::duckdb_free(open_error.cast());
+                    format!("Failed to open database: {message}")
+                };
+                return Err(message);
             }
             let mut con: ffi::duckdb_connection = ptr::null_mut();
             if ffi::duckdb_connect(raw_db, &mut con) != ffi::DuckDBSuccess {
@@ -233,6 +251,18 @@ mod tests {
     fn test_open_unsigned() {
         let db = TrexDatabase::open(":memory:", 1).unwrap();
         db.execute("SELECT 1").unwrap();
+    }
+
+    #[test]
+    fn test_session_runs_without_worker_threads() {
+        let db = TrexDatabase::open_session().unwrap();
+        let mut result = db.query("SELECT current_setting('threads')::VARCHAR").unwrap();
+        assert!(result.next());
+        assert_eq!(result.get_string(0).unwrap().to_str().unwrap(), "1");
+        db.execute("CREATE TEMP TABLE t AS SELECT range AS x FROM range(100000)").unwrap();
+        let mut sum = db.query("SELECT sum(x)::VARCHAR FROM t").unwrap();
+        assert!(sum.next());
+        assert_eq!(sum.get_string(0).unwrap().to_str().unwrap(), "4999950000");
     }
 
     #[test]
