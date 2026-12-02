@@ -10,6 +10,7 @@ mod hana_scan;
 mod hana_execute;
 mod hana_materialize;
 mod hana_catalog;
+mod hana_passthrough;
 mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
@@ -39,6 +40,12 @@ pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>>
     // Deprecated alias for external consumers
     TableFunctionBuilder::new("hana_scan", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
     TableFunctionBuilder::new("trex_hana_query", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
+    TableFunctionBuilder::new(
+        "trex_hana_catalog_query",
+        hana_passthrough::HanaCatalogQueryVTab::signature(),
+        hana_passthrough::HanaCatalogQueryVTab,
+    )
+    .register(extension)?;
     for signature in HanaExecuteScalar::signatures(extension)? {
         ScalarFunctionBuilder::new("trex_hana_execute", signature, HanaExecuteScalar).register(extension)?;
     }

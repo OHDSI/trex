@@ -155,7 +155,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.tool == 'pgrx' || matrix.libtrexsql
         with:
-          version: v2.0.0-trex.5
+          version: v2.0.0-trex.6
 
       - if: matrix.tool == 'pgrx'
         uses: taiki-e/install-action@v2
@@ -321,7 +321,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.libtrexsql
         with:
-          version: v2.0.0-trex.5
+          version: v2.0.0-trex.6
 
       - name: Pre-test step
         if: matrix.pre-test

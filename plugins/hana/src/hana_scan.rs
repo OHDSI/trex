@@ -564,12 +564,21 @@ impl HanaScanVTab {
 
     fn bind_inner(context: &Context, arguments: &[BindArgument]) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         let query = arg_string(arguments, 0)?;
+        let url = arg_string(arguments, 1)?;
+        let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
+        Self::bind_query(&query, url, session_id)
+    }
+
+    /// Bind data for running `query` on the HANA system at `url`, with the result columns probed from HANA.
+    pub(crate) fn bind_query(
+        query: &str,
+        url: String,
+        session_id: u64,
+    ) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         // Strip trailing semicolons/whitespace. A trailing ';' breaks the
         // schema-detection wrap `SELECT * FROM (<query>) AS subquery LIMIT 1`,
         // which would silently collapse the result to one varchar column.
         let query = query.trim_end().trim_end_matches(';').trim_end().to_string();
-        let url = arg_string(arguments, 1)?;
-        let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
         validate_hana_connection(&url)?;
         let (user, password, host, port, database) = parse_hana_url(&url)?;
         let batch_size = std::env::var("HANA_BATCH_SIZE")
@@ -772,6 +781,29 @@ fn write_column(
     Ok(())
 }
 
+
+impl HanaScanVTab {
+    /// Declares the result columns of `bind_data` on the bind handle.
+    pub(crate) fn declare_columns(
+        context: &Context,
+        bind_data: &HanaScanBindData,
+        bind_handle: &BindFunctionHandle<'_>,
+    ) -> duckdb_neo::Result<()> {
+        // Track emitted names so we can de-duplicate: duckdb's binder rejects
+        // duplicate result column names, which would otherwise hard-fail any
+        // query (e.g. a join) that projects two same-named columns.
+        let mut name_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for (name, type_id) in bind_data.column_names.iter().zip(bind_data.column_types.iter()) {
+            let logical_type = context.logical_type_create_from_id(output_type(*type_id), Parameters::None)?;
+            let count = name_counts.entry(name.clone()).or_insert(0);
+            let unique_name = if *count == 0 { name.clone() } else { format!("{}_{}", name, count) };
+            *count += 1;
+            bind_handle.add_result_column(&unique_name, &logical_type)?;
+        }
+        Ok(())
+    }
+}
+
 impl TableFunctionCallbacks for HanaScanVTab {
     type BindData = HanaScanBindData;
     type GlobalState = HanaScanInitData;
@@ -784,17 +816,7 @@ impl TableFunctionCallbacks for HanaScanVTab {
         bind_handle: BindFunctionHandle<'_>,
     ) -> duckdb_neo::Result<Self::BindData> {
         let bind_data = Self::bind_inner(context, &arguments).map_err(bind_error)?;
-        // Track emitted names so we can de-duplicate: duckdb's binder rejects
-        // duplicate result column names, which would otherwise hard-fail any
-        // query (e.g. a join) that projects two same-named columns.
-        let mut name_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        for (name, type_id) in bind_data.column_names.iter().zip(bind_data.column_types.iter()) {
-            let logical_type = context.logical_type_create_from_id(output_type(*type_id), Parameters::None)?;
-            let count = name_counts.entry(name.clone()).or_insert(0);
-            let unique_name = if *count == 0 { name.clone() } else { format!("{}_{}", name, count) };
-            *count += 1;
-            bind_handle.add_result_column(&unique_name, &logical_type)?;
-        }
+        Self::declare_columns(context, &bind_data, &bind_handle)?;
         Ok(bind_data)
     }
 

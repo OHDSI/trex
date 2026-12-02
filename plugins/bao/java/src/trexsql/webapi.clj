@@ -48,7 +48,7 @@
                 "findBySourceKey"
                 (into-array Class [String]))))
 
-(defn- find-source-by-key [source-key]
+(defn find-source-by-key [source-key]
   (let [repo @source-repository]
     (if (nil? repo)
       (do (log/error "find-source-by-key: source-repository atom is nil for key" source-key) nil)
@@ -73,7 +73,7 @@
   (when source
     (.getTableQualifier source (get-daimon-type "CDM"))))
 
-(defn- get-vocab-schema
+(defn get-vocab-schema
   "Get Vocabulary schema from source daimons, or nil when none is configured."
   [source]
   (when source

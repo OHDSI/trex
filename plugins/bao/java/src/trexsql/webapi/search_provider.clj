@@ -1,6 +1,7 @@
 (ns trexsql.webapi.search-provider
   (:require [trexsql.core :as core]
             [trexsql.vocab :as vocab]
+            [trexsql.webapi.hana-search :as hana-search]
             [clojure.tools.logging :as log])
   (:import [org.ohdsi.vocabulary Concept SearchProvider SearchProviderConfig]
            [org.springframework.core.env Environment])
@@ -41,20 +42,23 @@
 (defn- map-results-to-concepts [results]
   (java.util.ArrayList. ^java.util.Collection (mapv row->concept results)))
 
-;; Returns nil for a source without a cache file (HANA is attached live and
-;; never gets one), so the caller can hand the search to another provider.
+;; A source whose vocabulary is in an attached HANA catalog is searched on HANA
+;; (nil when that fails). Any other source is searched in its TrexSQL cache, or
+;; gets nil without one, so the caller can hand the search to another provider.
 (defn -executeSearch [this ^SearchProviderConfig config ^String query ^String rows]
   (let [{:keys [cache-path]} (.state this)
         source-key (.getSourceKey config)
-        cache-file (java.io.File. (str cache-path "/" source-key ".db"))]
-    (if-not (.exists cache-file)
-      (do (log/debug (str "No TrexSQL cache for source: " source-key))
-          nil)
-      (let [max-rows (try (min (Integer/parseInt (or rows "1000")) 10000)
-                          (catch Exception _ 1000))
-            db (core/get-database)
-            options {:database-code source-key
-                     :max-rows max-rows
-                     :cache-path cache-path}
-            results (vocab/search-vocab db query options)]
-        (map-results-to-concepts results)))))
+        hana-result (hana-search/execute-search source-key query rows)]
+    (if-not (= hana-result ::hana-search/not-hana)
+      hana-result
+      (let [cache-file (java.io.File. (str cache-path "/" source-key ".db"))]
+        (if-not (.exists cache-file)
+          (do (log/debug (str "No TrexSQL cache for source: " source-key))
+              nil)
+          (let [max-rows (hana-search/max-rows rows)
+                db (core/get-database)
+                options {:database-code source-key
+                         :max-rows max-rows
+                         :cache-path cache-path}
+                results (vocab/search-vocab db query options)]
+            (map-results-to-concepts results)))))))
