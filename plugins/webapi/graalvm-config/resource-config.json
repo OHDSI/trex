@@ -771,6 +771,18 @@
       },
       {
         "pattern": "\\Qinst/csv/supportedDialects.csv\\E"
+      },
+      {
+        "pattern": "\\Qresources/cohortdefinition/printfriendly/\\E[^/]*\\.ftl"
+      },
+      {
+        "pattern": "\\Qfreemarker/version.properties\\E"
+      },
+      {
+        "pattern": "\\Qfreemarker/ext/beans/DefaultMemberAccessPolicy-rules\\E"
+      },
+      {
+        "pattern": "\\Qfreemarker/ext/beans/unsafeMethods.properties\\E"
       }
     ]
   },
