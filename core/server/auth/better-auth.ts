@@ -22,6 +22,7 @@ import { configuredFederationRedirectUri, ssoProviderSchema } from "./federation
 import { resolveSsoUser } from "./federation/resolve-user.ts";
 import { accountTokenHooks } from "./federation/account-tokens.ts";
 import { provisionSsoUser } from "./federation/provision.ts";
+import { revokeOidcTokensForSession } from "./oidc/revoke.ts";
 
 /**
  * Where the engine answers. Every endpoint URL in the discovery document is
@@ -296,6 +297,16 @@ export const auth = betterAuth({
   // updates it.
   databaseHooks: {
     account: accountTokenHooks,
+    // The provider's own session-delete hook keeps offline_access refresh
+    // tokens, so without this a logout leaves the refresh chain minting access
+    // tokens. Before, not after: the FK nulls "sessionId" on delete.
+    session: {
+      delete: {
+        before: async (session) => {
+          await revokeOidcTokensForSession(session.id);
+        },
+      },
+    },
   },
   // The provider plugin has no option for either of these and a Better Auth
   // plugin cannot reach them; oidc/hooks.ts carries the measurement for each.
