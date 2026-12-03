@@ -1075,6 +1075,8 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # A cold build takes ~40 min; anything far beyond that is a stalled download.
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
@@ -1140,9 +1142,14 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
+          # Host networking for the build: from the builder's bridged network on
+          # the amd64 runners, every connection to Maven Central stalls until it
+          # times out, while the runner itself reaches it normally.
           driver-opts: |
             memory=13g
             memory-swap=28g
+            network=host
+          buildkitd-flags: --allow-insecure-entitlement network.host
       # Registry-backed layer cache. Without it this job re-downloaded the pinned
       # 500 MB GraalVM tarball, re-resolved all of Maven (the Dockerfile's
       # --mount=type=cache,target=/root/.m2 dies with the builder) and re-ran
@@ -1169,6 +1176,7 @@ jobs:
             CACHE_ARGS="$CACHE_ARGS --cache-to type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
           fi
           docker buildx build \
+            --network host --allow network.host \
             --target export -o type=local,dest=./out \
             $CACHE_ARGS \
             -f plugins/webapi/Dockerfile.native-lib .

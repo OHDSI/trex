@@ -51,14 +51,24 @@ RUN curl -fsSL https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bi
     && lein version
 
 WORKDIR /src
+# Dependencies are resolved from the build descriptors alone, in their own layer,
+# so a source-only change reuses them from the layer cache instead of downloading
+# them again. Best effort: whatever this misses, the build below resolves.
+COPY plugins/bao/java/project.clj ./plugins/bao/java/project.clj
+COPY plugins/webapi/webapi-be/pom.xml ./plugins/webapi/webapi-be/pom.xml
+RUN (cd plugins/bao/java && lein deps) \
+        || echo "lein dependency prefetch incomplete" >&2; \
+    (cd plugins/webapi/webapi-be && mvn -B -q -Dpackaging.type=jar dependency:go-offline) \
+        || echo "maven dependency prefetch incomplete" >&2
+
 # Bring in the pieces the build touches.
 COPY plugins/bao/java ./plugins/bao/java
 COPY plugins/webapi ./plugins/webapi
 
 # The build script starts an ephemeral PostgreSQL (Spring AOT refreshes the full
 # WebAPI context at build time) and then runs the native-image shared-lib build.
-RUN --mount=type=cache,target=/root/.m2 \
-    bash plugins/webapi/build-native-lib.sh
+# /root/.m2 stays in the image so the prefetched dependencies above are used.
+RUN bash plugins/webapi/build-native-lib.sh
 
 FROM scratch AS export
 COPY --from=build /src/plugins/webapi/libwebapi-native.so /out/libwebapi-native.so
