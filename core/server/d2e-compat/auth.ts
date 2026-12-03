@@ -14,7 +14,7 @@
  *      LOGTO__ISSUER  (env.LOGTO_ISSUER = _env.LOGTO__ISSUER)
  */
 import type { RequestHandler } from "express";
-import { createRemoteJWKSet, jwtVerify, decodeJwt } from "npm:jose";
+import { createRemoteJWKSet, jwtVerify } from "npm:jose";
 import type { JWTVerifyOptions } from "npm:jose";
 import { getWebApiToken, getTokenSubject } from "./lib/token-exchange.ts";
 import { type D2eIdp, isSystemAdminClaims, resolveIdpConfig } from "./idp.ts";
@@ -64,6 +64,53 @@ export function idpVerifyOptions(
   return opts;
 }
 
+// A trex access token outlives the logout that ends its session unless the
+// gateway checks `sid` against trexdb.session, as the provider's own
+// introspection does. Positive results are cached briefly, which bounds how long
+// a revoked token keeps working.
+const SESSION_CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_MAX = 10_000;
+const liveSessions = new Map<string, number>();
+
+async function isSessionLive(sid: string): Promise<boolean> {
+  const now = Date.now();
+  const cachedUntil = liveSessions.get(sid);
+  if (cachedUntil !== undefined && cachedUntil > now) return true;
+  liveSessions.delete(sid);
+
+  const { pool } = await import("../db.ts");
+  const { rows } = await pool.query(
+    `SELECT "expiresAt" FROM trexdb.session WHERE id = $1`,
+    [sid],
+  );
+  const expiresAt = rows[0] ? new Date(rows[0].expiresAt).getTime() : 0;
+  if (expiresAt <= now) return false;
+
+  if (liveSessions.size >= SESSION_CACHE_MAX) liveSessions.clear();
+  liveSessions.set(sid, Math.min(now + SESSION_CACHE_TTL_MS, expiresAt));
+  return true;
+}
+
+export function _resetSessionCache(): void {
+  liveSessions.clear();
+}
+
+/**
+ * Verify signature, expiry, issuer, audience and algorithm, then, for the trex
+ * IdP, that the session named by `sid` still exists. Throws when any check fails.
+ */
+async function verifyIdpClaims(
+  token: string,
+  jwks: ReturnType<typeof createRemoteJWKSet> = getJWKS(),
+): Promise<Record<string, unknown>> {
+  const { payload } = await jwtVerify(token, jwks, idpVerifyOptions());
+  const sid = payload["sid"];
+  if (typeof sid === "string" && resolveIdpConfig(Deno.env.toObject()).idp === "trex") {
+    if (!(await isSessionLive(sid))) throw new Error("session has ended");
+  }
+  return payload as Record<string, unknown>;
+}
+
 export function extractToken(req: import("express").Request): string | null {
   const regex = /\b(Bearer|bearer|token)\b/;
 
@@ -96,8 +143,7 @@ export async function verifyIdpToken(
 ): Promise<Record<string, unknown> | null> {
   if (!token) return null;
   try {
-    await jwtVerify(token, getJWKS(), idpVerifyOptions());
-    return decodeJwt(token) as Record<string, unknown>;
+    return await verifyIdpClaims(token);
   } catch (err) {
     console.error(`[d2e-compat] verifyIdpToken: invalid token: ${err}`);
     return null;
@@ -139,7 +185,7 @@ export const logtoAuthn: RequestHandler = async (req, res, next) => {
   }
 
   try {
-    await jwtVerify(token, jwks, idpVerifyOptions());
+    await verifyIdpClaims(token, jwks);
   } catch (err) {
     console.error(`[d2e-compat] authn: invalid token: ${err}`);
     res.status(401).send("Authentication Token not valid");
@@ -194,22 +240,12 @@ export const requireAdmin: RequestHandler = async (req: any, res: any, next: any
     return;
   }
 
-  // Verify the JWT signature, expiry, issuer, audience, and algorithm.
+  let payload: Record<string, unknown>;
   try {
-    await jwtVerify(token, jwks, idpVerifyOptions());
+    payload = await verifyIdpClaims(token, jwks);
   } catch (err) {
     console.error(`[d2e-compat] requireAdmin: invalid token: ${err}`);
     res.status(401).send("Authentication Token not valid");
-    return;
-  }
-
-  // Decode claims (signature already verified above).
-  let payload: ReturnType<typeof decodeJwt>;
-  try {
-    payload = decodeJwt(token);
-  } catch (err) {
-    console.error(`[d2e-compat] requireAdmin: decodeJwt failed: ${err}`);
-    res.status(401).send("Invalid token payload");
     return;
   }
 
