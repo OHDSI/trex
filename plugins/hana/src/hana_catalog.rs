@@ -1,6 +1,7 @@
-//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, WRITABLE true])`: a catalog of HANA schemas, tables and
-//! views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`. Read-only unless attached with
-//! `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`).
+//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, SCHEMAS 'A,B'] [, WRITABLE true])`: a catalog of HANA
+//! schemas, tables and views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`. `SCHEMAS`
+//! limits the catalog to the listed schemas; without it every schema the user can read is in it. Read-only unless
+//! attached with `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`).
 //!
 //! A table's columns are declared from HANA's catalog (`SYS.TABLE_COLUMNS`, `SYS.VIEW_COLUMNS`), read once per
 //! schema, so listing tables does not probe each one. A table whose columns cannot be read or whose types cannot be
@@ -33,6 +34,7 @@ pub struct HanaCatalog {
     url: String,
     columns: ColumnCache,
     writable: bool,
+    schemas: Option<Vec<String>>,
 }
 
 /// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
@@ -300,6 +302,32 @@ const LIST_SCHEMAS_QUERY: &str = "SELECT SCHEMA_NAME FROM SYS.SCHEMAS \
      AND SCHEMA_OWNER <> 'SYS' AND SCHEMA_OWNER NOT LIKE '\\_SYS\\_%' ESCAPE '\\' \
      ORDER BY SCHEMA_NAME";
 
+/// The schema names of a `SCHEMAS` option: comma-separated, surrounding whitespace ignored.
+fn parse_schemas(value: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return Err(NeoError::invalid_input("HANA ATTACH option SCHEMAS lists no schema"));
+    }
+    Ok(names)
+}
+
+/// The query listing the catalog's schemas: the listed ones the user can read, or every non-system one.
+fn list_schemas_query(schemas: Option<&[String]>) -> String {
+    match schemas {
+        None => LIST_SCHEMAS_QUERY.to_owned(),
+        Some(names) => format!(
+            "SELECT SCHEMA_NAME FROM SYS.SCHEMAS WHERE HAS_PRIVILEGES = 'TRUE' AND SCHEMA_NAME IN ({}) \
+             ORDER BY SCHEMA_NAME",
+            names.iter().map(|name| quote_literal(name)).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 /// Runs a one-column query and reports every non-NULL string it returns.
 fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
     let connection = safe_hana_connect(url.to_owned()).map_err(neo_error)?;
@@ -324,6 +352,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         let url = info.path()?.to_owned();
         validate_hana_connection(&url).map_err(neo_error)?;
         let mut writable = false;
+        let mut schemas = None;
         for (name, value) in info.options()? {
             match name.as_str() {
                 "schema" => {
@@ -332,6 +361,9 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         return Err(NeoError::invalid_input("HANA ATTACH option SCHEMA cannot be empty"));
                     }
                     info.set_default_schema(&schema)?;
+                }
+                "schemas" => {
+                    schemas = Some(parse_schemas(&String::from_value(&value)?.unwrap_or_default())?);
                 }
                 "writable" => {
                     let text = context
@@ -347,7 +379,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                 }
                 other => {
                     return Err(NeoError::invalid_input(format!(
-                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, WRITABLE)"
+                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, SCHEMAS, WRITABLE)"
                     )));
                 }
             }
@@ -355,11 +387,11 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
         crate::hana_passthrough::remember_catalog(info.name()?, &url);
-        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable })
+        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable, schemas })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
-        list_names(&catalog.url, LIST_SCHEMAS_QUERY, names)
+        list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)
     }
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
@@ -482,6 +514,19 @@ mod tests {
     }
 
     #[test]
+    fn schemas_option_limits_the_listed_schemas() {
+        assert_eq!(list_schemas_query(None), LIST_SCHEMAS_QUERY);
+        let names = parse_schemas(" CDM_A, VOCAB ,O'B,").unwrap();
+        assert_eq!(names, ["CDM_A", "VOCAB", "O'B"]);
+        assert_eq!(
+            list_schemas_query(Some(names.as_slice())),
+            "SELECT SCHEMA_NAME FROM SYS.SCHEMAS WHERE HAS_PRIVILEGES = 'TRUE' AND SCHEMA_NAME IN ('CDM_A', 'VOCAB', \
+             'O''B') ORDER BY SCHEMA_NAME"
+        );
+        assert_eq!(parse_schemas(" , ").unwrap_err().message, "HANA ATTACH option SCHEMAS lists no schema");
+    }
+
+    #[test]
     fn writable_option_parsing() {
         assert!(!parse_writable(None).unwrap());
         assert!(parse_writable(Some(Some("true"))).unwrap());
@@ -504,6 +549,7 @@ mod tests {
             url: String::new(),
             columns: ColumnCache::default(),
             writable: false,
+            schemas: None,
         };
         assert_eq!(
             require_writable(&read_only).unwrap_err().message,
@@ -514,6 +560,7 @@ mod tests {
             url: String::new(),
             columns: ColumnCache::default(),
             writable: true,
+            schemas: None,
         };
         assert!(require_writable(&writable).is_ok());
     }

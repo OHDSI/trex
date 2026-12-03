@@ -313,6 +313,35 @@ Deno.test("ensureSourceAttached attaches HANA as a read-only hana catalog", asyn
   );
 });
 
+Deno.test("ensureSourceAttached limits a HANA catalog to the schemas in extra.schemas", async () => {
+  const hana: SourceCredential = {
+    id: "hanadb",
+    dialect: "hana",
+    host: "hana.example",
+    port: 39041,
+    name: "HXE",
+    adminUsername: "ADMIN",
+    adminPassword: "pw",
+  };
+  const url = "hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE";
+  assertEquals(
+    await captureSql({ ...hana, ...hanaExtrasFromRow({ Internal: { schemas: " CDM , VOCAB,,O'B" } }) }),
+    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM,VOCAB,O''B')`],
+  );
+  assertEquals(
+    await captureSql({ ...hana, ...hanaExtrasFromRow({ schemas: ["CDM", " ", "CDM", 7] }) }),
+    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM')`],
+  );
+  assertEquals(hanaExtrasFromRow({ schemas: " , " }).hanaSchemas, undefined);
+  assertEquals(
+    await withHanaWritableEnv(
+      "true",
+      () => captureSql({ ...hana, ...hanaExtrasFromRow({ schemas: "CDM" }) }),
+    ),
+    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM', WRITABLE true)`],
+  );
+});
+
 async function withHanaWritableEnv<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
   const prev = Deno.env.get("TREX_HANA_WRITABLE");
   if (value === undefined) Deno.env.delete("TREX_HANA_WRITABLE");

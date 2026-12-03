@@ -17,6 +17,12 @@ final class Sql {
             "SELECT", "WITH", "VALUES", "FROM", "TABLE", "SHOW", "DESCRIBE", "SUMMARIZE",
             "EXPLAIN", "PRAGMA", "CALL");
 
+    // Statements that leave a routed session as they found it once its transaction has ended. Anything else
+    // (SET, ATTACH, temp tables, other DDL, ...) may leave state on the server session.
+    private static final Set<String> SESSION_NEUTRAL_KEYWORDS = Set.of(
+            "SELECT", "WITH", "VALUES", "FROM", "TABLE", "SHOW", "DESCRIBE", "SUMMARIZE", "EXPLAIN",
+            "INSERT", "UPDATE", "DELETE", "BEGIN", "START", "COMMIT", "ROLLBACK", "END", "ABORT");
+
     private Sql() {
     }
 
@@ -128,6 +134,42 @@ final class Sql {
             throw new SQLException("trexsql: " + params.size() + " parameters for " + n + " placeholders");
         }
         return out.toString();
+    }
+
+    /** True when every statement in sql is one that a pooled session can be handed out again after. */
+    static boolean isSessionNeutral(String sql) {
+        int i = 0;
+        int len = sql.length();
+        boolean statementStart = true;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                int end = sql.indexOf('\n', i);
+                i = end < 0 ? len : end + 1;
+            } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                i = end < 0 ? len : end + 2;
+            } else if (c == ';') {
+                statementStart = true;
+                i++;
+            } else if (Character.isWhitespace(c) || (statementStart && c == '(')) {
+                i++;
+            } else if (statementStart) {
+                int start = i;
+                while (i < len && Character.isLetter(sql.charAt(i))) {
+                    i++;
+                }
+                if (!SESSION_NEUTRAL_KEYWORDS.contains(sql.substring(start, i).toUpperCase(Locale.ROOT))) {
+                    return false;
+                }
+                statementStart = false;
+            } else if (c == '\'' || c == '"') {
+                i = closingQuote(sql, i, c);
+            } else {
+                i++;
+            }
+        }
+        return true;
     }
 
     private static int closingQuote(String sql, int start, char q) {

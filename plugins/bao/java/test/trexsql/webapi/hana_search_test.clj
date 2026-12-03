@@ -200,3 +200,54 @@
                               "Catalog Error: Table Function with name trex_hana_catalog_query does not exist")))
     (with-redefs [vocab/search-vocab (fn [& _] (throw (AssertionError. "cache searched")))]
       (is (= ["from-database"] (names (search-chain (cache-dir true) "aspirin" "10")))))))
+
+(deftest concept-filters
+  (testing "a ConceptSearch body becomes the predicates WebAPI applies"
+    (is (= ["c.DOMAIN_ID IN ('Condition', 'Drug')"
+            "c.VOCABULARY_ID IN ('O''B')"
+            "c.CONCEPT_CLASS_ID IN ('Clinical Finding')"
+            "c.INVALID_REASON IS NULL"
+            "c.STANDARD_CONCEPT = 'S'"]
+           (hana-search/concept-filters
+            {"QUERY" "x"
+             "DOMAIN_ID" (java.util.ArrayList. ["Condition" " Drug " "Condition" ""])
+             "VOCABULARY_ID" ["O'B"]
+             "CONCEPT_CLASS_ID" "Clinical Finding"
+             "INVALID_REASON" "V"
+             "STANDARD_CONCEPT" "S"}))))
+  (testing "N and other reasons"
+    (is (= ["c.INVALID_REASON = 'D'" "c.STANDARD_CONCEPT IS NULL"]
+           (hana-search/concept-filters {"INVALID_REASON" " D " "STANDARD_CONCEPT" "N"}))))
+  (testing "missing, empty and blank fields add nothing"
+    (is (= [] (hana-search/concept-filters {"DOMAIN_ID" [] "VOCABULARY_ID" nil "INVALID_REASON" " "
+                                            "STANDARD_CONCEPT" nil "IS_LEXICAL" true})))))
+
+(deftest search-sql-applies-filters
+  (with-redefs [hana-search/fuzzy-env (constantly nil)]
+    (let [filters ["c.DOMAIN_ID IN ('Condition')" "c.STANDARD_CONCEPT = 'S'"]]
+      (is (re-find #" JOIN MATCHED m ON m\.CONCEPT_ID = c\.CONCEPT_ID WHERE c\.DOMAIN_ID IN \('Condition'\) AND c\.STANDARD_CONCEPT = 'S' ORDER BY m\.SCORE DESC"
+                   (hana-search/search-sql "CDM" "heart" 10 filters)))
+      (is (= (str "SELECT " columns " FROM \"CDM\".CONCEPT c WHERE c.DOMAIN_ID IN ('Condition')"
+                  " AND c.STANDARD_CONCEPT = 'S' ORDER BY c.CONCEPT_NAME ASC LIMIT 10")
+             (hana-search/search-sql "CDM" "" 10 filters))))))
+
+(deftest concept-search-for-post-requests
+  (testing "a HANA source is searched on HANA with the body's filters and the POST row cap"
+    (let [sqls (atom [])
+          body {"QUERY" "heart" "DOMAIN_ID" ["Condition"] "STANDARD_CONCEPT" "S"}]
+      (with-source hana-source (fake-query-rows "hana" sqls [hana-row])
+        (let [result (.search (TrexSQLSearchProvider. (env-with-cache-path (cache-dir false))) "demo_hana" body)]
+          (is (= ["Myocardial infarction"] (names result))))
+        (is (= (hana-search/pass-through-sql
+                "demo_hana__srcdb"
+                (hana-search/search-sql "CDM_DEMOHANA_1" "heart" hana-search/post-search-limit
+                                        ["c.DOMAIN_ID IN ('Condition')" "c.STANDARD_CONCEPT = 'S'"]))
+               (last @sqls))))))
+  (testing "other sources and failed searches are left to WebAPI"
+    (with-source hana-source (fake-query-rows "postgres" (atom []) [hana-row])
+      (is (nil? (hana-search/concept-search "demo_hana" {"QUERY" "x"}))))
+    (with-source nil (fn [& _] (throw (AssertionError. "queried")))
+      (is (nil? (hana-search/concept-search "demo_hana" {"QUERY" "x"}))))
+    (with-source hana-source
+      (fake-query-rows "hana" (atom []) #(throw (java.sql.SQLException. "HANA is down")))
+      (is (nil? (hana-search/concept-search "demo_hana" {"QUERY" "x"}))))))

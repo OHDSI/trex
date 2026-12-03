@@ -5932,6 +5932,24 @@
     ]
   },
   {
+    "name": "org.ohdsi.webapi.security.authz.AuthorizationService",
+    "methods": [
+      {
+        "name": "hasSourceAccess",
+        "parameterTypes": [
+          "java.lang.String",
+          "org.ohdsi.webapi.security.authz.access.AccessType"
+        ]
+      },
+      {
+        "name": "isPermitted",
+        "parameterTypes": [
+          "java.lang.String"
+        ]
+      }
+    ]
+  },
+  {
     "name": "org.ohdsi.webapi.security.authz.UserEntity",
     "allDeclaredFields": true,
     "queryAllDeclaredMethods": true,
