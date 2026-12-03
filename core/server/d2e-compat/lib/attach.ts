@@ -137,6 +137,8 @@ export interface SourceCredential {
   // HANA TLS settings from `extra`.
   hanaTls?: boolean;
   hanaValidateCertificate?: boolean;
+  // HANA schemas the catalog is limited to (`extra.schemas`); every readable schema when unset.
+  hanaSchemas?: string[];
 }
 
 // The portal saves extra as {Internal: {...}}; rows written straight through
@@ -175,14 +177,22 @@ function flag(v: unknown): boolean | undefined {
   return undefined;
 }
 
+/** Schema names from a comma-separated string or a string array; undefined when none are given. */
+function schemaList(v: unknown): string[] | undefined {
+  const raw = typeof v === "string" ? v.split(",") : Array.isArray(v) ? v : [];
+  const names = raw.filter((s): s is string => typeof s === "string").map((s) => s.trim()).filter((s) => s !== "");
+  return names.length > 0 ? [...new Set(names)] : undefined;
+}
+
 export function hanaExtrasFromRow(dbExtra: unknown): Pick<
   SourceCredential,
-  "hanaTls" | "hanaValidateCertificate"
+  "hanaTls" | "hanaValidateCertificate" | "hanaSchemas"
 > {
   const extra = extraFields(dbExtra);
   return {
     hanaTls: flag(extra.useTLS) ?? flag(extra.encrypt) ?? false,
     hanaValidateCertificate: flag(extra.validateCertificate) ?? flag(extra.sslValidateCertificate) ?? true,
+    hanaSchemas: schemaList(extra.schemas),
   };
 }
 
@@ -326,13 +336,19 @@ export async function ensureSourceAttached(
     return true;
   }
   if (dialect === "hana") {
-    // Every HANA schema the user can see is `<id>__srcdb.<schema>`. The catalog
+    // Every HANA schema the user can see, or each of c.hanaSchemas, is
+    // `<id>__srcdb.<schema>`. Every session routed to this server copies the
+    // whole catalog, so limiting it keeps those sessions cheap. The catalog
     // is read-only (reads go through trex_hana_scan) unless TREX_HANA_WRITABLE=true.
-    const attachOptions = Deno.env.get("TREX_HANA_WRITABLE") === "true"
-      ? "TYPE hana, WRITABLE true"
-      : "TYPE hana";
+    const attachOptions = ["TYPE hana"];
+    if (c.hanaSchemas?.length) {
+      attachOptions.push(`SCHEMAS '${sqlQuote(c.hanaSchemas.join(","))}'`);
+    }
+    if (Deno.env.get("TREX_HANA_WRITABLE") === "true") {
+      attachOptions.push("WRITABLE true");
+    }
     await opts.exec(
-      `ATTACH IF NOT EXISTS '${sqlQuote(hanaConnectionUrl(c))}' AS ${alias} (${attachOptions})`,
+      `ATTACH IF NOT EXISTS '${sqlQuote(hanaConnectionUrl(c))}' AS ${alias} (${attachOptions.join(", ")})`,
     );
     return true;
   }

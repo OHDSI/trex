@@ -1,5 +1,6 @@
 package org.trex.webapi;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.ohdsi.vocabulary.SearchProvider;
 import org.ohdsi.webapi.plugins.WebApiPlugin;
 import org.springframework.beans.factory.ObjectProvider;
@@ -38,6 +39,29 @@ public class TrexSQLAutoConfiguration {
         SearchProvider cacheProvider = (SearchProvider) Class.forName("org.trex.webapi.TrexSQLSearchProvider")
             .getDeclaredConstructor(Environment.class).newInstance(env);
         return new CacheFirstSearchProvider(cacheProvider, searchProviders);
+    }
+
+    /**
+     * Answers POST /vocabulary/{sourceKey}/search for sources whose vocabulary is in an
+     * attached HANA catalog with a HANA full-text search. Registered after Spring
+     * Security, so the caller is authenticated when the filter checks permissions.
+     */
+    @Bean
+    public FilterRegistrationBean<ConceptSearchFilter> trexsqlConceptSearchFilter(
+            Environment env, ApplicationContext ctx, ObjectProvider<ObjectMapper> mappers) throws Exception {
+        ConceptSearchHandler handler = (ConceptSearchHandler) Class.forName("org.trex.webapi.TrexSQLSearchProvider")
+            .getDeclaredConstructor(Environment.class).newInstance(env);
+        Object authorizer = null;
+        try {
+            authorizer = ctx.getBean(Class.forName("org.ohdsi.webapi.security.authz.AuthorizationService"));
+        } catch (Exception | LinkageError e) {
+            log.warn("No WebAPI AuthorizationService available; concept searches stay with WebAPI", e);
+        }
+        FilterRegistrationBean<ConceptSearchFilter> reg = new FilterRegistrationBean<>(
+            new ConceptSearchFilter(handler, mappers.getIfAvailable(ObjectMapper::new), authorizer));
+        reg.addUrlPatterns("/vocabulary/*");
+        reg.setName("trexsqlConceptSearchFilter");
+        return reg;
     }
 
     /**
@@ -127,8 +151,8 @@ public class TrexSQLAutoConfiguration {
     // The TrexSQL servlet is a plain ServletRegistrationBean, so it runs outside
     // Spring MVC's OpenEntityManagerInView interceptor. Without a thread-bound
     // EntityManager, SourceRepository.findBySourceKey throws and the servlet
-    // reports "Source not found". Bind an EntityManager for /trexsql/* requests
-    // the same way MVC does. The factory is supplied explicitly so the filter
+    // reports "Source not found". Bind an EntityManager for /trexsql/* requests,
+    // and for the concept search filter in front of /vocabulary/*, the same way MVC does. The factory is supplied explicitly so the filter
     // does not rely on a runtime context lookup (unavailable in native-image).
     @Bean
     public FilterRegistrationBean<OpenEntityManagerInViewFilter> trexsqlOpenEntityManagerInViewFilter(
@@ -141,7 +165,7 @@ public class TrexSQLAutoConfiguration {
         };
         FilterRegistrationBean<OpenEntityManagerInViewFilter> reg =
             new FilterRegistrationBean<>(filter);
-        reg.addUrlPatterns("/trexsql/*", "/trex/*");
+        reg.addUrlPatterns("/trexsql/*", "/trex/*", "/vocabulary/*");
         reg.setName("trexsqlOpenEntityManagerInViewFilter");
         reg.setOrder(Ordered.HIGHEST_PRECEDENCE);
         return reg;

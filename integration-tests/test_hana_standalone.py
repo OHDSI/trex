@@ -416,6 +416,20 @@ def test_attach_type_hana_default_schema(node_factory):
     node.execute("DETACH h")
 
 
+def test_attach_type_hana_schemas_limits_the_catalog(node_factory):
+    """SCHEMAS lists only the named schemas; the others are neither listed nor resolvable."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    node.execute(f"ATTACH '{HANA_TEST_URL}' AS h (TYPE hana, SCHEMAS ' {ATTACH_SCHEMA} , NO_SUCH_SCHEMA')")
+    schemas = node.execute("SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'h'")
+    assert schemas == [(ATTACH_SCHEMA,)]
+    assert node.execute(f'SELECT ID FROM h.{ATTACH_SCHEMA}."T1"') == [(42,)]
+    with pytest.raises(RuntimeError, match="does not exist"):
+        node.execute('SELECT * FROM h.SYS."DUMMY"')
+    node.execute("DETACH h")
+
+
 def test_attach_type_hana_is_read_only(node_factory):
     node = node_factory(load_hana=True, load_db=False)
     _require_attach_type_hana(node)

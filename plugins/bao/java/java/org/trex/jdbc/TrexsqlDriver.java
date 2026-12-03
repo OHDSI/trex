@@ -28,7 +28,8 @@ import java.util.logging.Logger;
  * The access token is the {@code password} property (or a {@code token} URL
  * parameter). A remote connection opens a local engine and routes its whole
  * session to the server with {@code CONNECT}, so temp tables and transactions
- * live on the server for the lifetime of the connection.
+ * live on the server for the lifetime of the connection. Routed sessions that
+ * only ran queries and DML are kept for later connections ({@link SessionPool}).
  */
 public final class TrexsqlDriver implements Driver {
 

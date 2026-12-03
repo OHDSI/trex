@@ -236,3 +236,19 @@
   (when-let [url (System/getenv "TREX_IT_QUACK_URL")]
     (is (thrown? SQLException
                  (DriverManager/getConnection url (doto (Properties.) (.setProperty "password" "wrong-token")))))))
+
+(deftest ^:integration remote-session-state-is-not-shared
+  (when-let [url (System/getenv "TREX_IT_QUACK_URL")]
+    (let [props (doto (Properties.) (.setProperty "password" (System/getenv "TREX_IT_QUACK_TOKEN")))]
+      (with-open [c (DriverManager/getConnection url props)
+                  s (.createStatement c)]
+        (.execute s "CREATE TEMP TABLE jdbc_it_private AS SELECT 1 AS x"))
+      (with-open [c (DriverManager/getConnection url props)
+                  s (.createStatement c)]
+        (is (thrown? SQLException (.executeQuery s "SELECT x FROM jdbc_it_private"))
+            "a session that created a temp table is not handed to the next connection")
+        (.setAutoCommit c false)
+        (.executeQuery s "SELECT 1"))
+      (with-open [c (DriverManager/getConnection url props)]
+        (is (.getAutoCommit c) "a session returned inside a transaction comes back in auto-commit mode")
+        (is (= [[1]] (rows (.executeQuery (.createStatement c) "SELECT 1"))))))))

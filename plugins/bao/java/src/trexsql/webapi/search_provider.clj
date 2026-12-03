@@ -7,7 +7,7 @@
            [org.springframework.core.env Environment])
   (:gen-class
    :name org.trex.webapi.TrexSQLSearchProvider
-   :implements [org.ohdsi.vocabulary.SearchProvider]
+   :implements [org.ohdsi.vocabulary.SearchProvider org.trex.webapi.ConceptSearchHandler]
    :init init-state
    :state state
    :constructors {[org.springframework.core.env.Environment] []}))
@@ -62,3 +62,8 @@
                          :cache-path cache-path}
                 results (vocab/search-vocab db query options)]
             (map-results-to-concepts results)))))))
+
+;; POST /vocabulary/{sourceKey}/search (see org.trex.webapi.ConceptSearchFilter):
+;; HANA sources only, nil hands the request back to WebAPI.
+(defn -search [this ^String source-key ^java.util.Map search]
+  (hana-search/concept-search source-key search))

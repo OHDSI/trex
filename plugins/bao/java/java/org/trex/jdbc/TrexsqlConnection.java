@@ -2,6 +2,7 @@ package org.trex.jdbc;
 
 import com.sun.jna.Pointer;
 
+import java.lang.ref.Cleaner;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -14,24 +15,60 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class TrexsqlConnection extends BaseConnection {
 
+    private static final Cleaner CLEANER = Cleaner.create();
+
     private final String url;
     private final Pointer db;
+    private final SessionPool.Session session;
+    private final AtomicBoolean released = new AtomicBoolean();
+    private final Cleaner.Cleanable leakGuard;
     private boolean autoCommit = true;
+    private boolean reusable = true;
     private boolean closed;
 
     TrexsqlConnection(String url, TrexsqlDriver.Target target) throws SQLException {
         this.url = url;
-        this.db = NativeEngine.openSession();
         if (target.isRemote()) {
-            try {
-                NativeEngine.execute(db, target.connectSql());
-            } catch (SQLException e) {
-                NativeEngine.close(db);
-                throw new SQLException("trexsql: could not connect to " + target.host + ": " + e.getMessage(), e);
+            this.session = SessionPool.get().borrow(target.connectSql(), () -> route(target), TrexsqlConnection::alive);
+            this.db = session.db;
+            this.leakGuard = CLEANER.register(this, discardUnlessReleased(session, released));
+        } else {
+            this.session = null;
+            this.db = NativeEngine.openSession();
+            this.leakGuard = null;
+        }
+    }
+
+    /** Frees the pool place of a session whose connection was dropped without being closed. */
+    private static Runnable discardUnlessReleased(SessionPool.Session session, AtomicBoolean released) {
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                SessionPool.get().discard(session);
             }
+        };
+    }
+
+    private static Pointer route(TrexsqlDriver.Target target) throws SQLException {
+        Pointer db = NativeEngine.openSession();
+        try {
+            NativeEngine.execute(db, target.connectSql());
+            return db;
+        } catch (SQLException e) {
+            NativeEngine.close(db);
+            throw new SQLException("trexsql: could not connect to " + target.host + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static boolean alive(Pointer db) {
+        try {
+            NativeEngine.query(db, "SELECT 1");
+            return true;
+        } catch (SQLException e) {
+            return false;
         }
     }
 
@@ -47,12 +84,20 @@ final class TrexsqlConnection extends BaseConnection {
 
     void execute(String sql) throws SQLException {
         checkOpen();
+        track(sql);
         NativeEngine.execute(db, sql);
     }
 
     NativeEngine.Rows query(String sql) throws SQLException {
         checkOpen();
+        track(sql);
         return NativeEngine.query(db, sql);
+    }
+
+    private void track(String sql) {
+        if (reusable && !Sql.isSessionNeutral(sql)) {
+            reusable = false;
+        }
     }
 
     @Override
@@ -146,10 +191,27 @@ final class TrexsqlConnection extends BaseConnection {
 
     @Override
     public void close() {
-        if (!closed) {
-            closed = true;
-            NativeEngine.close(db);
+        if (closed) {
+            return;
         }
+        closed = true;
+        if (session == null) {
+            NativeEngine.close(db);
+            return;
+        }
+        if (!released.compareAndSet(false, true)) {
+            return;
+        }
+        boolean clean = reusable;
+        if (clean && !autoCommit) {
+            try {
+                NativeEngine.execute(db, "ROLLBACK");
+            } catch (SQLException e) {
+                clean = false;
+            }
+        }
+        SessionPool.get().giveBack(session, clean);
+        leakGuard.clean();
     }
 
     @Override
@@ -264,6 +326,7 @@ final class TrexsqlConnection extends BaseConnection {
 
     @Override
     public void abort(Executor executor) {
+        reusable = false;
         close();
     }
 
