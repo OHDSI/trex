@@ -1469,6 +1469,12 @@ jobs:
       # instead of type=gha to stay off the 10 GB Actions cache quota.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          # Host networking, as for the native WebAPI build: from the builder's
+          # bridged network on the amd64 runners, the studio build's Google Fonts
+          # download intermittently fails and takes the whole image publish down.
+          driver-opts: network=host
+          buildkitd-flags: --allow-insecure-entitlement network.host
 
       - name: Log in to GHCR (build cache)
         if: github.repository == 'OHDSI/trex'
@@ -1618,6 +1624,8 @@ jobs:
           target: production
           platforms: linux/${{ matrix.arch }}
           push: true
+          network: host
+          allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
           tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
