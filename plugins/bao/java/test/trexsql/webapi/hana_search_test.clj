@@ -2,6 +2,7 @@
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [trexsql.core :as core]
+            [trexsql.db :as db]
             [trexsql.vocab :as vocab]
             [trexsql.webapi.hana-search :as hana-search])
   (:import [java.nio.file Files]
@@ -22,6 +23,8 @@
    "standard_concept" "S" "invalid_reason" "V" "concept_code" "22298006"
    "concept_class_id" "Clinical Finding" "domain_id" "Condition" "vocabulary_id" "SNOMED"
    "valid_start_date" (java.time.LocalDate/of 2002 1 31) "valid_end_date" (java.time.LocalDate/of 2099 12 31)})
+
+(def ^:private hana-source-key "demo_hana")
 
 (def ^:private fake-connection
   (reify java.sql.Connection
@@ -166,6 +169,41 @@
                      "demo_hana__srcdb"
                      (hana-search/search-sql "CDM_DEMOHANA_1" "o'brien heart" 20))]
                    @sqls))))))))
+
+(deftest host-engine-session-is-used-when-bao-shares-the-engine
+  (let [sqls (atom [])
+        session (Object.)
+        engine-row (doto (HashMap.)
+                     (.put "CONCEPT_ID" "4329847")
+                     (.put "CONCEPT_NAME" "Myocardial infarction")
+                     (.put "VALID_START_DATE" "2002-01-31")
+                     (.put "VALID_END_DATE" "2099-12-31"))
+        previous (System/getProperty "trexsql.use.pool")]
+    (System/setProperty "trexsql.use.pool" "true")
+    (try
+      (with-redefs [hana-search/source-info (constantly hana-source)
+                    hana-search/open-connection (fn [& _] (throw (AssertionError. "JDBC connection opened")))
+                    hana-search/fuzzy-env (constantly nil)
+                    core/get-database (constantly :host)
+                    db/with-request-session (fn [host f]
+                                              (is (= :host host))
+                                              (f session))
+                    db/query (fn [conn sql]
+                               (is (identical? session conn))
+                               (swap! sqls conj sql)
+                               (if (.startsWith ^String sql "SELECT type FROM duckdb_databases()")
+                                 (ArrayList. [(doto (HashMap.) (.put "type" "hana"))])
+                                 (ArrayList. [engine-row])))]
+        (let [[c :as result] (vec (hana-search/concept-search hana-source-key {"QUERY" "infarction"}))]
+          (is (= 1 (count result)))
+          (is (= 4329847 (.conceptId ^Concept c)))
+          (is (= "Myocardial infarction" (.conceptName ^Concept c)))
+          (is (= (java.sql.Date/valueOf "2002-01-31") (.validStartDate ^Concept c)))
+          (is (= 2 (count @sqls)))))
+      (finally
+        (if previous
+          (System/setProperty "trexsql.use.pool" previous)
+          (System/clearProperty "trexsql.use.pool"))))))
 
 (deftest hana-search-with-no-hits-does-not-fall-through
   (with-source hana-source (fake-query-rows "hana" (atom []) [])

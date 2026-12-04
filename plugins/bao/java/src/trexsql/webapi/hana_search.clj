@@ -4,6 +4,8 @@
    trex_hana_catalog_query instead of being evaluated by DuckDB over the
    attached tables."
   (:require [trexsql.webapi :as webapi]
+            [trexsql.core :as core]
+            [trexsql.db :as db]
             [clojure.string :as str]
             [clojure.tools.logging :as log])
   (:import [org.ohdsi.vocabulary Concept]
@@ -152,9 +154,24 @@
     (DriverManager/getConnection url user password)
     (DriverManager/getConnection url)))
 
-(defn query-rows
-  "Rows of sql as maps keyed by lower-cased column label."
-  [^Connection conn ^String sql]
+(defn host-engine?
+  "True when bao shares the host trex engine, whose sessions see every catalog
+   attached there."
+  []
+  (= "true" (System/getProperty "trexsql.use.pool")))
+
+(defn call-with-connection
+  "Calls (f conn) with a connection that sees the source's attached catalogs: a
+   session of the host engine when bao shares it, else the source's own JDBC
+   connection. Routing a JDBC connection copies the trex server's whole catalog
+   into it first, which can take minutes."
+  [info f]
+  (if (host-engine?)
+    (db/with-request-session (core/get-database) f)
+    (with-open [conn (open-connection info)]
+      (f conn))))
+
+(defn- jdbc-rows [^Connection conn ^String sql]
   (with-open [^Statement stmt (.createStatement conn)
               ^ResultSet rs (.executeQuery stmt sql)]
     (let [^ResultSetMetaData md (.getMetaData rs)
@@ -165,6 +182,19 @@
           (recur (conj rows (into {} (map-indexed (fn [i label] [label (.getObject rs (int (inc i)))])
                                                   labels))))
           rows)))))
+
+(defn- engine-rows [session ^String sql]
+  (mapv (fn [^java.util.Map row]
+          (into {} (map (fn [[k v]] [(str/lower-case k) v])) row))
+        (db/query session sql)))
+
+(defn query-rows
+  "Rows of sql as maps keyed by lower-cased column label, on a JDBC connection
+   or a host engine session."
+  [conn ^String sql]
+  (if (instance? Connection conn)
+    (jdbc-rows conn sql)
+    (engine-rows conn sql)))
 
 (defn- ->long [v]
   (cond (nil? v) nil
@@ -220,10 +250,12 @@
                  (contains? trex-dialects (some-> (:dialect info) str/lower-case)))
       ::not-hana
       (try
-        (with-open [conn (open-connection info)]
-          (if (hana-catalog? conn catalog)
-            (search-on-hana conn source-key catalog schema query limit filters)
-            ::not-hana))
+        (call-with-connection
+         info
+         (fn [conn]
+           (if (hana-catalog? conn catalog)
+             (search-on-hana conn source-key catalog schema query limit filters)
+             ::not-hana)))
         (catch Exception e
           (log/warn e "Could not determine whether source" source-key "is a HANA source")
           ::not-hana)))))
