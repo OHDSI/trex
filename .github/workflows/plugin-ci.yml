@@ -1616,7 +1616,44 @@ jobs:
       - name: Build and push studio sidecar image (per-arch)
         # The studio sidecar (referenced by docker-compose.yml) ships as its own
         # image so the compose stack runs mount/build-free from ghcr.
+        # Turbopack downloads the Google Fonts during `next build` and fails the
+        # build on any dropped fetch, even on the host network, so the push is
+        # retried before it takes the whole image publish down.
+        id: studio_push
+        continue-on-error: true
         if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        uses: docker/build-push-action@v6
+        with:
+          context: plugins/studio/supabase-studio
+          file: plugins/studio/supabase-studio/apps/studio/Dockerfile
+          target: production
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          network: host
+          allow: network.host
+          build-args: |
+            NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+
+      - name: Build and push studio sidecar image (per-arch, retry)
+        id: studio_push_retry
+        continue-on-error: true
+        if: steps.studio_push.outcome == 'failure'
+        uses: docker/build-push-action@v6
+        with:
+          context: plugins/studio/supabase-studio
+          file: plugins/studio/supabase-studio/apps/studio/Dockerfile
+          target: production
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          network: host
+          allow: network.host
+          build-args: |
+            NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+
+      - name: Build and push studio sidecar image (per-arch, last retry)
+        if: steps.studio_push_retry.outcome == 'failure'
         uses: docker/build-push-action@v6
         with:
           context: plugins/studio/supabase-studio
