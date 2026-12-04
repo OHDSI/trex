@@ -20,7 +20,8 @@
 (def ^:private hana-row
   {"concept_id" 4329847 "concept_name" "Myocardial infarction"
    "standard_concept" "S" "invalid_reason" "V" "concept_code" "22298006"
-   "concept_class_id" "Clinical Finding" "domain_id" "Condition" "vocabulary_id" "SNOMED"})
+   "concept_class_id" "Clinical Finding" "domain_id" "Condition" "vocabulary_id" "SNOMED"
+   "valid_start_date" (java.time.LocalDate/of 2002 1 31) "valid_end_date" (java.time.LocalDate/of 2099 12 31)})
 
 (def ^:private fake-connection
   (reify java.sql.Connection
@@ -79,7 +80,7 @@
 (def ^:private columns
   (str "c.CONCEPT_ID, c.CONCEPT_NAME, COALESCE(c.STANDARD_CONCEPT,'N') AS STANDARD_CONCEPT,"
        " COALESCE(c.INVALID_REASON,'V') AS INVALID_REASON, c.CONCEPT_CODE,"
-       " c.CONCEPT_CLASS_ID, c.DOMAIN_ID, c.VOCABULARY_ID"))
+       " c.CONCEPT_CLASS_ID, c.DOMAIN_ID, c.VOCABULARY_ID, c.VALID_START_DATE, c.VALID_END_DATE"))
 
 (deftest search-sql
   (with-redefs [hana-search/fuzzy-env (constantly nil)]
@@ -157,7 +158,9 @@
               (is (= "22298006" (.conceptCode ^Concept c)))
               (is (= "Clinical Finding" (.conceptClassId ^Concept c)))
               (is (= "Condition" (.domainId ^Concept c)))
-              (is (= "SNOMED" (.vocabularyId ^Concept c))))
+              (is (= "SNOMED" (.vocabularyId ^Concept c)))
+              (is (= (java.sql.Date/valueOf "2002-01-31") (.validStartDate ^Concept c)))
+              (is (= (java.sql.Date/valueOf "2099-12-31") (.validEndDate ^Concept c))))
             (is (= ["SELECT type FROM duckdb_databases() WHERE database_name = 'demo_hana__srcdb'"
                     (hana-search/pass-through-sql
                      "demo_hana__srcdb"
@@ -251,3 +254,22 @@
     (with-source hana-source
       (fake-query-rows "hana" (atom []) #(throw (java.sql.SQLException. "HANA is down")))
       (is (nil? (hana-search/concept-search "demo_hana" {"QUERY" "x"}))))))
+
+(deftest validity-dates
+  (testing "the date types a pass-through query can return become concept dates"
+    (doseq [v [(java.time.LocalDate/of 2002 1 31)
+               (java.time.LocalDateTime/of 2002 1 31 0 0)
+               (java.sql.Date/valueOf "2002-01-31")
+               (java.sql.Timestamp/valueOf "2002-01-31 00:00:00")
+               "2002-01-31"
+               " 2002-01-31 00:00:00 "]]
+      (is (= (java.sql.Date/valueOf "2002-01-31")
+             (.validStartDate ^Concept (hana-search/row->concept (assoc hana-row "valid_start_date" v))))
+          (pr-str v))))
+  (testing "a missing date stays null"
+    (is (nil? (.validEndDate ^Concept (hana-search/row->concept (dissoc hana-row "valid_end_date"))))))
+  (testing "dates serialize as epoch milliseconds, as WebAPI's own search returns them"
+    (let [json (.writeValueAsString (com.fasterxml.jackson.databind.ObjectMapper.)
+                                    (hana-search/row->concept hana-row))]
+      (is (re-find #"\"VALID_START_DATE\":-?\d+[,}]" json) json)
+      (is (re-find #"\"VALID_END_DATE\":-?\d+[,}]" json) json))))
