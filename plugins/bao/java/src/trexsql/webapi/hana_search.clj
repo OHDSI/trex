@@ -45,7 +45,8 @@
   (str "c.CONCEPT_ID, c.CONCEPT_NAME,"
        " COALESCE(c.STANDARD_CONCEPT,'N') AS STANDARD_CONCEPT,"
        " COALESCE(c.INVALID_REASON,'V') AS INVALID_REASON,"
-       " c.CONCEPT_CODE, c.CONCEPT_CLASS_ID, c.DOMAIN_ID, c.VOCABULARY_ID"))
+       " c.CONCEPT_CODE, c.CONCEPT_CLASS_ID, c.DOMAIN_ID, c.VOCABULARY_ID,"
+       " c.VALID_START_DATE, c.VALID_END_DATE"))
 
 (def post-search-limit
   "Row cap for a POST search, which WebAPI itself answers without a limit."
@@ -173,6 +174,15 @@
 (defn- ->str [v]
   (some-> v str))
 
+(defn- ->date ^java.util.Date [v]
+  (cond (nil? v) nil
+        (instance? java.time.LocalDate v) (java.sql.Date/valueOf ^java.time.LocalDate v)
+        (instance? java.time.LocalDateTime v) (java.sql.Date/valueOf (.toLocalDate ^java.time.LocalDateTime v))
+        (instance? java.sql.Timestamp v) (java.sql.Date/valueOf (.toLocalDate (.toLocalDateTime ^java.sql.Timestamp v)))
+        (instance? java.util.Date v) v
+        :else (when-let [^String day (re-find #"^\d{4}-\d{2}-\d{2}" (str/trim (str v)))]
+                (java.sql.Date/valueOf day))))
+
 (defn row->concept [row]
   (let [c (Concept.)]
     (set! (.conceptId c) (->long (get row "concept_id")))
@@ -183,6 +193,8 @@
     (set! (.conceptClassId c) (->str (get row "concept_class_id")))
     (set! (.domainId c) (->str (get row "domain_id")))
     (set! (.vocabularyId c) (->str (get row "vocabulary_id")))
+    (set! (.validStartDate c) (->date (get row "valid_start_date")))
+    (set! (.validEndDate c) (->date (get row "valid_end_date")))
     c))
 
 (defn- hana-catalog? [conn catalog]
