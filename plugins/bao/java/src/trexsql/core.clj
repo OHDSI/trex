@@ -91,6 +91,32 @@
              "Bao no longer auto-starts servers from TREX_INIT; set "
              "$SWARM_CONFIG or call (init-with-servers) explicitly.")))))
 
+(defn- redact-url
+  "Mask the credentials in any postgres://user:pass@ URL inside `s`."
+  [s]
+  (str/replace (str s) #"://[^@\s/]*@" "://***@"))
+
+(defn- attach-config-db!
+  "ATTACH a postgres:// DATABASE_URL as the _config catalog, as the trex binary
+   does at boot. Returns true once attached. Failures are logged, not thrown:
+   WebAPI should still start without trex's metadata database."
+  [handle database-url]
+  (when-not (str/blank? database-url)
+    (doseq [sql ["INSTALL postgres" "SET pg_connection_limit = 1024"]]
+      (try
+        (native/execute! handle sql)
+        (catch Exception e
+          (log/warn "Config database setup step failed:" sql (.getMessage e)))))
+    (try
+      (native/execute! handle (format "ATTACH IF NOT EXISTS '%s' AS _config (TYPE postgres)"
+                                      (u/escape-sql-string database-url)))
+      (log/info "Attached trex's config database as _config")
+      true
+      (catch Exception e
+        (log/error "Could not attach trex's config database as _config:"
+                   (redact-url (.getMessage e)))
+        false))))
+
 (defn init
   ([]
    (init {}))
@@ -130,6 +156,11 @@
                              ;; would silently fail to load and init would return a database
                              ;; with no services started.
                              all-r   (ext/load-extensions handle ext-path)
+                             ;; Attach trex's metadata database as _config, as the
+                             ;; trex binary does at boot. The runtime's plugin and
+                             ;; realtime migrations run through it.
+                             _       (when-not (pooled?)
+                                       (attach-config-db! handle (get env "DATABASE_URL")))
                              swarm   (or (:swarm-config merged)
                                          (some-> (get env "SWARM_CONFIG")
                                                  sw/json->config)
