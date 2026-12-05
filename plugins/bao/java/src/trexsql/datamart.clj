@@ -9,6 +9,7 @@
             [trexsql.batch :as batch]
             [trexsql.jobs :as jobs]
             [trexsql.errors :as errors]
+            [trexsql.sample :as sample]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [honey.sql :as sql])
@@ -18,7 +19,7 @@
   [dialect host port database-name user password])
 
 (defrecord DatamartConfig
-  [database-code schema-name target-schema-name source-credentials table-filter patient-filter timestamp-filter fts-tables cache-path parallel-copy vocab-schema-name])
+  [database-code schema-name target-schema-name source-credentials table-filter patient-filter timestamp-filter fts-tables cache-path parallel-copy vocab-schema-name sample-rate])
 
 (defrecord TableResult
   [table-name rows-copied indexes-created])
@@ -112,6 +113,9 @@
     (str/blank? (:schema-name config))
     "Missing required config: schema-name"
 
+    (sample/validate-rate (:sample-rate config))
+    (sample/validate-rate (:sample-rate config))
+
     :else
     (validate-credentials (:source-credentials config))))
 
@@ -143,7 +147,8 @@
       :fts-tables (or (:fts-tables clj-map) ["concept" "concept_synonym"])
       :cache-path (or (:cache-path clj-map) "./data/cache")
       :parallel-copy (boolean (:parallel-copy clj-map))
-      :vocab-schema-name (:vocab-schema-name clj-map)})))
+      :vocab-schema-name (:vocab-schema-name clj-map)
+      :sample-rate (:sample-rate clj-map)})))
 
 (defn table-result->java-map
   "Convert TableResult record to Java HashMap."
@@ -232,22 +237,27 @@
            ". Expected ISO 8601 (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)"))))
 
 (defn build-where-clause
-  "WHERE clause for patient and timestamp filters, or nil. Validates inputs."
-  [patient-filter timestamp-filter]
-  (when-let [error (validate-patient-ids patient-filter)]
-    (throw (errors/validation-error error {:field :patient-filter})))
-  (when-let [error (validate-timestamp-filter timestamp-filter)]
-    (throw (errors/validation-error error {:field :timestamp-filter})))
-  (let [clauses (cond-> []
-                  patient-filter
-                  (conj (str "person_id IN ("
-                             (str/join ", " (map #(if (integer? %) % (Long/parseLong (str %)))
-                                                 patient-filter))
-                             ")"))
-                  timestamp-filter
-                  (conj (str "observation_date >= '" timestamp-filter "'")))]
-    (when (seq clauses)
-      (str " WHERE " (str/join " AND " clauses)))))
+  "WHERE clause for patient, timestamp and sample filters, or nil. Validates inputs."
+  ([patient-filter timestamp-filter]
+   (build-where-clause patient-filter timestamp-filter nil nil))
+  ([patient-filter timestamp-filter table-name sample-rate]
+   (when-let [error (validate-patient-ids patient-filter)]
+     (throw (errors/validation-error error {:field :patient-filter})))
+   (when-let [error (validate-timestamp-filter timestamp-filter)]
+     (throw (errors/validation-error error {:field :timestamp-filter})))
+   (let [clauses (cond-> []
+                   patient-filter
+                   (conj (str "person_id IN ("
+                              (str/join ", " (map #(if (integer? %) % (Long/parseLong (str %)))
+                                                  patient-filter))
+                              ")"))
+                   timestamp-filter
+                   (conj (str "observation_date >= '" timestamp-filter "'")))
+         clauses (if-let [p (sample/predicate table-name sample-rate)]
+                   (conj clauses p)
+                   clauses)]
+     (when (seq clauses)
+       (str " WHERE " (str/join " AND " clauses))))))
 
 ;; Column each CDM table is range-partitioned on when copying in chunks. Mirrors
 ;; the map d2e's create_cachedb_file flow uses, so both loaders chunk the same
@@ -352,10 +362,10 @@
     (db/validate-identifier! schema-name "schema-name")
     (db/validate-identifier! target-schema "target-schema")
     (db/validate-identifier! table-name "table-name")
-    (let [{:keys [table-filter patient-filter timestamp-filter]} config
+    (let [{:keys [table-filter patient-filter timestamp-filter sample-rate]} config
           columns (get table-filter table-name)
           select-clause (build-select-clause columns)
-          where-clause (build-where-clause patient-filter timestamp-filter)
+          where-clause (build-where-clause patient-filter timestamp-filter table-name sample-rate)
           source-table (format "%s.%s.%s"
                                (db/escape-identifier source-alias "source-alias")
                                (db/escape-identifier schema-name "schema-name")
@@ -629,7 +639,8 @@
      :patient-filter patient-filter
      :timestamp-filter timestamp-filter
      :cache-path (or cache-path "./data/cache")
-     :batch-size (or (:batch-size config) 10000)}))
+     :batch-size (or (:batch-size config) 10000)
+     :sample-rate (:sample-rate config)}))
 
 (defn- attach-source!
   "Attach the source via the matching DuckDB scanner. Returns the alias."
@@ -663,6 +674,7 @@
                        nil))]
     (db/attach-cache-file! db database-code (or cache-path "./data/cache"))
     (try
+      (sample/prepare-cache! db database-code (:sample-rate config))
       (let [source-alias (attach-source! db database-code source-credentials)]
         (try
           (let [{:keys [tables-copied tables-failed]}

@@ -6,6 +6,7 @@
             [trexsql.study :as study]
             [trexsql.vocab :as vocab]
             [trexsql.circe :as circe]
+            [trexsql.sample :as sample]
             [trexsql.db :as db]
             [trexsql.proxy :as proxy]
             [trexsql.identity :as identity]
@@ -237,7 +238,22 @@
     (when-let [v (:tables request)] (.put config "tables" (ArrayList. ^java.util.Collection v)))
     (when-let [v (:patientFilter request)] (.put config "patient-filter" (ArrayList. ^java.util.Collection v)))
     (when-let [v (:timestampFilter request)] (.put config "timestamp-filter" v))
+    (when-let [v (:sampleRate request)] (.put config "sample-rate" v))
     config))
+
+(defn- sampled-response
+  "Scale counts taken on a sampled cache. `body` is returned unchanged for a
+   full cache; otherwise `count-keys` are scaled and each key of `ranges` gets
+   the 95% range of the count it names."
+  [body rate count-keys ranges]
+  (if (>= rate 1.0)
+    body
+    (let [with-ranges (reduce-kv (fn [b range-key count-key]
+                                   (let [{:keys [low high]} (sample/estimate (get body count-key) rate)]
+                                     (assoc b range-key [low high])))
+                                 body ranges)]
+      (-> (reduce (fn [b k] (update b k sample/scale rate)) with-ranges count-keys)
+          (assoc :approximate true :sampleRate rate)))))
 
 (defn- build-circe-options [cdm-schema result-schema cohort-id target-table generate-stats]
   (doto (HashMap.)
@@ -1144,9 +1160,12 @@
                           cohort-count (or (when-let [^java.util.Map r (first cohort-result)] (.get r "cnt")) 0)
                           total-count (or (when-let [^java.util.Map r (first total-result)] (.get r "cnt")) 0)
                           exec-time (- (System/currentTimeMillis) start-time)]
-                      (ok {:cohortPatientCount cohort-count
-                           :totalPatientCount total-count
-                           :executionTimeMs exec-time}))
+                      (ok (sampled-response {:cohortPatientCount cohort-count
+                                             :totalPatientCount total-count
+                                             :executionTimeMs exec-time}
+                                            (sample/read-rate db database-code)
+                                            [:cohortPatientCount :totalPatientCount]
+                                            {:cohortPatientCountRange :cohortPatientCount})))
                     (do
                       (log/warn (format "circe execute returned failure for %s: %s"
                                         source-key (:error circe-result)))
@@ -1268,19 +1287,25 @@
                             0
                             mask-rows))
                         (range rule-count))
+                      rate (sample/read-rate db database-code)
+                      steps (sample/attrition-steps base-count cumulative rate)
                       rule-counts (vec (map-indexed
                                          (fn [i rule-def]
-                                           {:ruleIndex i
-                                            :ruleName (or (:name rule-def)
-                                                          (str "Inclusion Rule " (inc i)))
-                                            :cumulativeCount (nth cumulative i 0)})
+                                           (merge {:ruleIndex i
+                                                   :ruleName (or (:name rule-def)
+                                                                 (str "Inclusion Rule " (inc i)))}
+                                                  (nth steps i)))
                                          rule-defs))
                       exec-time (- (System/currentTimeMillis) start-time)]
-                  (ok {:entryEventCount base-count
-                       :totalPatientCount total-count
-                       :finalCount final-count
-                       :ruleCounts rule-counts
-                       :executionTimeMs exec-time}))
+                  (ok (sampled-response {:entryEventCount base-count
+                                         :totalPatientCount total-count
+                                         :finalCount final-count
+                                         :ruleCounts rule-counts
+                                         :executionTimeMs exec-time}
+                                        rate
+                                        [:entryEventCount :totalPatientCount :finalCount]
+                                        {:entryEventCountRange :entryEventCount
+                                         :finalCountRange :finalCount})))
                 (finally
                   (doseq [t temp-tables]
                     (try (db/execute! db (format "DROP TABLE IF EXISTS %s" t))
