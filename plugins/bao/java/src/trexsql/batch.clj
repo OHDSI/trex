@@ -7,6 +7,7 @@
             [trexsql.jobs :as jobs]
             [trexsql.jdbc-types :as jdbc-types]
             [trexsql.errors :as errors]
+            [trexsql.sample :as sample]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [honey.sql :as sql])
@@ -110,7 +111,8 @@
 (defn build-select-query
   "Build SELECT query with optional filters using HoneySQL.
    Returns [sql-string & params] for parameterized execution."
-  [{:keys [schema table columns patient-filter timestamp-filter column-filter]}]
+  [{:keys [schema table columns patient-filter timestamp-filter column-filter
+           sample-rate dialect]}]
   (let [select-cols (if-let [cols (get column-filter table)]
                       (mapv keyword cols)
                       (or columns [:*]))
@@ -123,8 +125,13 @@
                          (if (:where with-patient)
                            (update with-patient :where #(vector :and % [:>= :observation_date timestamp-filter]))
                            (assoc with-patient :where [:>= :observation_date timestamp-filter]))
-                         with-patient)]
-    (sql/format with-timestamp {:quoted true})))
+                         with-patient)
+        with-sample (if-let [p (sample/predicate table sample-rate dialect)]
+                      (if (:where with-timestamp)
+                        (update with-timestamp :where #(vector :and % [:raw p]))
+                        (assoc with-timestamp :where [:raw p]))
+                      with-timestamp)]
+    (sql/format with-sample {:quoted true})))
 
 (defn build-create-table-ddl
   "Generate CREATE TABLE DDL from column metadata.
@@ -305,7 +312,7 @@
    catalog via trexsql_appender_create_ext."
   [trexsql-db ^Connection source-conn cache-alias table-name config progress-fn]
   (let [start-time (System/currentTimeMillis)
-        {:keys [schema-name fetch-size column-filter patient-filter timestamp-filter]} config
+        {:keys [schema-name fetch-size column-filter patient-filter timestamp-filter sample-rate]} config
         fetch-size (or fetch-size default-fetch-size)]
     (try
       (let [[query-sql & params] (build-select-query
@@ -313,7 +320,9 @@
                                     :table table-name
                                     :column-filter column-filter
                                     :patient-filter patient-filter
-                                    :timestamp-filter timestamp-filter})]
+                                    :timestamp-filter timestamp-filter
+                                    :sample-rate sample-rate
+                                    :dialect (get-in config [:source-credentials :dialect])})]
         (log/debug (format "Executing query for table %s: %s" table-name query-sql))
 
         (with-open [stmt (doto (.prepareStatement source-conn query-sql
@@ -450,6 +459,7 @@
             ;; trex handle. The Appender then uses
             ;; trexsql_appender_create_ext to target this catalog directly.
             (db/attach-cache-file! trexsql-db database-code cache-path)
+            (sample/prepare-cache! trexsql-db database-code (:sample-rate config))
             (create-cache-jdbc-with-connection trexsql-db config progress-fn
               get-conn-fn start-time database-code schema-name cache-path
               table-filter webapi-ds))]

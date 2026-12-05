@@ -258,7 +258,22 @@
     (is (= " WHERE observation_date >= '2020-01-01'"
            (datamart/build-where-clause nil "2020-01-01"))))
   (testing "bad timestamp is rejected"
-    (is (thrown? Exception (datamart/build-where-clause nil "not-a-date")))))
+    (is (thrown? Exception (datamart/build-where-clause nil "not-a-date"))))
+  (testing "sample rate filters person-keyed tables only"
+    (is (= " WHERE person_id % 1000 < 100"
+           (datamart/build-where-clause nil nil "drug_exposure" 0.1)))
+    (is (nil? (datamart/build-where-clause nil nil "concept" 0.1))))
+  (testing "sample combines with the other filters"
+    (is (= " WHERE person_id IN (1) AND person_id % 1000 < 100"
+           (datamart/build-where-clause [1] nil "person" 0.1)))))
+
+(deftest validate-config-sample-rate-test
+  (let [config (datamart/map->DatamartConfig
+                {:database-code "db1" :schema-name "cdm"
+                 :source-credentials {:dialect "postgres" :jdbc-url "jdbc:postgresql://h/d"
+                                      :user "u" :password "p"}})]
+    (is (nil? (datamart/validate-config (assoc config :sample-rate 0.05))))
+    (is (re-find #"sample-rate" (datamart/validate-config (assoc config :sample-rate 2))))))
 
 (deftest apply-table-filter-test
   (testing "nil filter → all tables"

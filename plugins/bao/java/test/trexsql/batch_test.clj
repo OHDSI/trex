@@ -55,6 +55,24 @@
       (is (re-find #"person_id" sql))
       (is (re-find #"year_of_birth" sql)))))
 
+(deftest test-build-select-query-with-sample-rate
+  (testing "person-keyed tables get the bucket predicate in the source dialect"
+    (let [[sql] (batch/build-select-query {:schema "cdm" :table "observation"
+                                           :sample-rate 0.05 :dialect "sql server"})]
+      (is (re-find #"WHERE person_id % 1000 < 50" sql)))
+    (let [[sql] (batch/build-select-query {:schema "cdm" :table "observation"
+                                           :sample-rate 0.05 :dialect "oracle"})]
+      (is (re-find #"WHERE MOD\(person_id, 1000\) < 50" sql))))
+  (testing "combined with a timestamp filter"
+    (let [[sql & params] (batch/build-select-query {:schema "cdm" :table "observation"
+                                                    :timestamp-filter "2020-01-01"
+                                                    :sample-rate 0.05})]
+      (is (re-find #"observation_date.*AND.*person_id % 1000 < 50" sql))
+      (is (= ["2020-01-01"] params))))
+  (testing "vocabulary tables are not sampled"
+    (let [[sql] (batch/build-select-query {:schema "cdm" :table "concept" :sample-rate 0.05})]
+      (is (not (re-find #"(?i)WHERE" sql))))))
+
 ;; build-create-table-ddl Tests
 
 (deftest test-build-create-table-ddl-basic
