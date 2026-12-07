@@ -10,7 +10,9 @@ ARG DUCKDB_CORE_EXTENSIONS="avro aws delta ducklake fts httpfs icu iceberg inet 
 # `snowflake` is MIT-licensed and published for v2.0.0 on linux_amd64 and
 # linux_arm64. It dlopen()s the Apache Arrow ADBC Snowflake driver at ATTACH time;
 # that driver is not bundled, so the prod stage installs it into /usr/local/lib.
-ARG DUCKDB_COMMUNITY_EXTENSIONS="snowflake bigquery"
+# `databricks` (altertable-ai/duckdb-databricks, MIT) is published for v2.0.0 on
+# linux_amd64 and linux_arm64; it talks HTTPS to a SQL warehouse, no native driver.
+ARG DUCKDB_COMMUNITY_EXTENSIONS="snowflake bigquery databricks"
 ARG DUCKDB_OPTIONAL_EXTENSIONS=""
 
 # Stage 1: Build the trex binary
