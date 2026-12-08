@@ -534,6 +534,7 @@ const dbxBase: SourceCredential = {
 Deno.test("databricks with a PAT creates a TOKEN secret and attaches WRITABLE", async () => {
   assertEquals(await captureSql(dbxBase), [
     "LOAD databricks",
+    "SET GLOBAL dbx_ca_cert = '/etc/ssl/certs/ca-certificates.crt'",
     "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'adb-123.azuredatabricks.net', WAREHOUSE_ID 'wh123', TOKEN 'dapi-secret')",
     "ATTACH IF NOT EXISTS 'omop_catalog' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)",
   ]);
@@ -541,22 +542,22 @@ Deno.test("databricks with a PAT creates a TOKEN secret and attaches WRITABLE", 
 
 Deno.test("databricks with a blank username also uses the PAT", async () => {
   const calls = await captureSql({ ...dbxBase, adminUsername: " " });
-  assertEquals(calls[1].includes("TOKEN 'dapi-secret'"), true);
+  assertEquals(calls[2].includes("TOKEN 'dapi-secret'"), true);
 });
 
 Deno.test("databricks with a client id uses service-principal auth", async () => {
   const calls = await captureSql({ ...dbxBase, adminUsername: "sp-client-id", adminPassword: "sp-secret" });
   assertEquals(
-    calls[1],
+    calls[2],
     "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'adb-123.azuredatabricks.net', WAREHOUSE_ID 'wh123', CLIENT_ID 'sp-client-id', CLIENT_SECRET 'sp-secret')",
   );
 });
 
 Deno.test("databricks adds SCHEMA when set and quote-escapes values", async () => {
   const calls = await captureSql({ ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" });
-  assertEquals(calls[1].includes("TOKEN 'a''b'"), true);
+  assertEquals(calls[2].includes("TOKEN 'a''b'"), true);
   assertEquals(
-    calls[2],
+    calls[3],
     "ATTACH IF NOT EXISTS 'o''cat' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret, SCHEMA 'cdm')",
   );
 });
