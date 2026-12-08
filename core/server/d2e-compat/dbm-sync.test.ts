@@ -1,5 +1,5 @@
 import { assertEquals } from "jsr:@std/assert";
-import { applyBigQueryPlan, planBigQueryCredentials } from "./dbm-sync.ts";
+import { applyBigQueryPlan, planBigQueryCredentials, planExtensionAttaches } from "./dbm-sync.ts";
 
 const key = (email: string) => ({
   type: "service_account",
@@ -106,4 +106,21 @@ Deno.test("the ADC file is removed once no bigquery source has a key", async () 
     remove: () => { removed = true; },
   });
   assertEquals(removed, true);
+});
+
+Deno.test("planExtensionAttaches picks databricks and snowflake sources with an Admin credential", () => {
+  const plan = planExtensionAttaches([
+    { id: "pg", dialect: "postgres", host: "h", port: 5432, name: "db", extra: {}, credentials: [{ username: "u", password: "p", userScope: "Admin" }] },
+    {
+      id: "dbx", dialect: "databricks", host: "dbc.example", port: 443, name: "workspace",
+      extra: { Internal: { warehouse: "wh1" } },
+      credentials: [{ username: "token", password: "dapiX", userScope: "Read" }, { username: "token", password: "dapiY", userScope: "Admin" }],
+    },
+    { id: "sf", dialect: "snowflake", host: "acct", name: "DB", extra: { Internal: { warehouse: "W" } }, credentials: [{ username: "U", password: "", userScope: "Admin" }] },
+    { id: "nocred", dialect: "databricks", host: "h", name: "c", extra: {}, credentials: [] },
+  ]);
+  assertEquals(plan.map((c) => c.id), ["dbx", "sf"]);
+  assertEquals(plan[0].adminPassword, "dapiY");
+  assertEquals(plan[0].warehouse, "wh1");
+  assertEquals(plan[1].warehouse, "W");
 });

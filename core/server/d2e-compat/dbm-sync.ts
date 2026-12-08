@@ -15,8 +15,13 @@ import { decryptSecret } from "../auth/crypto.ts";
 import {
   bigqueryCredentialsFromRow,
   bigquerySecretSql,
+  databricksExtrasFromRow,
+  ensureSourceAttached,
   isValidSourceId,
+  normalizeDialect,
   redactSecrets,
+  snowflakeExtrasFromRow,
+  type SourceCredential,
   removeGoogleCredentials,
   writeGoogleCredentials,
 } from "./lib/attach.ts";
@@ -227,6 +232,35 @@ export async function applyBigQueryPlan(
   }
 }
 
+/** Dialects the native DatabaseManager does not attach ("TREX DB NOT SUPPORTED").
+ *  Without this, they were only attached at boot or on dataset creation, so the
+ *  add-dataset schema check failed for a database added after Trex started. */
+const EXTENSION_ATTACH_DIALECTS = new Set(["snowflake", "databricks"]);
+
+/** Source credentials for the extension-attached dialects, from the decrypted
+ *  registry. A source without an Admin credential is skipped (boot does the same). */
+export function planExtensionAttaches(creds: any[]): SourceCredential[] {
+  const out: SourceCredential[] = [];
+  for (const c of creds) {
+    const dialect = normalizeDialect(c.dialect);
+    if (!EXTENSION_ATTACH_DIALECTS.has(dialect)) continue;
+    const admin = (c.credentials ?? []).find((x: any) => x.userScope === "Admin");
+    if (!admin?.username) continue;
+    out.push({
+      id: c.id,
+      dialect,
+      host: c.host,
+      port: c.port,
+      name: c.name,
+      adminUsername: admin.username,
+      adminPassword: admin.password ?? "",
+      ...(dialect === "snowflake" ? snowflakeExtrasFromRow(c.extra) : {}),
+      ...(dialect === "databricks" ? databricksExtrasFromRow(c.extra) : {}),
+    });
+  }
+  return out;
+}
+
 /** Push the trexdb registry into the trex-native DatabaseManager so source DBs
  *  get attached/published. No-op (with a warning) if the native manager is absent
  *  — e.g. a trex build without the ambient global — so the API still functions. */
@@ -260,6 +294,20 @@ export async function syncTrexDatabaseManager(): Promise<void> {
     _registrationEpoch++;
   } catch (e) {
     console.error(`[d2e-compat] dbm sync: setCredentials failed: ${e}`);
+  }
+  // One failing source must not stop the others; ATTACH IF NOT EXISTS keeps
+  // repeat syncs cheap.
+  for (const c of planExtensionAttaches(creds)) {
+    try {
+      // deno-lint-ignore no-explicit-any
+      const conn = new (globalThis as any).Trex.TrexDB("memory");
+      await ensureSourceAttached(c, { exec: (sql) => conn.execute(sql, []) });
+      console.log(`[d2e-compat] dbm sync: attached ${c.id}__srcdb (${c.dialect})`);
+    } catch (e) {
+      console.warn(
+        `[d2e-compat] dbm sync: attach ${c.id}__srcdb failed: ${redactSecrets((e as Error).message ?? String(e))}`,
+      );
+    }
   }
 }
 
