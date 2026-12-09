@@ -8,7 +8,7 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildPostgresAttachSql, redactSecrets } from "ext:trex/redact.js";
+import { buildDatabricksAttachSql, buildPostgresAttachSql, extraFields, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 
 const ops = core.ops;
@@ -16,6 +16,8 @@ const ops = core.ops;
 const CDW_DUCKDB_FILE_DATABASE_CODE = "cdw_config_svc";
 const CDW_DUCKDB_FILE_SCHEMA_NAME = "validation_schema";
 const CDW_BUILT_IN_DIR = "/usr/src/cdw_data/built_in";
+// CA bundle for the databricks extension: the Debian path in the Trex image.
+const DATABRICKS_CA_CERT = "/etc/ssl/certs/ca-certificates.crt";
 
 const {
 	op_install_plugin,
@@ -164,6 +166,14 @@ export class DatabaseManager {
         );
 	}
 
+	#add_databricks(name, credentials) {
+		op_execute_query("memory","INSTALL databricks FROM community",[]);
+		op_execute_query("memory","LOAD databricks",[]);
+		for (const sql of buildDatabricksAttachSql(name, credentials, DATABRICKS_CA_CERT)) {
+			op_execute_query("memory", sql, []);
+		}
+	}
+
 	#add_duckdb(
 		name
     ) {
@@ -203,6 +213,23 @@ export class DatabaseManager {
 					const key = `${c.id}`
 					if(!(key in this.getPublications())) {
 						this.#add_bigquery(`${key}__srcdb`, {project: c.host, dataset: c.name});
+						const pub = this.getPublications();
+						pub[key] = true;
+						this.#setPublications(pub);
+					}
+				} else if (c.dialect == 'databricks') {
+					console.log(`TREX ADD DATABRICKS ${c.id}`)
+					const key = `${c.id}`
+					if(!(key in this.getPublications())) {
+						const extra = extraFields(c.extra ?? c.db_extra);
+						this.#add_databricks(`${key}__srcdb`, {
+							host: c.host,
+							catalog: c.name,
+							warehouse: extra.warehouse ?? extra.warehouseId,
+							schema: extra.schema,
+							user: adminCredentials?.username,
+							secret: adminCredentials?.password,
+						});
 						const pub = this.getPublications();
 						pub[key] = true;
 						this.#setPublications(pub);
