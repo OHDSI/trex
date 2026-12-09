@@ -352,6 +352,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libssl3 libgomp1 ca-certificates libvulkan1 curl git unzip openssl openssh-client && \
     rm -rf /var/lib/apt/lists/*
 
+# The databricks DuckDB extension bundles its own curl, which only reads the
+# Red Hat CA path and fails TLS ("Problem with the SSL CA cert") on Debian.
+# Point that path at the Debian bundle; the link follows every
+# update-ca-certificates, so CAs added at container start are included.
+RUN mkdir -p /etc/pki/tls/certs && \
+    ln -sf /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt
+
 # Deno is required by docker/trex-init-entrypoint.sh (runs scripts/derive-secrets.ts)
 # and by the runtime extension. Install to /usr/local/bin so it's on PATH for the
 # trex-init compose service. Pinned (see global ARG): leaving it unpinned pulls

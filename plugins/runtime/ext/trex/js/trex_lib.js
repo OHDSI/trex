@@ -16,7 +16,6 @@ const ops = core.ops;
 const CDW_DUCKDB_FILE_DATABASE_CODE = "cdw_config_svc";
 const CDW_DUCKDB_FILE_SCHEMA_NAME = "validation_schema";
 const CDW_BUILT_IN_DIR = "/usr/src/cdw_data/built_in";
-const DATABRICKS_CA_CERT = "/etc/ssl/certs/ca-certificates.crt";
 
 const {
 	op_install_plugin,
@@ -168,7 +167,7 @@ export class DatabaseManager {
 	#add_databricks(name, credentials) {
 		op_execute_query("memory","INSTALL databricks FROM community",[]);
 		op_execute_query("memory","LOAD databricks",[]);
-		for (const sql of buildDatabricksAttachSql(name, credentials, DATABRICKS_CA_CERT)) {
+		for (const sql of buildDatabricksAttachSql(name, credentials)) {
 			op_execute_query("memory", sql, []);
 		}
 	}

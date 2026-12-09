@@ -37,10 +37,6 @@ export function normalizeCacheDir(raw: string | undefined): string {
 // cache directory. Keep it equal to the container's cache mount.
 export const CACHE_DIR = normalizeCacheDir(Deno.env.get("TREX__CACHE_DIR"));
 
-/** CA bundle handed to the databricks extension (Debian path in the Trex image). */
-export const DATABRICKS_CA_CERT = Deno.env.get("TREX__DATABRICKS_CA_CERT") ||
-  "/etc/ssl/certs/ca-certificates.crt";
-
 const SECRET_SQL_KEYS = ["password", "passwd", "secret", "token", "credential", "authorization"];
 
 /**
@@ -372,11 +368,6 @@ export async function ensureSourceAttached(
       await opts.exec("INSTALL databricks FROM community");
       await opts.exec("LOAD databricks");
     }
-    // The extension's bundled HTTP client looks for CA certs outside the Debian
-    // path and fails TLS with "Problem with the SSL CA cert". Point it at the
-    // image's bundle. GLOBAL, so pgwire sessions (cache build, cohort writes)
-    // that query `<id>__srcdb` later get it too, not just this connection.
-    await opts.exec(`SET GLOBAL dbx_ca_cert = '${sqlQuote(DATABRICKS_CA_CERT)}'`);
     const secretName = `${alias}_secret`;
     const user = (c.adminUsername ?? "").trim();
     const parts = [

@@ -67,7 +67,7 @@ export function extraFields(dbExtra) {
 }
 
 // Attached writable, like postgres.
-export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schema, user, secret }, caCert) {
+export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schema, user, secret }) {
 	if (!warehouse) throw new Error(`databricks source ${name} has no SQL warehouse id in extra`);
 	if (!secret) throw new Error(`databricks source ${name} has no token or client secret`);
 	const secretName = `${name}_secret`;
@@ -80,9 +80,6 @@ export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schem
 	}
 	const schemaOpt = schema ? `, SCHEMA ${sqlLiteral(schema)}` : "";
 	return [
-		// The extension's HTTP client looks for CA certs outside the Debian path and fails TLS. GLOBAL, so every
-		// later session that reads <name> gets it too.
-		`SET GLOBAL dbx_ca_cert = ${sqlLiteral(caCert)}`,
 		`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`,
 		`ATTACH IF NOT EXISTS ${sqlLiteral(catalog)} AS ${name} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
 	];

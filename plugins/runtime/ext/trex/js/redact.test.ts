@@ -160,26 +160,23 @@ Deno.test("an unquoted password is redacted up to the next whitespace", () => {
 });
 
 Deno.test("databricks attach uses a PAT when the user is 'token' or blank", () => {
-  const [ca, secret, attach] = buildDatabricksAttachSql(
+  const [secret, attach] = buildDatabricksAttachSql(
     "dbx__srcdb",
     { host: "h.cloud.databricks.com", catalog: "work'space", warehouse: "w1", user: "token", secret: "dapi1" },
-    "/ca.crt",
   );
-  assertEquals(ca, "SET GLOBAL dbx_ca_cert = '/ca.crt'");
   assertEquals(
     secret,
     "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'h.cloud.databricks.com', WAREHOUSE_ID 'w1', TOKEN 'dapi1')",
   );
   assertEquals(attach, "ATTACH IF NOT EXISTS 'work''space' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)");
-  assertEquals(buildDatabricksAttachSql("d", { host: "h", catalog: "c", warehouse: "w", user: "", secret: "p" }, "/c")[1]
+  assertEquals(buildDatabricksAttachSql("d", { host: "h", catalog: "c", warehouse: "w", user: "", secret: "p" })[0]
     .includes("TOKEN 'p'"), true);
 });
 
 Deno.test("databricks attach uses client id + secret for a service principal, and the default schema", () => {
-  const [, secret, attach] = buildDatabricksAttachSql(
+  const [secret, attach] = buildDatabricksAttachSql(
     "d__srcdb",
     { host: "h", catalog: "c", warehouse: "w", schema: "s", user: "sp-id", secret: "sp-secret" },
-    "/c",
   );
   assertEquals(secret.endsWith("CLIENT_ID 'sp-id', CLIENT_SECRET 'sp-secret')"), true);
   assertEquals(attach.endsWith("SECRET d__srcdb_secret, SCHEMA 's')"), true);
@@ -188,7 +185,7 @@ Deno.test("databricks attach uses client id + secret for a service principal, an
 Deno.test("databricks attach refuses a source without a warehouse or a secret", () => {
   let threw = 0;
   for (const c of [{ secret: "p" }, { warehouse: "w" }]) {
-    try { buildDatabricksAttachSql("d", { host: "h", catalog: "c", ...c }, "/c"); } catch { threw++; }
+    try { buildDatabricksAttachSql("d", { host: "h", catalog: "c", ...c }); } catch { threw++; }
   }
   assertEquals(threw, 2);
 });
