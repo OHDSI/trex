@@ -49,14 +49,12 @@ export function buildPostgresAttachSql(name, { host, port, databaseName, user, p
 	return `ATTACH IF NOT EXISTS '${conninfo.replace(/'/g, "''")}' AS ${name} (TYPE postgres)`;
 }
 
-// SQL string literal: single quotes doubled.
 function sqlLiteral(value) {
 	return `'${String(value ?? "").replace(/'/g, "''")}'`;
 }
 
 // Fields of the trexdb `extra` jsonb. The portal saves it as {Internal: {...}}; rows written straight through the
-// API hold the fields unwrapped; jsonb may arrive as a string. Mirrors core/server/d2e-compat/lib/attach.ts
-// extraFields.
+// API hold the fields unwrapped
 export function extraFields(dbExtra) {
 	let extra = dbExtra ?? {};
 	if (typeof extra === "string") {
@@ -68,11 +66,7 @@ export function extraFields(dbExtra) {
 	return extra;
 }
 
-// Statements that attach one Databricks Unity Catalog catalog as <name> with the community `databricks` extension
-// (after LOAD databricks). host = workspace host, catalog = Unity Catalog catalog, warehouse = SQL warehouse id,
-// user "token" or blank = personal access token in `secret`, else a service-principal client id + client secret.
-// Attached writable, like postgres: d2e writes cohort and DC results to the source. Mirrors the databricks branch of
-// core/server/d2e-compat/lib/attach.ts ensureSourceAttached.
+// Attached writable, like postgres.
 export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schema, user, secret }, caCert) {
 	if (!warehouse) throw new Error(`databricks source ${name} has no SQL warehouse id in extra`);
 	if (!secret) throw new Error(`databricks source ${name} has no token or client secret`);

@@ -16,7 +16,6 @@ const ops = core.ops;
 const CDW_DUCKDB_FILE_DATABASE_CODE = "cdw_config_svc";
 const CDW_DUCKDB_FILE_SCHEMA_NAME = "validation_schema";
 const CDW_BUILT_IN_DIR = "/usr/src/cdw_data/built_in";
-// CA bundle for the databricks extension: the Debian path in the Trex image.
 const DATABRICKS_CA_CERT = "/etc/ssl/certs/ca-certificates.crt";
 
 const {
