@@ -14,7 +14,7 @@ import type { AgentEngine, ToolDef } from "eve/core/eve-shim/types.ts";
 import { createSidecarEngine } from "./lib/sidecar_engine.ts";
 import { readMetadata } from "./lib/context.ts";
 import { loadSkillsForPrompt } from "../functions/skills/resolver.ts";
-import { ensureAppWorkspace, ensureWorkspace, readProjectRules } from "../functions/tools/workspace.ts";
+import { ensureAppWorkspace, ensureWorkspace, readLayeredProjectInstructions } from "../functions/tools/workspace.ts";
 import { assertEncryptionMigrated, assertProviderConfigEncryptionMigrated, readProviderKey } from "../functions/provider_key.ts";
 import { assertProviderSupported } from "../functions/provider_support.ts";
 import { classifyCoderError } from "../functions/error_codes.ts";
@@ -414,22 +414,18 @@ function filterTools(name: string, def: ToolDef, ctx: HookCtx): boolean {
   return true;
 }
 
-// This loop's own contribution is ONLY the ai_rules winner-selection below —
-// legacy semantics reproduced exactly (functions/agent.ts:171-177 +
-// prompts.ts's wrapAiRules, :982-987): a SINGLE winner is chosen — workspace
-// project rules (TREX.md/AI_RULES.md, read ONLY when metadata carries an
-// appId, legacy's gate) || the user's devx.settings.ai_rules ||
-// DEFAULT_AI_RULES. The surrounding prompt is no longer hand-assembled here:
-// the resolved winner is handed to functions/coder_context.ts's
-// buildCoderContext (the same builder the ai-sdk/coder-sidecar engines use),
-// which interpolates it via prompts.ts's own wrapAiRules — the
-// exact "wrap a real winner in <user_defined_ai_rules>, leave the
-// DEFAULT_AI_RULES fallback unwrapped" logic this function used to replicate
-// by hand. Passing the RAW resolved winner (not pre-wrapped) is deliberate:
-// wrapAiRules already does the wrapping, so wrapping here first would
-// double-wrap a real winner. Verified empirically (task-1-report.md) by
-// diffing the assembled ai_rules section before/after this change for all
-// three precedence cases — identical wrapped/unwrapped treatment in both.
+// This loop's own contribution is ONLY the rules section assembled below. It
+// is no longer the legacy single winner: the user's devx.settings.ai_rules
+// come first, then the layered project instruction files (AGENTS.md, TREX.md,
+// AI_RULES.md from the workspace root down to the working directory — see
+// workspace.ts's readLayeredProjectInstructions), which win on conflict.
+// Project files are read for EVERY session workspace (app tree, user
+// workspace, or a declared run worktree), not only app chats. DEFAULT_AI_RULES
+// applies only when there are neither user rules nor project files. The
+// combined text is handed RAW to functions/coder_context.ts's
+// buildCoderContext, whose prompts.ts wrapAiRules wraps it once in
+// <user_defined_ai_rules> (and leaves the DEFAULT_AI_RULES fallback
+// unwrapped); wrapping here too would double-wrap it.
 //
 // `base` (instructions + agent.skills listing + <context> metadata, built by
 // toolset.ts's buildSystemPrompt) is accepted for hook-signature
@@ -490,13 +486,17 @@ export async function buildInstructions(base: string, ctx: HookCtx): Promise<str
     rules = (settingsResult.rows[0] as { ai_rules?: string | null } | undefined)?.ai_rules || undefined;
   }
 
-  // Project rules override user rules, but ONLY for app-scoped chats —
-  // legacy gates the readProjectRules call on appId (functions/agent.ts:174).
-  const { appId } = readMetadata(ctx.metadata);
-  if (userId && appId) {
-    const workspacePath = await ensureAppWorkspace(userId, appId);
-    const projectRules = await readProjectRules(workspacePath);
-    if (projectRules !== undefined) rules = projectRules;
+  // Project instruction files from the session's workspace, resolved exactly
+  // like the tools' workspace (lib/context.ts's toDevxCtx): a declared run
+  // worktree, else the app tree, else the user workspace. The tools run at
+  // that workspace's root, so root and working directory coincide today;
+  // readLayeredProjectInstructions walks root -> cwd when they differ.
+  if (userId) {
+    const { appId } = readMetadata(ctx.metadata);
+    const declared = acceptDeclaredWorkspace(peekSessionScopeForCtx(ctx, ctx.sessionId)?.workspace, userId);
+    const root = declared ?? (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
+    const project = await readLayeredProjectInstructions(root, root);
+    if (project !== undefined) rules = rules ? `${rules}\n\n${project}` : project;
   }
 
   // Skills listing for SKILL_USAGE_RULE ("The skills above are real and

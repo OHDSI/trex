@@ -2,12 +2,12 @@
 // 2026-08-21-agents-loop-coder-contract: buildInstructions now consumes the
 // shared functions/coder_context.ts::buildCoderContext instead of hand-
 // assembling the prompt). This loop's own remaining contribution is the
-// legacy single-winner ai_rules override chain (functions/agent.ts:171-177 +
-// prompts.ts's wrapAiRules) — project rules (appId-gated) ||
-// devx.settings.ai_rules || DEFAULT_AI_RULES — which is now handed to
-// buildCoderContext as the RAW winner and wrapped by prompts.ts's own
-// wrapAiRules (a real winner in <user_defined_ai_rules>; DEFAULT_AI_RULES
-// unwrapped), rather than wrapped by hand here.
+// rules section: the user's devx.settings.ai_rules followed by the layered
+// project instruction files (AGENTS.md/TREX.md/AI_RULES.md, workspace root
+// down to the working directory, for app AND user workspaces), falling back
+// to DEFAULT_AI_RULES only when neither exists. It is handed to
+// buildCoderContext RAW and wrapped by prompts.ts's own wrapAiRules (real
+// rules in <user_defined_ai_rules>; DEFAULT_AI_RULES unwrapped).
 //
 // `base` (the first argument) is accepted for hook-signature compatibility
 // only and is IGNORED — the assembled prompt's spine now comes entirely from
@@ -17,7 +17,7 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import type { HookCtx } from "../../../../core/server/agents/eve-shim/types.ts";
 import agentConfig from "../agent.ts";
-import { ensureAppWorkspace, ensureWorkspace } from "../../functions/tools/workspace.ts";
+import { ensureAppWorkspace, ensureWorkspace, getRunWorktreePath } from "../../functions/tools/workspace.ts";
 import { DEFAULT_AI_RULES } from "../../functions/prompts.ts";
 import { loadSkillsForPrompt } from "../../functions/skills/resolver.ts";
 
@@ -74,7 +74,12 @@ function wrapped(rules: string): string {
   return `<user_defined_ai_rules>\n${rules}\n</user_defined_ai_rules>`;
 }
 
-Deno.test("buildInstructions: project rules win when appId is set and a rules file exists (user ai_rules discarded, single section) — and now carries the shared coder contract", async () => {
+// The single <user_defined_ai_rules> block, or undefined.
+function rulesBlock(result: string): string | undefined {
+  return result.match(/<user_defined_ai_rules>\n([\s\S]*?)\n<\/user_defined_ai_rules>/)?.[1];
+}
+
+Deno.test("buildInstructions: user ai_rules come first and app project files after them, in one wrapped section — and the prompt carries the shared coder contract", async () => {
   const userId = "u-project-wins";
   const appId = "app-1";
   const wsPath = await ensureAppWorkspace(userId, appId);
@@ -83,9 +88,39 @@ Deno.test("buildInstructions: project rules win when appId is set and a rules fi
   const ctx = fakeHookCtx({ userId, metadata: { chatId: "c-1", appId }, aiRules: "Always use TypeScript." });
   const result = await buildInstructions("BASE PROMPT", ctx);
   assertCarriesSharedContract(result);
-  assertStringIncludes(result, wrapped("Use 2-space indentation."));
-  // Loser must NOT appear anywhere — override, not append.
-  assert(!result.includes("Always use TypeScript."), "user ai_rules must be overridden, not appended alongside");
+  assertEquals(result.split("<user_defined_ai_rules>").length, 2, "exactly one wrapped rules section");
+  const block = rulesBlock(result)!;
+  const user = block.indexOf("Always use TypeScript.");
+  const project = block.indexOf("## TREX.md\nUse 2-space indentation.");
+  assert(user === 0 && project > user, block);
+  assertStringIncludes(block, "take precedence");
+  assert(!result.includes("ALWAYS try to use the shadcn/ui library."), "defaults must not be added alongside real rules");
+});
+
+Deno.test("buildInstructions: AGENTS.md is picked up before TREX.md and AI_RULES.md", async () => {
+  const userId = "u-agents-md";
+  const appId = "app-agents";
+  const wsPath = await ensureAppWorkspace(userId, appId);
+  await Deno.writeTextFile(`${wsPath}/AI_RULES.md`, "legacy rules");
+  await Deno.writeTextFile(`${wsPath}/TREX.md`, "trex rules");
+  await Deno.writeTextFile(`${wsPath}/AGENTS.md`, "agents rules");
+
+  const block = rulesBlock(await buildInstructions("BASE PROMPT", fakeHookCtx({ userId, metadata: { chatId: "c-1", appId } })))!;
+  const a = block.indexOf("## AGENTS.md\nagents rules");
+  const t = block.indexOf("## TREX.md\ntrex rules");
+  const l = block.indexOf("## AI_RULES.md\nlegacy rules");
+  assert(a >= 0 && t > a && l > t, block);
+});
+
+Deno.test("buildInstructions: project files alone (no user ai_rules) are wrapped, without defaults", async () => {
+  const userId = "u-project-only";
+  const appId = "app-project-only";
+  const wsPath = await ensureAppWorkspace(userId, appId);
+  await Deno.writeTextFile(`${wsPath}/AGENTS.md`, "Run deno fmt.");
+
+  const result = await buildInstructions("BASE PROMPT", fakeHookCtx({ userId, metadata: { chatId: "c-1", appId } }));
+  assertStringIncludes(rulesBlock(result)!, "## AGENTS.md\nRun deno fmt.");
+  assert(!result.includes("ALWAYS try to use the shadcn/ui library."), "defaults apply only when there are no rules at all");
 });
 
 Deno.test("buildInstructions: user ai_rules win when appId is set but no project rules file exists", async () => {
@@ -116,15 +151,48 @@ Deno.test("buildInstructions: DEFAULT_AI_RULES (unwrapped) when neither project 
   assert(!result.includes("<user_defined_ai_rules>"), "DEFAULT_AI_RULES must not be wrapped");
 });
 
-Deno.test("buildInstructions: readProjectRules is NOT consulted without an appId (legacy gate) — a rules file in the bare user workspace is ignored", async () => {
+Deno.test("buildInstructions: without an appId the user workspace's own instruction files are read too", async () => {
   const userId = "u-no-app-gate";
   const wsPath = await ensureWorkspace(userId);
-  await Deno.writeTextFile(`${wsPath}/TREX.md`, "Rules that must stay invisible.");
+  await Deno.writeTextFile(`${wsPath}/TREX.md`, "User workspace rules.");
 
   const ctx = fakeHookCtx({ userId, metadata: { chatId: "c-1" }, aiRules: "Always use TypeScript." });
+  const block = rulesBlock(await buildInstructions("BASE PROMPT", ctx))!;
+  assert(block.startsWith("Always use TypeScript."), block);
+  assertStringIncludes(block, "## TREX.md\nUser workspace rules.");
+});
+
+Deno.test("buildInstructions: an app chat reads the app workspace, not the user workspace above it", async () => {
+  const userId = "u-app-not-user";
+  const appId = "app-scoped";
+  await Deno.writeTextFile(`${await ensureWorkspace(userId)}/AGENTS.md`, "user-level file");
+  await Deno.writeTextFile(`${await ensureAppWorkspace(userId, appId)}/AGENTS.md`, "app-level file");
+
+  const result = await buildInstructions("BASE PROMPT", fakeHookCtx({ userId, metadata: { chatId: "c-1", appId } }));
+  assertStringIncludes(result, "app-level file");
+  assert(!result.includes("user-level file"), "the app chat's workspace root is the app dir");
+});
+
+Deno.test("buildInstructions: a session declared on a run worktree reads the worktree's files, not the app tree's", async () => {
+  const userId = "u-run-worktree";
+  const appId = "app-run";
+  await Deno.writeTextFile(`${await ensureAppWorkspace(userId, appId)}/AGENTS.md`, "main tree file");
+  const worktree = getRunWorktreePath(userId, appId, "run-1");
+  await Deno.mkdir(worktree, { recursive: true });
+  await Deno.writeTextFile(`${worktree}/AGENTS.md`, "worktree file");
+
+  const base = fakeHookCtx({ userId, metadata: { chatId: "c-1", appId } });
+  const ctx: HookCtx = {
+    ...base,
+    sessionId: "s-run-worktree",
+    sql: (query: string, params?: unknown[]) =>
+      query.includes("FROM agents.sessions")
+        ? Promise.resolve({ rows: [{ workspace_path: worktree }] })
+        : base.sql(query, params),
+  };
   const result = await buildInstructions("BASE PROMPT", ctx);
-  assertStringIncludes(result, wrapped("Always use TypeScript."));
-  assert(!result.includes("Rules that must stay invisible."), "project rules must not be read without an appId");
+  assertStringIncludes(result, "worktree file");
+  assert(!result.includes("main tree file"), "the run worktree is its own root");
 });
 
 Deno.test("buildInstructions: empty-string user ai_rules falls through to DEFAULT_AI_RULES (legacy `|| undefined` falsiness)", async () => {

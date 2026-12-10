@@ -6,7 +6,7 @@
  * and Deno.mkdir write to the real host filesystem (not an ephemeral TmpFs).
  */
 
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 const DEFAULT_WORKSPACE_DIR = "/tmp/devx-workspaces";
 
@@ -56,6 +56,81 @@ export async function readProjectRules(workspacePath: string): Promise<string | 
     } catch { /* try next candidate */ }
   }
   return undefined;
+}
+
+/** Instruction files read from every directory on the root-to-cwd path, in
+ * this order. AGENTS.md is the cross-tool convention, TREX.md the devx one,
+ * AI_RULES.md the legacy name. */
+export const INSTRUCTION_FILES = ["AGENTS.md", "TREX.md", "AI_RULES.md"] as const;
+
+/** Upper bound, in UTF-8 bytes, on the concatenated project instructions. */
+export const PROJECT_INSTRUCTIONS_BUDGET = 32 * 1024;
+
+const INSTRUCTIONS_HEADER =
+  "# Project instructions\nRead from the workspace root down to the working directory; later (deeper) sections are more specific and take precedence over earlier ones and over any rules above them.";
+
+/** Directories from root down to cwd, root first. A cwd outside root yields
+ * just the root. */
+function rootToCwd(root: string, cwd: string): string[] {
+  const rel = relative(root, cwd);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return [root];
+  const dirs = [root];
+  let dir = root;
+  for (const segment of rel.split(sep)) {
+    dir = join(dir, segment);
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
+async function readIfFile(path: string): Promise<string | undefined> {
+  try {
+    if (!(await Deno.stat(path)).isFile) return undefined;
+    return await Deno.readTextFile(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Layered project instructions, like AGENTS.md discovery: every
+ * INSTRUCTION_FILES entry present in each directory from `root` down to
+ * `cwd`, root first, each under a heading with its root-relative path, cut at
+ * `budget` bytes with a marker. undefined when no file exists. */
+export async function readLayeredProjectInstructions(
+  root: string,
+  cwd: string = root,
+  budget: number = PROJECT_INSTRUCTIONS_BUDGET,
+): Promise<string | undefined> {
+  const sections: string[] = [];
+  for (const dir of rootToCwd(root, cwd)) {
+    for (const name of INSTRUCTION_FILES) {
+      const path = join(dir, name);
+      const content = await readIfFile(path);
+      if (content !== undefined) sections.push(`## ${relative(root, path)}\n${content.trimEnd()}`);
+    }
+  }
+  if (sections.length === 0) return undefined;
+
+  const encoder = new TextEncoder();
+  let out = INSTRUCTIONS_HEADER;
+  let used = encoder.encode(out).length;
+  for (const section of sections) {
+    const piece = `\n\n${section}`;
+    const size = encoder.encode(piece).length;
+    if (used + size <= budget) {
+      out += piece;
+      used += size;
+      continue;
+    }
+    // Keep what fits of this section next to the marker, dropping a split
+    // trailing character, so the whole result stays within budget.
+    const marker = `\n\n[... project instructions truncated at the ${Math.round(budget / 1024)} KiB budget ...]`;
+    const room = Math.max(0, budget - used - encoder.encode(marker).length);
+    out += new TextDecoder().decode(encoder.encode(piece).subarray(0, room)).replace(/�$/, "");
+    out += marker;
+    break;
+  }
+  return out;
 }
 
 /** Path to an isolated run worktree under an app: <appWs>/.worktrees/<runId>.
