@@ -144,3 +144,45 @@ export function renderStateForPrompt(o: Orchestration | null): string {
   const ledger = renderDecisionLedger(o?.decisions ?? []);
   return ledger ? `${session}\n\n${ledger}` : session;
 }
+
+// Whether the coder's gates go to its auto-mode reviewer first. A thread with
+// no row yet reads as on, the default (V6__coder_auto_mode.sql).
+export async function readAutoMode(sql: QueryFn, sessionId: string): Promise<boolean> {
+  const { rows } = await sql(`SELECT auto_mode FROM claw.orchestrations WHERE session_id = $1`, [sessionId]);
+  const r = rows[0] as { auto_mode?: boolean } | undefined;
+  return r?.auto_mode !== false;
+}
+
+// Same ON-CONFLICT-touches-only-this-column shape as setDevxChatId.
+export async function setAutoMode(sql: QueryFn, sessionId: string, on: boolean): Promise<void> {
+  await sql(
+    `INSERT INTO claw.orchestrations (session_id, code_session_id, event_cursor, app_id, auto_mode, updated_at)
+       VALUES ($1, NULL, 0, NULL, $2, now())
+     ON CONFLICT (session_id) DO UPDATE
+       SET auto_mode = EXCLUDED.auto_mode, updated_at = now()`,
+    [sessionId, on],
+  );
+}
+
+const TEAM_MESSAGES = 6;
+const TEAM_MESSAGE_CHARS = 2_000;
+
+// The latest messages of this claw session as the channel delivered them —
+// the team's own words — for the coder's reviewer to take authorization from
+// (core's auto-review.ts reads them from the turn's metadata.senderMessages).
+// The Discord adapter puts the author in a <discord_context> block.
+export async function recentTeamMessages(
+  sql: QueryFn,
+  sessionId: string,
+): Promise<Array<{ author?: string; content: string }>> {
+  const { rows } = await sql(
+    `SELECT message FROM agents.turns WHERE session_id = $1 ORDER BY seq DESC LIMIT $2`,
+    [sessionId, TEAM_MESSAGES],
+  );
+  return (rows as Array<{ message: unknown }>).filter((r) => r.message != null).reverse().map((r) => {
+    const text = typeof r.message === "string" ? r.message : JSON.stringify(r.message);
+    const author = text.match(/<discord_context>[\s\S]*?username:\s*(\S+)[\s\S]*?<\/discord_context>/)?.[1];
+    const content = text.length > TEAM_MESSAGE_CHARS ? `${text.slice(0, TEAM_MESSAGE_CHARS)}…` : text;
+    return author ? { author, content } : { content };
+  });
+}

@@ -49,11 +49,21 @@ function openStream() {
 // code-session.ts — and the vast majority of existing tests here have nothing
 // to do with that query. Defaults to "nothing pending"; pass `pendingApproval`
 // to simulate a gate the query itself discovers.
-function fakeClient(responses: Response[], opts: { pendingApproval?: { requestId: string; tool: string } } = {}) {
+function fakeClient(
+  responses: Response[],
+  opts: { pendingApproval?: { requestId: string; tool: string }; autoReviews?: unknown[] } = {},
+) {
   const reqs: { url: string; init: any }[] = [];
   const client: TokioClient = {
     req(url, init) {
       reqs.push({ url, init });
+      if (url.includes("/auto-reviews")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ reviews: opts.autoReviews ?? [] }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
       if (url.includes("/pending-approval")) {
         return Promise.resolve(
           new Response(JSON.stringify({ pending: opts.pendingApproval ?? null }), {
@@ -803,4 +813,44 @@ Deno.test("openEventStream mints nothing when there is no user id", async () => 
   assertEquals(minted, 0, "no user id means there is nothing to mint for");
   // The mount's rejection is reported by the caller rather than masked here.
   assertEquals(res.status, 401);
+});
+
+Deno.test("runCodeTurn sends the approval mode on create and on continue, and team messages as metadata", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const senderMessages = [{ author: "alice", content: "go with B" }];
+  const { client, reqs } = fakeClient([created, stream]);
+  await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto", senderMessages });
+  const createBody = JSON.parse(reqs[0].init.body);
+  assertEquals(createBody.approvalMode, "auto");
+  assertEquals(createBody.metadata.senderMessages, senderMessages);
+
+  const accepted = new Response(JSON.stringify({ accepted: true }), { status: 202, headers: { "content-type": "application/json" } });
+  const stream2 = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client: c2, reqs: reqs2 } = fakeClient([accepted, stream2]);
+  await runCodeTurn(c2, { codeSessionId: "code-1", message: "next", startCursor: 1, approvalMode: "ask" });
+  assertEquals(JSON.parse(reqs2[0].init.body).approvalMode, "ask");
+});
+
+Deno.test("runCodeTurn in auto mode reports what the reviewer decided during the turn", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const reviews = [
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "deny", rationale: "would delete the shared database" },
+  ];
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: reviews });
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto" });
+  assertEquals(res.autoReviews, reviews);
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get && /\/eve\/v1\/session\/code-1\/auto-reviews\?since=\d{4}-/.test(get.url), get?.url);
+});
+
+Deno.test("runCodeTurn in ask mode does not ask for reviews", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0 });
+  assertEquals(res.autoReviews, undefined);
+  assert(!reqs.some((r) => r.url.includes("/auto-reviews")));
 });

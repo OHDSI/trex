@@ -693,3 +693,34 @@ Deno.test("warnMissingTrailer logs once per coder session", async () => {
   assertEquals(seen.length, 2);
   assert(seen[0].includes("code-a") && seen[1].includes("code-b"));
 });
+
+Deno.test("askCore runs the coder in auto mode by default, with the team's messages", async () => {
+  const sql = fakeSql();
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "auto");
+  assert(Array.isArray(turn.seen[0].senderMessages));
+});
+
+Deno.test("askCore runs the coder in ask mode once the thread switched auto mode off", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: null, event_cursor: 0, app_id: null, auto_mode: false });
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "ask");
+});
+
+Deno.test("askCore reports blocked actions and a count of approved ones, and stays quiet otherwise", async () => {
+  const sql = fakeSql();
+  const reviewed = (autoReviews: unknown[]) => (_args: CodeTurnArgs) =>
+    Promise.resolve({ chatId: "chat-1", replyText: "done", autoReviews } as CodeTurnOutcome);
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewed([
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "ExecuteSQL", decision: "deny", rationale: "drops a shared table" },
+  ]));
+  assertStringIncludes(out.reply, "approved 2 actions");
+  assertStringIncludes(out.reply, "Blocked ExecuteSQL: drops a shared table");
+  const quiet = await askCore(sql.fn, { sessionId: "s2", userId: "u1" }, { message: "go" }, reviewed([]));
+  assertEquals(quiet.reply, "done");
+});

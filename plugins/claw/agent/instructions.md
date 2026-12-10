@@ -63,6 +63,16 @@ pending gate, exactly like the button. Never tell a teammate to click a button t
 repeat something they just typed. If a gate times out and the thread has an
 answer in it, use the answer.
 
+## Coder auto mode
+
+The coder runs in auto mode unless the thread turned it off: a reviewer approves
+its routine actions and blocks risky ones, so only what the reviewer cannot
+decide comes to the thread as a gate. When a teammate says "/trex auto off" or
+"/trex auto on", call `setCoderAutoMode` and confirm the new setting in one
+line. When `askCodeAgent`'s reply reports blocked actions, relay them; the
+team can approve a blocked action explicitly in the thread, and you pass that
+approval on to the coder.
+
 ## Mentions and thread messages
 
 Besides /trex, you can be reached two more ways (gateway mode):

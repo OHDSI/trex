@@ -7,6 +7,9 @@ import {
   readDecisions,
   renderDecisionLedger,
   setDevxChatId,
+  readAutoMode,
+  setAutoMode,
+  recentTeamMessages,
   type Orchestration,
 } from "./state.ts";
 
@@ -179,4 +182,33 @@ Deno.test("renderDecisionLedger collapses whitespace in question and decision", 
   ]);
   assertStringIncludes(out, "- follow-up window: configurable, default 365 days");
   assertEquals(out.split("\n").filter((l) => l.startsWith("- ")).length, 1);
+});
+
+Deno.test("readAutoMode defaults to on, and reads a stored off", async () => {
+  const f = fakeSql();
+  assertEquals(await readAutoMode(f.fn, "s1"), true);
+  f.setRows([{ auto_mode: false }]);
+  assertEquals(await readAutoMode(f.fn, "s1"), false);
+  f.setRows([{ auto_mode: true }]);
+  assertEquals(await readAutoMode(f.fn, "s1"), true);
+});
+
+Deno.test("setAutoMode touches only auto_mode on conflict", async () => {
+  const f = fakeSql();
+  await setAutoMode(f.fn, "s1", false);
+  assertStringIncludes(f.calls[0].sql, "SET auto_mode = EXCLUDED.auto_mode, updated_at = now()");
+  assertEquals(f.calls[0].params, ["s1", false]);
+});
+
+Deno.test("recentTeamMessages returns the session's latest messages oldest first, with the Discord author", async () => {
+  const f = fakeSql();
+  f.setRows([
+    { message: "<discord_context>\nusername: bob\n</discord_context>\nship it" },
+    { message: "<discord_context>\nuser_id: 1\nusername: alice\n</discord_context>\nadd caching" },
+  ]);
+  const got = await recentTeamMessages(f.fn, "s1");
+  assertEquals(got.map((m) => m.author), ["alice", "bob"]);
+  assertStringIncludes(got[1].content, "ship it");
+  assertStringIncludes(f.calls[0].sql, "FROM agents.turns");
+  assertEquals(f.calls[0].params, ["s1", 6]);
 });

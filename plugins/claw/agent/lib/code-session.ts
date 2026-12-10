@@ -31,6 +31,12 @@ export interface RunArgs {
   // readMetadata/materializeAttachments on the receiving end expect exactly
   // this shape; the devx side downloads them into the coder's workspace.
   attachments?: Array<{ name: string; url: string; contentType?: string }>;
+  // "auto": the coder's gates go to its reviewer first (core's auto-review.ts).
+  // Sent on every request so a switch takes effect on the next turn.
+  approvalMode?: "ask" | "auto";
+  // The team's own recent messages, which the reviewer takes authorization
+  // from; claw's relayed wording counts only as evidence.
+  senderMessages?: Array<{ author?: string; content: string }>;
   // Invoked on a timer while the event stream is open, independent of events
   // arriving — a long silent tool run (build/test) must not read as dead. See
   // code-stream.ts's HEARTBEAT_MS for why this exists (#238).
@@ -98,6 +104,16 @@ export interface TurnResult {
    * Set only on that path, never on an ordinary create.
    */
   restarted?: boolean;
+  /** Auto mode only: what the coder's reviewer decided during this turn. */
+  autoReviews?: AutoReview[];
+}
+
+// One decision of the coder's auto-mode reviewer (core's auto-review.ts),
+// as GET /eve/v1/session/:id/auto-reviews lists it.
+export interface AutoReview {
+  tool: string;
+  decision: "approve" | "deny";
+  rationale: string | null;
 }
 
 interface StreamArgs {
@@ -222,10 +238,12 @@ export async function runCodeTurn(
     profile: "channel",
     ...(args.appId ? { appId: args.appId } : {}),
     ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+    ...(args.senderMessages?.length ? { senderMessages: args.senderMessages } : {}),
   };
   const turnBody = {
     message: args.message,
     metadata,
+    ...(args.approvalMode ? { approvalMode: args.approvalMode } : {}),
   };
   const body = JSON.stringify(turnBody);
   // Session-create only (handler.ts reads it once, at createSession, and never
@@ -245,6 +263,7 @@ export async function runCodeTurn(
   };
 
   // 1) Start (create) or continue the turn.
+  const turnStartedAt = new Date().toISOString();
   let codeSessionId = args.codeSessionId;
   let startCursor = args.startCursor;
   let restarted = false;
@@ -278,7 +297,34 @@ export async function runCodeTurn(
     onHeartbeat: args.onHeartbeat,
     timeoutMs: args.timeoutMs,
   });
-  return restarted ? { ...result, restarted: true } : result;
+  const autoReviews = args.approvalMode === "auto"
+    ? await listAutoReviews(client, codeSessionId, turnStartedAt, args.userId)
+    : undefined;
+  return {
+    ...result,
+    ...(restarted ? { restarted: true } : {}),
+    ...(autoReviews ? { autoReviews } : {}),
+  };
+}
+
+// Best effort: a failure here must not fail a turn that already ran.
+async function listAutoReviews(
+  client: TokioClient,
+  codeSessionId: string,
+  since: string,
+  userId?: string,
+): Promise<AutoReview[] | undefined> {
+  try {
+    const res = await client.req(
+      `${CODE_BASE}/eve/v1/session/${codeSessionId}/auto-reviews?since=${encodeURIComponent(since)}`,
+      { method: "GET", headers: headers(userId) },
+    );
+    if (!res.ok) return undefined;
+    const body = await res.json() as { reviews?: AutoReview[] };
+    return Array.isArray(body.reviews) ? body.reviews : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Re-attach to a turn already in flight — used after a parked approval is

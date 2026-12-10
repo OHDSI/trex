@@ -19,7 +19,16 @@ import { runCodeTurn as runEveTurn, type PendingApproval, type TokioClient, type
 import { tokioClientFromGlobal } from "../lib/tokio.ts";
 import { chooseCoderTransport } from "../lib/code-route.ts";
 import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
-import { readOrchestration, upsertOrchestration, readDecisions, renderDecisionLedger, type QueryFn } from "../lib/state.ts";
+import {
+  readAutoMode,
+  readDecisions,
+  readOrchestration,
+  recentTeamMessages,
+  renderDecisionLedger,
+  upsertOrchestration,
+  type QueryFn,
+} from "../lib/state.ts";
+import type { AutoReview } from "../lib/code-session.ts";
 import { mirrorEveTurn, type MirrorDeps } from "../lib/chat-mirror.ts";
 import { isEvalMode, evalStubs } from "../lib/eval-stubs.ts";
 import { postChannelMessage } from "../lib/discord-rest.ts";
@@ -35,6 +44,8 @@ export interface CodeTurnOutcome {
   nextCursor?: number;
   reason?: TurnEnd;
   pending?: PendingApproval[];
+  // Auto mode: what the coder's reviewer decided during the turn.
+  autoReviews?: AutoReview[];
   // The coder's stored session was gone and the turn ran on a fresh one (see
   // code-session.ts's 404 branch) — the thread's earlier context is lost.
   restarted?: boolean;
@@ -137,6 +148,8 @@ export async function routeCodeTurn(
     startCursor,
     appId: args.appId,
     attachments: args.attachments,
+    approvalMode: args.approvalMode,
+    senderMessages: args.senderMessages,
     // eve's heartbeat carries no activity text (unlike streamTurn's chunk
     // accumulation), so this uses the same fallback summarizeActivity gives
     // before any prose has arrived.
@@ -149,6 +162,7 @@ export async function routeCodeTurn(
     reason: result.reason,
     pending: result.pending,
     restarted: result.restarted,
+    autoReviews: result.autoReviews,
     transport: "eve",
   };
 }
@@ -200,6 +214,8 @@ export async function askCore(
     appId,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     ...(onProgress ? { onProgress } : {}),
+    approvalMode: (await readAutoMode(sql, ctx.sessionId)) ? "auto" : "ask",
+    senderMessages: await recentTeamMessages(sql, ctx.sessionId),
   };
   const outcome = runTurn ? await runTurn(turnArgs) : await routeCodeTurn(turnArgs, prior?.eventCursor ?? 0);
   // The cursor is what a re-attach resumes from after a parked approval, so it
@@ -258,7 +274,19 @@ export async function askCore(
   // facts back alongside.
   const { trailer, body } = parseTrailer(outcome.replyText);
   if (!trailer && body.trim()) warnMissingTrailer(outcome.chatId);
-  return { reply: body, trailer };
+  const reviews = renderAutoReviews(outcome.autoReviews ?? []);
+  return { reply: reviews ? `${body}\n\n${reviews}` : body, trailer };
+}
+
+// The thread hears about blocked actions and gets one line counting the
+// approved ones; individual approvals would only be noise.
+export function renderAutoReviews(reviews: AutoReview[]): string {
+  const approved = reviews.filter((r) => r.decision === "approve").length;
+  const blocked = reviews.filter((r) => r.decision === "deny");
+  const lines: string[] = [];
+  if (approved > 0) lines.push(`Auto review approved ${approved} action${approved === 1 ? "" : "s"} without asking.`);
+  for (const b of blocked) lines.push(`Blocked ${b.tool}: ${b.rationale ?? "no reason given"}`);
+  return lines.join("\n");
 }
 
 // A finished coder reply without the <handoff> line means the coder did not
