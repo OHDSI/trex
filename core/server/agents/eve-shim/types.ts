@@ -299,6 +299,10 @@ export interface ToolDef {
   // "nothing happened" after a turn that already told the channel something,
   // and to avoid claiming "nothing was changed" when it can't know that.
   postsToChannel?: boolean;
+  // This tool changes state (files, the database, ...). toolset.ts runs such
+  // tools one at a time within a turn, and never alongside a read-only tool,
+  // since the AI SDK otherwise runs all of a step's calls at once.
+  modifiesState?: boolean;
 }
 
 // zod v3/v4 schemas expose safeParse; JSON Schema objects don't.

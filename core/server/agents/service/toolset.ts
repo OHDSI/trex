@@ -148,7 +148,14 @@ export async function resolveUserMessage(
   return await agent.config.buildUserMessage(base, hookCtx);
 }
 
-function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boolean, workspace: string | undefined): any {
+function authoredTool(
+  name: string,
+  def: any,
+  ctx: ToolBuildCtx,
+  isAuthored: boolean,
+  workspace: string | undefined,
+  lock: ToolLock,
+): any {
   const schema = isZodSchema(def.inputSchema) ? def.inputSchema : jsonSchema(def.inputSchema);
   if (def.clientOnly) {
     // No execute: the AI SDK surfaces the call and the turn ends with
@@ -205,7 +212,11 @@ function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boo
         if (decision.input !== undefined) effectiveInput = decision.input;
       }
 
-      const result = await def.execute!(effectiveInput, {
+      // Only the tool's own work holds the turn's lock — not the approval
+      // gate above, which can wait minutes on a human and must not stall
+      // every other call of the step meanwhile. A modifiesState tool runs
+      // alone; any other authored tool shares the lock with its peers.
+      const result = await lock.run(def.modifiesState === true, () => def.execute!(effectiveInput, {
         bearerToken: ctx.bearerToken,
         sessionId: ctx.sessionId,
         metadata: ctx.metadata,
@@ -228,7 +239,7 @@ function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boo
         activateTools: ctx.store
           ? (names: string[]) => ctx.store!.activateTools(ctx.sessionId, names)
           : undefined,
-      });
+      }));
 
       // Task 10: record which paths this call actually touched — AFTER
       // def.execute returned and only on success, never for a call the gate
@@ -530,6 +541,52 @@ const BUILTIN_AGENT_RESULT_DEF: ToolDef = { description: "Read a finished subage
 const BUILTIN_AGENT_STOP_DEF: ToolDef = { description: "Stop a subagent you started (built-in).", inputSchema: { type: "object" } };
 const BUILTIN_AGENT_SEND_DEF: ToolDef = { description: "Send a message to a running subagent (built-in).", inputSchema: { type: "object" } };
 
+// A read/write lock over one turn's tool executions. The AI SDK runs every
+// tool call of a step at once, so two Edit/Write calls on the same file in
+// one step would race. An exclusive holder (a state-changing tool) runs alone;
+// shared holders (read-only tools) run alongside each other but never while
+// an exclusive one runs. Waiters are served in arrival order, so a writer
+// queued behind running readers is not starved by readers arriving after it.
+// Created per buildSdkTools call, i.e. per turn — never shared across turns.
+export interface ToolLock {
+  run<T>(exclusive: boolean, fn: () => Promise<T> | T): Promise<T>;
+}
+
+export function createToolLock(): ToolLock {
+  let readers = 0;
+  let writer = false;
+  const queue: Array<{ exclusive: boolean; grant: () => void }> = [];
+  const pump = () => {
+    while (queue.length > 0) {
+      const next = queue[0];
+      if (next.exclusive) {
+        if (writer || readers > 0) return;
+        writer = true;
+      } else {
+        if (writer) return;
+        readers += 1;
+      }
+      queue.shift();
+      next.grant();
+    }
+  };
+  return {
+    async run<T>(exclusive: boolean, fn: () => Promise<T> | T): Promise<T> {
+      await new Promise<void>((grant) => {
+        queue.push({ exclusive, grant });
+        pump();
+      });
+      try {
+        return await fn();
+      } finally {
+        if (exclusive) writer = false;
+        else readers -= 1;
+        pump();
+      }
+    },
+  };
+}
+
 // Caps a tool's output so no single call can push an unbounded blob into
 // agents.steps or the model's context. Applied in buildSdkTools (core
 // boundary), covering every agent — a plugin's own tool can no longer opt
@@ -699,8 +756,13 @@ export async function buildSdkTools(ctx: ToolBuildCtx): Promise<Record<string, a
 
   const out: Record<string, any> = {};
   const filterDefs: Record<string, ToolDef> = { ...defs };
+  // One lock per buildSdkTools call, i.e. per turn (see createToolLock).
+  // Built-in tools (skill, agent, agent_* and connection_search) stay outside
+  // it: they change no workspace state, and a long agent/agent_wait call
+  // holding even a shared slot would stall every edit of the turn.
+  const lock = createToolLock();
   for (const [name, def] of Object.entries(defs)) {
-    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace);
+    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock);
   }
 
   // Step 3: built-ins at top level only; authored/dynamic tools of the same
