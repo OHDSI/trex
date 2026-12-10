@@ -134,6 +134,10 @@ export interface AgentConfig {
   // own credentials.
   resolveEngine?: (ctx: HookCtx) => Promise<AgentEngine | undefined>;
   buildInstructions?: (base: string, ctx: HookCtx) => Promise<string>;
+  // Per-turn step budget. A number replaces `maxSteps` for this turn;
+  // undefined keeps it. Lets one agent serve callers that need different
+  // budgets (e.g. a headless channel caller vs an interactive one).
+  resolveMaxSteps?: (ctx: HookCtx) => Promise<number | undefined> | number | undefined;
   // Applied to the MERGED tool set (authored + dynamic-tools.ts provider
   // output + built-in `skill`/`agent`) by toolset.ts's buildSdkTools —
   // returning false drops the tool. Synchronous by design (a per-tool

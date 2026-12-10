@@ -1373,3 +1373,29 @@ Deno.test("a follow-up arriving at a LATER step is delivered once, not re-inject
   const total = per.reduce((a: number, b: number) => a + b, 0);
   assertEquals(total, 1, "the follow-up must reach the model exactly once across the turn, per-step counts: " + per);
 });
+
+Deno.test("resolveMaxSteps overrides the configured step budget per turn", async () => {
+  const agent = await loadAgent(TOY);
+  agent.config.maxSteps = 25;
+  agent.config.resolveMaxSteps = () => Promise.resolve(1);
+  const { store } = memoryStoreCalls();
+  const model = sequencedModel(toolCallChunks("echo", { text: "a" }), textChunks("done"));
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [], message: "go", store, emit: () => {},
+    model, hookCtx: fakeHookCtx(),
+  });
+  assertEquals(model.doStreamCalls.length, 1, "one model step, then the overridden budget stops the turn");
+});
+
+Deno.test("resolveMaxSteps returning undefined keeps the configured budget", async () => {
+  const agent = await loadAgent(TOY);
+  agent.config.maxSteps = 25;
+  agent.config.resolveMaxSteps = () => Promise.resolve(undefined);
+  const { store } = memoryStoreCalls();
+  const model = sequencedModel(toolCallChunks("echo", { text: "a" }), textChunks("done"));
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [], message: "go", store, emit: () => {},
+    model, hookCtx: fakeHookCtx(),
+  });
+  assertEquals(model.doStreamCalls.length, 2);
+});

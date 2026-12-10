@@ -177,6 +177,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // turn.failed/session.failed pair, same as any other pre-stream failure.
   const model = opts.model ?? await resolveModelForTurn(agent.config, opts.hookCtx);
   const system = await resolveInstructions(agent, opts.metadata, opts.hookCtx);
+  const resolvedSteps = opts.hookCtx && agent.config.resolveMaxSteps
+    ? await agent.config.resolveMaxSteps(opts.hookCtx)
+    : undefined;
+  const maxSteps = resolvedSteps ?? agent.config.maxSteps ?? 25;
   const rawUserContent = typeof opts.message === "string" ? opts.message : JSON.stringify(opts.message);
   const userContent = await resolveUserMessage(agent, rawUserContent, opts.hookCtx);
   const messages = [...opts.history, { role: "user" as const, content: userContent }];
@@ -254,7 +258,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
       // Only ever set for a child turn (see RunTurnOpts.abortSignal). Passing
       // undefined is exactly the same as not passing it at all.
       abortSignal: opts.abortSignal,
-      stopWhen: stepCountIs(agent.config.maxSteps ?? 25),
+      stopWhen: stepCountIs(maxSteps),
       maxOutputTokens: agent.config.maxOutputTokens,
       // openai/Responses caches automatically; a stable per-agent key keeps the
       // TOOLS+SYSTEM prefix routed to the same cache across turns. No-op ({}) for
