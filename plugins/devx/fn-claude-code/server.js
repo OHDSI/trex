@@ -25,9 +25,12 @@ const PERMISSION_WAIT_MS = 31 * 60 * 1000;
 
 // Make the devx skills (brainstorming, writing-plans, etc.) invocable by the
 // agent. The claude-agent-sdk only discovers skills from disk via
-// `settingSources`, so we copy the plugin's SKILL.md files into the user-level
+// `settingSources`, so we copy the plugin's skill directories into the user-level
 // skills dir (~/.claude/skills) and pass `settingSources: ['user']` per request.
-// Idempotent; runs once at startup. (The DB sync + skillContext path is separate
+// The whole directory is copied because skills run their own scripts and read
+// their reference files by path. ~/.claude is a persistent volume, so each skill's
+// copy is replaced rather than merged, or files a skill dropped would linger.
+// Runs once at startup. (The DB sync + skillContext path is separate
 // — that's for explicitly-activated skills; this enables autonomous invocation.)
 function materializeSkills() {
   const src = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../skills");
@@ -35,10 +38,9 @@ function materializeSkills() {
   try {
     let n = 0;
     for (const name of fs.readdirSync(src)) {
-      const skillMd = path.join(src, name, "SKILL.md");
-      if (!fs.existsSync(skillMd)) continue;
-      fs.mkdirSync(path.join(dst, name), { recursive: true });
-      fs.copyFileSync(skillMd, path.join(dst, name, "SKILL.md"));
+      if (!fs.existsSync(path.join(src, name, "SKILL.md"))) continue;
+      fs.rmSync(path.join(dst, name), { recursive: true, force: true });
+      fs.cpSync(path.join(src, name), path.join(dst, name), { recursive: true, dereference: true });
       n++;
     }
     console.log(`[claude-code-server] materialized ${n} skill(s) to ${dst}`);
