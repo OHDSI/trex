@@ -1,7 +1,9 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import {
   createSidecarEngine,
+  defaultSidecarReviewer,
   type PermissionDecision,
+  type SidecarEngineDeps,
   type SidecarStream,
   toSdkMessage,
   unavailableDelegatedTools,
@@ -534,4 +536,77 @@ Deno.test("sidecar engine: an allowlist this path can fully honour reports nothi
 Deno.test("sidecar engine: an undeclared allowlist reports nothing (it restricts nothing)", async () => {
   const results = await publishedDenials("s-eng-available-none", scopedSql({ workspace_path: "" }));
   assertEquals(results, []);
+});
+
+// ---------------------------------------------------------------------------
+// Auto mode. The sidecar's gate must honour the session's approval mode the
+// way the model loop's does (toolset.ts), or claw's coder on claude-code asks
+// the thread for every gated action although auto mode is on.
+// ---------------------------------------------------------------------------
+
+const AUTO_SESSION = [{ plugin: "devx", agent: "coder", unattended: false, approval_mode: "auto" }];
+
+async function autoDecide(
+  session: unknown[],
+  buildReviewer: SidecarEngineDeps["buildReviewer"],
+  env: (k: string) => string | undefined = () => undefined,
+) {
+  const seen: AgentEvent[] = [];
+  const unsubscribe = subscribe(SESSION, (e) => seen.push(e));
+  try {
+    const { stream, decisions } = fakeStream([], {
+      permission: { id: "p-auto", toolName: "Bash", input: { command: "rm -rf /tmp/x" } },
+    });
+    const engine = createSidecarEngine(
+      { ...hookCtx(fakeSql({ session, decision: [{ decision: "approve" }] })), env },
+      { stream, approvalPollMs: 1, approvalTimeoutMs: 150, buildReviewer },
+    );
+    for await (const _ of engine.run({ sessionId: SESSION, turnId: TURN, prompt: "do it" })) { /* drains */ }
+    return { decisions, asked: seen.filter((e) => e.type === "input.requested").length };
+  } finally {
+    unsubscribe();
+  }
+}
+
+Deno.test("sidecar engine: in auto mode the reviewer decides a gate before any human is asked", async () => {
+  const prompts: string[] = [];
+  const envSeen: Array<string | undefined> = [];
+  const out = await autoDecide(AUTO_SESSION, (env) => {
+    envSeen.push(env("TREX_AUTO_REVIEW_MODEL"));
+    return (_system, prompt) => {
+      prompts.push(prompt);
+      return Promise.resolve('{"outcome":"deny","risk_level":"high","rationale":"deletes files"}');
+    };
+  }, (k) => (k === "TREX_AUTO_REVIEW_MODEL" ? "anthropic/claude-x" : undefined));
+  assertEquals(prompts.length, 1);
+  assert(prompts[0].includes("rm -rf /tmp/x"));
+  assertEquals(envSeen, ["anthropic/claude-x"]);
+  assertEquals(out.asked, 0);
+  assertEquals(out.decisions.length, 1);
+  assertEquals(out.decisions[0].behavior, "deny");
+  assert((out.decisions[0] as { message: string }).message.includes("deletes files"));
+});
+
+Deno.test("sidecar engine: in ask mode the reviewer is never consulted", async () => {
+  let built = 0;
+  const out = await autoDecide([{ plugin: "devx", agent: "coder", unattended: false, approval_mode: "ask" }], () => {
+    built++;
+    return () => Promise.resolve('{"outcome":"allow"}');
+  });
+  assertEquals(built, 0);
+  assertEquals(out.asked, 1);
+  assertEquals(out.decisions, [{ behavior: "allow", updatedInput: { command: "rm -rf /tmp/x" } }]);
+});
+
+Deno.test("sidecar engine: auto mode with no reviewer model falls back to the human gate", async () => {
+  const out = await autoDecide(AUTO_SESSION, () => undefined);
+  assertEquals(out.asked, 1);
+  assertEquals(out.decisions, [{ behavior: "allow", updatedInput: { command: "rm -rf /tmp/x" } }]);
+});
+
+Deno.test("defaultSidecarReviewer builds nothing without TREX_AUTO_REVIEW_MODEL", () => {
+  assertEquals(defaultSidecarReviewer(() => undefined), undefined);
+  // A model string that cannot be built leaves the gate with the human too.
+  assertEquals(defaultSidecarReviewer((k) => (k === "TREX_AUTO_REVIEW_MODEL" ? "no-provider" : undefined)), undefined);
+  assertEquals(typeof defaultSidecarReviewer((k) => (k === "TREX_AUTO_REVIEW_MODEL" ? "anthropic/claude-x" : k === "ANTHROPIC_API_KEY" ? "k" : undefined)), "function");
 });
