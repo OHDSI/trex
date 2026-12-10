@@ -1399,3 +1399,45 @@ Deno.test("resolveMaxSteps returning undefined keeps the configured budget", asy
   });
   assertEquals(model.doStreamCalls.length, 2);
 });
+
+// A tool that throws is reported to the model inside the turn by the AI SDK
+// (a `tool-error` stream part). It must also be persisted, or a replayed
+// session backfills the call with the "turn was interrupted" placeholder,
+// which is false.
+Deno.test("a throwing tool persists a failed tool-result step and emits a failed action.result", async () => {
+  const agent = await loadAgent(TOY);
+  agent.tools.breaker = {
+    description: "always throws",
+    inputSchema: { type: "object", properties: {} },
+    execute: () => Promise.reject(new Error("old_text not found in file")),
+  };
+  const inserted: Array<{ kind: string; name: string | null; payload: unknown }> = [];
+  const fn = (sql: string, params: unknown[] = []) => {
+    if (sql.includes("RETURNING id, seq")) return Promise.resolve({ rows: [{ id: "t-1", seq: 1 }] });
+    if (sql.includes("INSERT INTO agents.steps")) {
+      inserted.push({ kind: params[2] as string, name: params[3] as string | null, payload: params[4] });
+    }
+    return Promise.resolve({ rows: [] });
+  };
+  const events: AgentEvent[] = [];
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [],
+    message: "edit it", store: createStore(fn as never), emit: (e) => events.push(e),
+    model: sequencedModel(toolCallChunks("breaker", {}), textChunks("that failed")),
+  });
+
+  const step = inserted.find((s) => s.kind === "tool-result");
+  assert(step, `expected a persisted tool-result step, got [${inserted.map((s) => s.kind).join(", ")}]`);
+  assertEquals(step!.name, "breaker");
+  const payload = typeof step!.payload === "string" ? JSON.parse(step!.payload) : step!.payload;
+  assertEquals(payload, { toolCallId: "c-1", output: { error: "old_text not found in file" }, isError: true });
+
+  const result = events.find((e) => e.type === "action.result") as
+    | { data: { status: string; result: { callId: string; output: unknown }; error?: { message: string } } }
+    | undefined;
+  assert(result, "expected an action.result event");
+  assertEquals(result!.data.status, "failed");
+  assertEquals(result!.data.result.callId, "c-1");
+  assertEquals(result!.data.result.output, { error: "old_text not found in file" });
+  assertEquals(result!.data.error?.message, "old_text not found in file");
+});

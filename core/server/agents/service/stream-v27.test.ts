@@ -110,3 +110,27 @@ Deno.test("wantsV26 accepts the request header or the streamVersion query parame
   assert(wantsV26(new Request("http://local/stream?streamVersion=26")));
   assert(!wantsV26(new Request("http://local/stream")));
 });
+
+Deno.test("a failed tool result settles its call as failed", async () => {
+  const turn: HistoryTurn = {
+    id: "t-fail", seq: 1, message: "edit it", metadata: null,
+    steps: [
+      { kind: "tool-call", name: "Edit", payload: { toolCallId: "c-e", input: { path: "a.ts" } } },
+      {
+        kind: "tool-result", name: "Edit",
+        payload: { toolCallId: "c-e", output: { error: "old_text not found" }, isError: true },
+      },
+      { kind: "text", name: null, payload: { text: "The edit failed.", finishReason: "stop" } },
+      { kind: "finish", name: null, payload: { finishReason: "stop" } },
+    ],
+  };
+  const lines = await readLines(await streamV27(streamRequest("?follow=false"), "s-1", { getHistory: () => Promise.resolve([turn]) }));
+  const checker = createStreamChecker();
+  lines.forEach((line, position) => {
+    if (line && typeof line === "object" && "$eve" in line) return;
+    assertEquals(checker.check(line as never, position), []);
+  });
+  const settled = facts(lines).find((f) => f.type === "call.settled");
+  assertEquals(settled?.data.outcome, "failed");
+  assertEquals((settled?.data.error as { message?: string } | undefined)?.message, "old_text not found");
+});

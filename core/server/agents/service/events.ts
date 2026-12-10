@@ -68,7 +68,17 @@ export type AgentEvent =
   | { type: "message.appended"; data: { turnId: string; messageDelta: string; messageSoFar: string } }
   | { type: "message.completed"; data: { turnId: string; message: string; finishReason: string } }
   | { type: "actions.requested"; data: { turnId: string; actions: ActionRequestItem[] } }
-  | { type: "action.result"; data: { turnId: string; result: ActionResultData; status: "completed" | "failed" } }
+  // `error` accompanies a `failed` result from a tool that threw (runner.ts's
+  // tool-error case); eve's translator carries it onto call.settled.
+  | {
+    type: "action.result";
+    data: {
+      turnId: string;
+      result: ActionResultData;
+      status: "completed" | "failed";
+      error?: { code: string; message: string };
+    };
+  }
   // `reminder` marks a RE-announcement of a request already asked (see
   // approval-gate.ts): same requestId, so a relay can re-post the card
   // without a consumer mistaking it for a second, distinct request.

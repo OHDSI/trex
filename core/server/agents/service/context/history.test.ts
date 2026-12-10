@@ -264,3 +264,19 @@ Deno.test("a tool result with no recorded output replays as json null", () => {
   const out = (msgs.find((m) => m.role === "tool")!.content as ToolResultPart[])[0].output;
   assertEquals(out, { type: "json", value: null });
 });
+
+Deno.test("a failed tool call replays as an error result, not as an interrupted turn", async () => {
+  const turns: TurnRow[] = [turn("fix the typo", [
+    { kind: "tool-call", name: "Edit", payload: { toolCallId: "c1", input: { path: "a.ts" } } },
+    {
+      kind: "tool-result", name: "Edit",
+      payload: { toolCallId: "c1", output: { error: "old_text not found in a.ts" }, isError: true },
+    },
+  ])];
+  const msgs = ensureToolResultsPresent(assembleHistory(turns, DEFAULT_CONTEXT_CONFIG));
+  const results = msgs.filter((m) => m.role === "tool").flatMap((m) => m.content as ToolResultPart[]);
+  assertEquals(results.length, 1);
+  assertEquals(results[0].output, { type: "error-text", value: "old_text not found in a.ts" });
+  assert(!JSON.stringify(msgs).includes(SYNTHETIC_RESULT_TEXT));
+  assertEquals(await runModel([...msgs, { role: "user", content: "try again" }]), "ok");
+});

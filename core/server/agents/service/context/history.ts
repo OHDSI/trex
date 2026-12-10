@@ -32,9 +32,14 @@ export type AssistantPart =
 // union, not a bare value: standardizePrompt rejects anything else with
 // AI_InvalidPromptError BEFORE the provider is reached, so every turn that
 // followed a turn containing a tool call died. Only the two shapes a replay
-// can produce are modelled here — `error-text`/`execution-denied` belong to
-// the SDK's own live path, which builds its messages itself.
-export type ToolResultOutput = { type: "text"; value: string } | { type: "json"; value: unknown };
+// can produce are modelled here: `text`/`json` for a result, `error-text` for
+// a tool that threw (runner.ts persists those flagged isError).
+// `execution-denied` belongs to the SDK's own live path, which builds its
+// messages itself.
+export type ToolResultOutput =
+  | { type: "text"; value: string }
+  | { type: "json"; value: unknown }
+  | { type: "error-text"; value: string };
 export type ToolResultPart = { type: "tool-result"; toolCallId: string; toolName: string; output: ToolResultOutput };
 export type ModelMessage =
   | { role: "user"; content: string }
@@ -88,7 +93,8 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
           role: "tool",
           content: [{
             type: "tool-result", toolCallId: String(p.toolCallId),
-            toolName: s.name ?? "", output: toResultOutput(p.output, cap),
+            toolName: s.name ?? "",
+            output: p.isError === true ? toErrorOutput(p.output, cap) : toResultOutput(p.output, cap),
           }],
         });
       }
@@ -130,6 +136,15 @@ function toResultOutput(output: unknown, cap: number): ToolResultOutput {
   // function or symbol) — nothing to send, same as no result.
   if (text === undefined) return { type: "json", value: null };
   return text.length <= cap ? { type: "json", value: output } : { type: "text", value: truncateMiddle(text, cap) };
+}
+
+// A tool that threw: runner.ts stores `{error: message}` as the output. The
+// model gets the message as an error result, the same shape the SDK gave it
+// live within the turn.
+function toErrorOutput(output: unknown, cap: number): ToolResultOutput {
+  const message = (output as { error?: unknown } | null)?.error;
+  const text = typeof message === "string" ? message : typeof output === "string" ? output : JSON.stringify(output ?? "tool failed");
+  return { type: "error-text", value: truncateMiddle(text, cap) };
 }
 
 export const SYNTHETIC_RESULT_TEXT = "[no result recorded — turn was interrupted]";

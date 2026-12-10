@@ -127,7 +127,13 @@ export async function runDelegatedTurn(opts: DelegatedTurnOpts): Promise<{ text:
           case "action.result": {
             const result = event.data.result;
             emit({ type: "action.result", data: { turnId, result, status: event.data.status } });
-            await persist("tool-result", result.toolName, { toolCallId: result.callId, output: result.output });
+            // A failed result is flagged the way runner.ts flags a thrown
+            // tool, so a replay reports it as a failure too.
+            await persist("tool-result", result.toolName, {
+              toolCallId: result.callId,
+              output: result.output,
+              ...(event.data.status === "failed" && { isError: true }),
+            });
             break;
           }
           // `return` rather than a break after it: failTurn's Promise<never>

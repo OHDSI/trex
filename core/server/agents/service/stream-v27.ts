@@ -48,6 +48,20 @@ function userMessage(message: unknown): Record<string, unknown> {
   return { message: "" };
 }
 
+// The v26 action.result body for a stored tool-result row (minus turnId). A
+// row flagged isError is a tool that threw (runner.ts's tool-error case);
+// eve's translator settles its call as `failed` with this error.
+export function toolResultData(toolName: string | null, p: Record<string, unknown>): Record<string, unknown> {
+  const result = { kind: "tool-result", callId: p.toolCallId, toolName, output: p.output };
+  if (p.isError !== true) return { result, status: "completed" };
+  const message = typeof p.output === "string" ? p.output : (p.output as { error?: unknown } | null)?.error;
+  return {
+    result,
+    status: "failed",
+    error: { code: "tool_failed", message: typeof message === "string" ? message : "tool failed" },
+  };
+}
+
 // The v26 lines for a session, in a fixed order that only ever grows by
 // appending as the store records more steps. A model step starts at its first
 // model output (text or tool call) and ends when the next step starts or the
@@ -99,10 +113,7 @@ export function historyToV26Lines(turns: HistoryTurn[]): V26Line[] {
           break;
         }
         case "tool-result":
-          lines.push({
-            type: "action.result",
-            data: { turnId, result: { kind: "tool-result", callId: p.toolCallId, toolName: step.name, output: p.output }, status: "completed" },
-          });
+          lines.push({ type: "action.result", data: { turnId, ...toolResultData(step.name, p) } });
           afterToolResult = true;
           break;
         case "finish":

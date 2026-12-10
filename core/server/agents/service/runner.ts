@@ -425,6 +425,28 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
           await persist("tool-result", p.toolName, { toolCallId: p.toolCallId, output: p.output });
           break;
         }
+        case "tool-error": {
+          // The tool threw. The SDK already hands the error to the model for
+          // the rest of this turn; persisting it too keeps a replay honest —
+          // without a stored result, history.ts's ensureToolResultsPresent
+          // would claim the turn was interrupted. Stored as a tool-result row
+          // flagged isError, so every reader of tool-result rows (history.ts,
+          // handler.ts's stepToEvent, stream-v27.ts) sees it as a failure.
+          const p = part as any;
+          const message = p.error instanceof Error ? p.error.message : String(p.error ?? "tool failed");
+          const output = { error: message };
+          emit({
+            type: "action.result",
+            data: {
+              turnId,
+              result: { kind: "tool-result", callId: p.toolCallId, toolName: p.toolName, output },
+              status: "failed",
+              error: { code: "tool_failed", message },
+            },
+          });
+          await persist("tool-result", p.toolName, { toolCallId: p.toolCallId, output, isError: true });
+          break;
+        }
         case "finish-step": {
           // Overwritten on every step, so after the stream drains this holds
           // the FINAL step's prefill — see lastStepInputTokens' declaration.

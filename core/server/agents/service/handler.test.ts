@@ -731,6 +731,32 @@ Deno.test("GET /stream replays a persisted custom step as tool.event", async () 
   assertEquals(toolEvent.data.payload, { step: 1 });
 });
 
+Deno.test("GET /stream replays a thrown tool error as a failed action.result", async () => {
+  const { handler, db } = await makeHandler({
+    model: sequencedModel(toolCallChunks("breaker", {}), textChunks("done")),
+    mutate: (agent) => {
+      agent.tools.breaker = {
+        description: "always throws",
+        inputSchema: { type: "object", properties: {} },
+        execute: () => Promise.reject(new Error("old_text not found")),
+      };
+    },
+  });
+  const create = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "go" }),
+  }));
+  const sid = create.headers.get("x-eve-session-id")!;
+  await until(() => settled(db));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
+  const lines = (await res.text()).split("\n").filter((l) => l !== "").map((l) => JSON.parse(l));
+  const result = lines.find((l) => l.type === "action.result");
+  assert(result, "no action.result in replay");
+  assertEquals(result.data.status, "failed");
+  assertEquals(result.data.result.output, { error: "old_text not found" });
+  assertEquals(result.data.error, { code: "tool_failed", message: "old_text not found" });
+});
+
 // Regression guard for replay ordering: a custom step (persisted through
 // the shared stepSeq counter during the tool phase) must replay BEFORE the
 // text step's message.completed, which in turn must replay BEFORE finish's

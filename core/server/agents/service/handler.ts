@@ -14,7 +14,7 @@ import {
   withModelRetry,
 } from "./retry.ts";
 import { publish, subscribe, ndjsonEncode } from "./stream.ts";
-import { streamV27, wantsV26 } from "./stream-v27.ts";
+import { streamV27, toolResultData, wantsV26 } from "./stream-v27.ts";
 import { agentInfo } from "./agent-info.ts";
 
 // One newline, sent as a stream's first chunk so the response headers reach
@@ -292,7 +292,7 @@ export function stepToEvent(row: { turn_id: string; kind: string; name: string |
     case "client-tool-call":
       return { type: "actions.requested", data: { turnId, actions: [{ kind: "tool-call", callId: p.toolCallId, toolName: row.name, input: p.input, clientOnly: true }] } };
     case "tool-result":
-      return { type: "action.result", data: { turnId, result: { kind: "tool-result", callId: p.toolCallId, toolName: row.name, output: p.output }, status: "completed" } };
+      return { type: "action.result", data: { turnId, ...toolResultData(row.name, p) } };
     case "finish":
       return { type: "turn.completed", data: { turnId, finishReason: p.finishReason, usage: row.usage ?? {} } };
     case "error":
