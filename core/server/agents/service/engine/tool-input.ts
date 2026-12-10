@@ -19,10 +19,9 @@ interface FieldRename {
 // is entirely in renaming `input`. Verified against
 // plugins/devx/functions/tools/{read_file,write_file,edit_file,list_files,grep,bash}.ts.
 const TOOL_MAP: Record<string, FieldRename> = {
-  // devx Read: { path, start_line?, end_line? }. SDK's offset/limit page
-  // lines differently (limit = a count, not devx's inclusive end line), so
-  // they are dropped rather than guessed at — only `path` renames cleanly.
-  Read: { tool: "Read", fields: { file_path: "path" } },
+  // devx Read: { path, offset?, limit? } — offset a 1-based start line,
+  // limit a line count, the same paging semantics as the SDK's.
+  Read: { tool: "Read", fields: { file_path: "path", offset: "offset", limit: "limit" } },
   // devx Write: { path, content, description? }.
   Write: { tool: "Write", fields: { file_path: "path", content: "content" } },
   // devx Edit: { path, old_text, new_text }. devx has no `replace_all` (its
