@@ -255,6 +255,11 @@ export interface HookRun {
 // enforces timeout_ms itself (killing the hook's whole process group). The
 // event JSON is fed on stdin from a sibling file.
 //
+// Hook commands are written for bash (as Claude Code runs them), and `sh` is
+// dash on Debian, so the script's first line re-execs itself under bash when
+// bash exists. Done in the script rather than by invoking `bash` so it works
+// with a devx-ext whose allowlist lacks `bash`.
+//
 // Returns undefined for a missing command or a disallowed executable
 // (already logged/reported); throws if the bridge itself fails.
 async function runHookCommand(
@@ -291,6 +296,7 @@ async function runHookCommand(
   const scriptPath = join(scratch, `hook-${id}.sh`);
   const inputPath = join(scratch, `hook-${id}.json`);
   const script = [
+    `[ -n "$BASH_VERSION" ] || ! command -v bash >/dev/null 2>&1 || exec bash "$0"`,
     `export ${env.join(" ")}`,
     `exec < ${shellQuote(inputPath)}`,
     hook.command,

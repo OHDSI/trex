@@ -150,6 +150,40 @@ Deno.test("the hook sees the event JSON on stdin and the DEVX_* env vars, and it
   });
 });
 
+// Hook commands were written for bash (Claude Code runs them that way); under
+// dash a `[[ ]]` test is "not found" and the hook silently does nothing.
+Deno.test("the hook command line runs under bash: [[ ]] and other bash-only syntax work", async () => {
+  await withTempWorkspaceRoot(async () => {
+    const restore = installRealBridge([]);
+    try {
+      const out = await runContextHook(
+        hook({
+          event: "UserPromptSubmit",
+          command: `sh -c 'true'; arr=(a b); if [[ "$DEVX_HOOK_EVENT" == User* ]]; then echo "bash:\${arr[1]}"; fi`,
+        }),
+        { event: "UserPromptSubmit", prompt: "p" },
+      );
+      assertEquals(out, "bash:b");
+    } finally {
+      restore();
+    }
+  });
+});
+
+Deno.test("a bash hook can still block a PreToolUse call with exit 2", async () => {
+  await withTempWorkspaceRoot(async () => {
+    const restore = installRealBridge([]);
+    try {
+      const res = await runPreToolHooks("Bash", { command: "rm -rf /" }, [
+        hook({ command: `bash -c 'exit 0'; [[ "$DEVX_TOOL_NAME" == Bash ]] && exit 2` }),
+      ]);
+      assertEquals(res.allow, false);
+    } finally {
+      restore();
+    }
+  });
+});
+
 Deno.test("a PreToolUse hook exiting 2 blocks the call", async () => {
   await withTempWorkspaceRoot(async () => {
     const restore = installRealBridge([]);
