@@ -18,6 +18,12 @@ function validateHookCommand(command: string | null | undefined): string | null 
   return null;
 }
 
+function validateHookFail(fail: unknown): string | null {
+  if (fail === undefined || fail === null) return null;
+  if (fail !== "open" && fail !== "closed") return 'fail must be "open" or "closed"';
+  return null;
+}
+
 function validateHookMatcher(matcher: string | null | undefined): string | null {
   if (!matcher) return null;
   if (matcher.length > 200) return "Matcher must be under 200 characters";
@@ -268,7 +274,7 @@ export async function handleSkillsRoutes(path, method, req, userId, sql, corsHea
 
   if (path.endsWith("/hooks") && method === "POST") {
     const body = await req.json();
-    const { event, matcher, hook_type, command, prompt, timeout_ms, sort_order } = body;
+    const { event, matcher, hook_type, command, prompt, timeout_ms, sort_order, fail } = body;
     if (!event || !hook_type) {
       return Response.json({ error: "event and hook_type required" }, { status: 400, headers: corsHeaders });
     }
@@ -282,10 +288,14 @@ export async function handleSkillsRoutes(path, method, req, userId, sql, corsHea
     if (matcherError) {
       return Response.json({ error: matcherError }, { status: 400, headers: corsHeaders });
     }
+    const failError = validateHookFail(fail);
+    if (failError) {
+      return Response.json({ error: failError }, { status: 400, headers: corsHeaders });
+    }
     const result = await sql(
-      `INSERT INTO devx.hooks (user_id, event, matcher, hook_type, command, prompt, timeout_ms, sort_order)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [userId, event, matcher || null, hook_type, command || null, prompt || null, timeout_ms || 10000, sort_order || 0],
+      `INSERT INTO devx.hooks (user_id, event, matcher, hook_type, command, prompt, timeout_ms, sort_order, fail)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [userId, event, matcher || null, hook_type, command || null, prompt || null, timeout_ms || 10000, sort_order || 0, fail || "open"],
     );
     return Response.json(result.rows[0], { headers: corsHeaders });
   }
@@ -296,10 +306,14 @@ export async function handleSkillsRoutes(path, method, req, userId, sql, corsHea
 
     if (method === "PATCH") {
       const body = await req.json();
+      const failError = validateHookFail(body.fail);
+      if (failError) {
+        return Response.json({ error: failError }, { status: 400, headers: corsHeaders });
+      }
       const sets = [];
       const params = [];
       let idx = 1;
-      for (const field of ["event", "matcher", "hook_type", "command", "prompt", "timeout_ms", "enabled", "sort_order"]) {
+      for (const field of ["event", "matcher", "hook_type", "command", "prompt", "timeout_ms", "enabled", "sort_order", "fail"]) {
         if (body[field] !== undefined) {
           sets.push(`${field} = $${idx++}`);
           params.push(body[field]);

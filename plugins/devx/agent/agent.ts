@@ -591,6 +591,18 @@ function turnHooks(ctx: HookCtx, event: string): Promise<Hook[]> {
   return p;
 }
 
+// Command hooks run in the session's workspace -- where its tools act, and a
+// path devx-ext's validation accepts. Without a resolvable one, hooks.ts
+// falls back to its own dedicated dir under the workspace root.
+async function hookCwd(ctx: HookCtx): Promise<string | undefined> {
+  if (!ctx.userId) return undefined;
+  try {
+    return await resolveWorkspace({ sessionId: ctx.sessionId, turnId: "", userId: ctx.userId, metadata: ctx.metadata });
+  } catch {
+    return undefined;
+  }
+}
+
 // H2: PreToolUse hooks. Runs inside toolset.ts's authoredTool AFTER the
 // approval gate (see AgentConfig.onToolCall's doc comment in eve-shim/
 // types.ts) and fails CLOSED — a throw here denies this one tool call and
@@ -609,6 +621,7 @@ export async function onToolCall(
     (call.input ?? {}) as Record<string, unknown>,
     hooks,
     (info) => ctx.emit?.("hook.failed", info),
+    { cwd: await hookCwd(ctx) },
   );
   if (!result.allow) return { allow: false, reason: "blocked by a PreToolUse hook" };
   return result.modifiedArgs ? { allow: true, input: result.modifiedArgs } : { allow: true };
@@ -632,6 +645,7 @@ export async function onToolResult(
     call.result,
     hooks,
     (info) => ctx.emit?.("hook.failed", info),
+    { cwd: await hookCwd(ctx) },
   );
 }
 
@@ -642,7 +656,8 @@ export async function onTurnEnd(turn: { text: string; finishReason: string }, ct
   const hooks = await turnHooks(ctx, "Stop");
   const { chatId } = readMetadata(ctx.metadata);
   if (!chatId) return;
-  await runStopHooks(hooks, { chatId, content: turn.text }, (info) => ctx.emit?.("hook.failed", info));
+  if (hooks.length === 0) return;
+  await runStopHooks(hooks, { chatId, content: turn.text }, (info) => ctx.emit?.("hook.failed", info), { cwd: await hookCwd(ctx) });
 }
 
 // H4: UserPromptSubmit hooks inject extra context ahead of the model seeing
@@ -668,7 +683,7 @@ async function runUserPromptSubmitHooks(
   const spillPath = workspacePath ? `${workspacePath}/.devx/hook-spill` : undefined;
   for (const hook of hooks) {
     try {
-      const text = await runContextHook(hook, { event: "UserPromptSubmit", prompt }, (info) => emit?.("hook.failed", info));
+      const text = await runContextHook(hook, { event: "UserPromptSubmit", prompt }, (info) => emit?.("hook.failed", info), { cwd: workspacePath });
       // Cap and spill BEFORE this hook's output reaches the prompt — an
       // unbounded hook can undo the compaction that just ran to make room.
       // spillRoot is the workspace, so the pointer comes out workspace-
@@ -734,12 +749,14 @@ export async function onCompact(
   if (hooks.length === 0) return undefined;
 
   const outputs: string[] = [];
+  const cwd = await hookCwd(ctx);
   for (const hook of hooks) {
     try {
       const text = await runContextHook(
         hook,
         { event, messageCount: info.messageCount, tokenEstimate: info.tokenEstimate },
         (failure) => ctx.emit?.("hook.failed", failure),
+        { cwd },
       );
       // post's output is never read -- only pre's feeds the summarizer.
       if (phase === "pre" && text) outputs.push((await capHookOutput(text)).text);

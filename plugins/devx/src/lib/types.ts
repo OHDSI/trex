@@ -527,6 +527,7 @@ export interface DevxCommand {
   updated_at: string;
 }
 
+export type HookFailMode = "open" | "closed";
 export type HookEvent = "PreToolUse" | "PostToolUse" | "Stop" | "UserPromptSubmit" | "PreCompact" | "PostCompact";
 
 export interface DevxHook {
@@ -537,6 +538,9 @@ export interface DevxHook {
   command: string | null;
   prompt: string | null;
   timeout_ms: number;
+  /** What a PreToolUse hook that errors, times out or cannot run does:
+   * "open" (default) lets the call proceed, "closed" blocks it. */
+  fail?: HookFailMode;
   is_builtin: boolean;
   enabled: boolean;
   sort_order: number;
