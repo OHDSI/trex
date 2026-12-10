@@ -134,3 +134,79 @@ Deno.test("a failed tool result settles its call as failed", async () => {
   assertEquals(settled?.data.outcome, "failed");
   assertEquals((settled?.data.error as { message?: string } | undefined)?.message, "old_text not found");
 });
+
+async function checkedLines(turns: HistoryTurn[]) {
+  const lines = await readLines(await streamV27(streamRequest("?follow=false"), "s-1", { getHistory: () => Promise.resolve(turns) }));
+  const checker = createStreamChecker();
+  lines.forEach((line, position) => {
+    if (line && typeof line === "object" && "$eve" in line) return;
+    assertEquals(checker.check(line as never, position), [], `line ${position}: ${JSON.stringify(line)}`);
+  });
+  return lines;
+}
+
+// A turn the user cancelled (POST .../cancel) ends in eve's `cancelled`
+// outcome, not `failed`: nothing went wrong, someone stopped it.
+Deno.test("a user-cancelled turn settles as cancelled and passes eve's stream checker", async () => {
+  const cancelled: HistoryTurn = {
+    id: "t-cancel", seq: 1, message: "run the migration", metadata: null,
+    steps: [
+      { kind: "tool-call", name: "Bash", payload: { toolCallId: "c-b", input: { cmd: "migrate" } } },
+      { kind: "error", name: null, payload: { message: "agents: turn aborted: turn cancelled by user", cancelled: true } },
+    ],
+  };
+  const next: HistoryTurn = { ...echoTurn, id: "t-next", seq: 2, metadata: null };
+  const lines = await checkedLines([cancelled, next]);
+  const ends = facts(lines).filter((f) => f.type === "turn.settled").map((f) => f.data.outcome);
+  assertEquals(ends, ["cancelled", "completed"]);
+});
+
+Deno.test("an ordinary failure still settles as failed", async () => {
+  const failed: HistoryTurn = {
+    id: "t-f", seq: 1, message: "go", metadata: null,
+    steps: [{ kind: "error", name: null, payload: { message: "model exploded" } }],
+  };
+  const lines = await checkedLines([failed]);
+  assertEquals(facts(lines).find((f) => f.type === "turn.settled")?.data.outcome, "failed");
+});
+
+// A message steered into a running turn (steer.ts) is a delivery the running
+// turn consumes — eve's own shape for that — placed before the step that
+// answered it, even when its row was persisted ahead of a tool result.
+Deno.test("a steered message is consumed by the running turn and passes eve's stream checker", async () => {
+  const steered: HistoryTurn = {
+    id: "t-steer", seq: 1, message: "build it", metadata: null,
+    steps: [
+      { kind: "tool-call", name: "Bash", payload: { toolCallId: "c-1", input: { cmd: "make" } } },
+      { kind: "user-message", name: null, payload: { text: "use release mode" } },
+      { kind: "tool-result", name: "Bash", payload: { toolCallId: "c-1", output: "built" } },
+      { kind: "text", name: null, payload: { text: "Rebuilt in release mode.", finishReason: "stop" } },
+      { kind: "finish", name: null, payload: { finishReason: "stop" } },
+    ],
+  };
+  const lines = await checkedLines([steered]);
+  const consumed = facts(lines).filter((f) => f.type === "delivery.consumed");
+  assertEquals(consumed.length, 2, "the turn's own message and the steered one");
+  assertEquals(consumed[1].data.turnId, "t-steer");
+  assert(JSON.stringify(consumed[1].data).includes("use release mode"));
+  assertEquals(facts(lines).find((f) => f.type === "turn.settled")?.data.outcome, "completed");
+
+  const v26 = historyToV26Lines([steered]).map((l) => l.type);
+  assert(v26.indexOf("message.received", 3) > v26.indexOf("action.result"), "after the tool result, not between call and result");
+});
+
+Deno.test("steered and cancel lines keep positions stable across reads", () => {
+  const t: HistoryTurn = {
+    id: "t-x", seq: 1, message: "m", metadata: null,
+    steps: [
+      { kind: "tool-call", name: "Bash", payload: { toolCallId: "c-1", input: {} } },
+      { kind: "tool-result", name: "Bash", payload: { toolCallId: "c-1", output: "ok" } },
+      { kind: "user-message", name: null, payload: { text: "stop" } },
+      { kind: "error", name: null, payload: { message: "cancelled", cancelled: true } },
+    ],
+  };
+  assertEquals(historyToV26Lines([t]), historyToV26Lines([t]));
+  const types = historyToV26Lines([t]).map((l) => l.type);
+  assert(types.includes("message.received"));
+  assertEquals(types[types.length - 1], "turn.cancelled");
+});

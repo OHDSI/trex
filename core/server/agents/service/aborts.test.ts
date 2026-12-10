@@ -1,9 +1,16 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import {
   abortChildTurn,
+  abortTurn,
   clearChildTurnAbort,
+  clearTurnAbort,
+  hasTurnAbort,
+  isUserCancel,
   liveChildTurnAborts,
+  liveTurnAborts,
   registerChildTurnAbort,
+  registerTurnAbort,
+  TURN_CANCEL_REASON,
 } from "./aborts.ts";
 
 Deno.test("a registered child turn can be aborted, and the abort reaches its signal", () => {
@@ -50,4 +57,32 @@ Deno.test("a late-ending turn cannot clear a newer turn's controller", () => {
   assertEquals(abortChildTurn("c-4"), true, "the newer turn must still be abortable");
   assert(fresh.signal.aborted, "and it must be the NEWER controller that was aborted");
   assert(!stale.signal.aborted);
+});
+
+// --- top-level turns (the cancel route) --------------------------------------
+
+Deno.test("any turn can register, and a user cancel is told apart from agent_stop's bare abort", () => {
+  const c = registerTurnAbort("top-1");
+  assert(hasTurnAbort("top-1"));
+  assertEquals(abortTurn("top-1", TURN_CANCEL_REASON), true);
+  assert(c.signal.aborted);
+  assert(isUserCancel(c.signal), "a cancel-route abort must read as a user cancel");
+  assert(!hasTurnAbort("top-1"));
+  clearTurnAbort("top-1", c);
+
+  const child = registerChildTurnAbort("child-x");
+  assertEquals(abortChildTurn("child-x"), true);
+  assert(child.signal.aborted);
+  assert(!isUserCancel(child.signal), "agent_stop's abort is not a user cancel");
+  assert(!isUserCancel(undefined));
+  assert(!isUserCancel(new AbortController().signal));
+});
+
+Deno.test("the child-named API and the general one share one registry", () => {
+  const before = liveTurnAborts();
+  const c = registerTurnAbort("shared-1");
+  assertEquals(liveChildTurnAborts(), before + 1);
+  assertEquals(abortChildTurn("shared-1"), true);
+  assertEquals(liveTurnAborts(), before);
+  clearChildTurnAbort("shared-1", c);
 });

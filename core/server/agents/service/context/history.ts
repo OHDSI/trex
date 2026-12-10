@@ -6,6 +6,7 @@
 import type { ContextConfig } from "./budget.ts";
 import { truncateMiddle } from "./truncate.ts";
 import { SUMMARY_PREFIX } from "./prompts.ts";
+import { TURN_CANCELLED_ERROR } from "../aborts.ts";
 
 export interface StepRow {
   kind: string;
@@ -23,6 +24,23 @@ export interface TurnRow {
   message: unknown;
   metadata: unknown;
   steps: StepRow[];
+  // agents.turns.status / .error, read so a turn the user cancelled can be
+  // told apart (status `failed`, error TURN_CANCELLED_ERROR — see aborts.ts).
+  // Optional: fixtures and older callers that never read them get no note.
+  status?: string;
+  error?: string | null;
+}
+
+// Codex's interrupt note, injected after a turn the user cancelled. Without it
+// the next turn's model sees its own last tool call (with a synthetic
+// "interrupted" result, or a real one) and reasonably assumes the work it was
+// doing finished — when the human actually stopped it mid-flight.
+export const TURN_ABORTED_NOTE = `<turn_aborted>
+The user interrupted the previous turn on purpose. Whatever it was doing was stopped before it finished; any tool calls it made may have partially executed. Do not assume its last action completed — verify the current state before continuing or retrying.
+</turn_aborted>`;
+
+function wasCancelled(t: TurnRow): boolean {
+  return t.status === "failed" && t.error === TURN_CANCELLED_ERROR;
 }
 
 export type AssistantPart =
@@ -110,11 +128,27 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
     if (!summarized) {
       msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
     }
+    // A message steered into this turn between steps (service/steer.ts). The
+    // model saw it right before its NEXT output, so that is where it replays —
+    // held until then rather than placed at its own seq, which can land
+    // between a tool call and its result (the steer is persisted from
+    // prepareStep, which can run ahead of the loop persisting the previous
+    // step's results). A provider rejects a user message inside that pair.
+    let steered: string[] = [];
+    const flushSteered = () => {
+      for (const text of steered) msgs.push({ role: "user", content: text });
+      steered = [];
+    };
     for (const s of t.steps) {
       const p = (s.payload ?? {}) as Record<string, unknown>;
+      if (s.kind === "user-message") {
+        if (typeof p.text === "string") steered.push(p.text);
+        continue;
+      }
       if (summarized && (s.kind === "tool-call" || s.kind === "tool-result") && summarized.has(String(p.toolCallId))) {
         continue;
       }
+      if (s.kind === "text" || s.kind === "tool-call") flushSteered();
       if (s.kind === "text" && typeof p.text === "string") {
         msgs.push({ role: "assistant", content: [{ type: "text", text: p.text }] });
       } else if (s.kind === "tool-call") {
@@ -134,6 +168,10 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
         });
       }
     }
+    // Steered in after the turn's last output (it was cancelled, or failed,
+    // before the model answered it): still part of what the user said.
+    flushSteered();
+    if (wasCancelled(t)) msgs.push({ role: "user", content: TURN_ABORTED_NOTE });
   }
   return msgs;
 }

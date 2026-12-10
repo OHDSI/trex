@@ -8,8 +8,10 @@ import {
   type AssistantPart,
   type ModelMessage,
   type ToolResultPart,
+  TURN_ABORTED_NOTE,
   type TurnRow,
 } from "./history.ts";
+import { TURN_CANCELLED_ERROR } from "../aborts.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./budget.ts";
 import { SUMMARY_PREFIX } from "./prompts.ts";
 
@@ -337,4 +339,88 @@ Deno.test("a later pre-turn checkpoint supersedes a mid-turn one", () => {
   ];
   const msgs = assembleHistory(turns, DEFAULT_CONTEXT_CONFIG);
   assertEquals(msgs, [{ role: "user", content: SUMMARY_PREFIX + "WHOLE" }, { role: "user", content: "two" }]);
+});
+
+// --- cancellation and steering ----------------------------------------------
+
+Deno.test("a turn the user cancelled is followed by a <turn_aborted> note, so the model does not assume it finished", () => {
+  const cancelled: TurnRow = {
+    ...turn("refactor the router", [
+      { kind: "tool-call", name: "Bash", payload: { toolCallId: "c-cancel", input: { cmd: "npm test" } } },
+      { kind: "error", name: null, payload: { message: "agents: turn aborted: turn cancelled by user", cancelled: true } },
+    ]),
+    status: "failed",
+    error: TURN_CANCELLED_ERROR,
+  };
+  const msgs = ensureToolResultsPresent(assembleHistory([cancelled], DEFAULT_CONTEXT_CONFIG));
+  const last = msgs[msgs.length - 1];
+  assertEquals(last.role, "user");
+  assertEquals(last.content, TURN_ABORTED_NOTE);
+  assert(TURN_ABORTED_NOTE.includes("<turn_aborted>"));
+  // The orphan call is still backfilled BEFORE the note, keeping the
+  // call/result pairing the provider requires.
+  assertEquals(msgs[msgs.length - 2].role, "tool");
+});
+
+Deno.test("only a user cancel gets the note — a plain failure or a completed turn does not", () => {
+  const failed: TurnRow = { ...turn("x", []), status: "failed", error: "model exploded" };
+  const done: TurnRow = {
+    ...turn("y", [{ kind: "text", name: null, payload: { text: "ok" } }]),
+    status: "completed",
+    error: null,
+  };
+  const legacy = turn("z", []); // no status column read (older fixtures)
+  const msgs = assembleHistory([failed, done, legacy], DEFAULT_CONTEXT_CONFIG);
+  assert(!JSON.stringify(msgs).includes("turn_aborted"));
+});
+
+Deno.test("the note sits between the cancelled turn and the next one", () => {
+  const cancelled: TurnRow = { ...turn("first", []), status: "failed", error: TURN_CANCELLED_ERROR };
+  const next: TurnRow = {
+    ...turn("second", [{ kind: "text", name: null, payload: { text: "ok" } }]),
+    status: "completed",
+  };
+  const msgs = assembleHistory([cancelled, next], DEFAULT_CONTEXT_CONFIG);
+  assertEquals(msgs.map((m) => m.role === "user" ? m.content : m.role), [
+    "first",
+    TURN_ABORTED_NOTE,
+    "second",
+    "assistant",
+  ]);
+});
+
+Deno.test("a steered user message replays where the model saw it: before the next assistant output, never between a call and its result", () => {
+  // Persisted out of order on purpose: the steer step can land at a lower seq
+  // than a tool-result the runner's loop had not yet persisted.
+  const t = turn("build it", [
+    { kind: "tool-call", name: "Bash", payload: { toolCallId: "c1", input: { cmd: "make" } } },
+    { kind: "user-message", name: null, payload: { text: "actually use release mode" } },
+    { kind: "tool-result", name: "Bash", payload: { toolCallId: "c1", output: "built" } },
+    { kind: "text", name: null, payload: { text: "Rebuilding in release mode." } },
+  ]);
+  const msgs = assembleHistory([t], DEFAULT_CONTEXT_CONFIG);
+  assertEquals(msgs.map((m) => m.role), ["user", "assistant", "tool", "user", "assistant"]);
+  assertEquals(msgs[3], { role: "user", content: "actually use release mode" });
+});
+
+Deno.test("a steered message with no assistant output after it still replays (at the end of its turn)", () => {
+  const t = turn("go", [
+    { kind: "tool-call", name: "Bash", payload: { toolCallId: "c1", input: {} } },
+    { kind: "tool-result", name: "Bash", payload: { toolCallId: "c1", output: "ok" } },
+    { kind: "user-message", name: null, payload: { text: "stop after this" } },
+  ]);
+  const msgs = assembleHistory([t], DEFAULT_CONTEXT_CONFIG);
+  assertEquals(msgs[msgs.length - 1], { role: "user", content: "stop after this" });
+});
+
+Deno.test("a real model call accepts a replayed steer and a turn_aborted note", async () => {
+  const steered = turn("build it", [
+    { kind: "tool-call", name: "Bash", payload: { toolCallId: "c1", input: { cmd: "make" } } },
+    { kind: "tool-result", name: "Bash", payload: { toolCallId: "c1", output: "built" } },
+    { kind: "user-message", name: null, payload: { text: "also run the tests" } },
+    { kind: "tool-call", name: "Bash", payload: { toolCallId: "c2", input: { cmd: "make test" } } },
+  ]);
+  const cancelled: TurnRow = { ...steered, status: "failed", error: TURN_CANCELLED_ERROR };
+  const msgs = ensureToolResultsPresent(assembleHistory([cancelled], DEFAULT_CONTEXT_CONFIG));
+  assertEquals(await runModel([...msgs, { role: "user", content: "where were we?" }]), "ok");
 });

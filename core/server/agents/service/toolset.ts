@@ -168,7 +168,10 @@ function authoredTool(
   return tool({
     description: def.description,
     inputSchema: schema,
-    execute: async (input: unknown) => {
+    // ai hands every execute the turn's abortSignal; the gate below honours it
+    // so a cancelled turn stops waiting for a decision that can no longer
+    // drive anything (the cancel route also denies the request outright).
+    execute: async (input: unknown, options?: { abortSignal?: AbortSignal }) => {
       if (def.needsApproval) {
         // `workspace` (resolved once per buildSdkTools call, below) keys the
         // STORED consent row — a grant for one app must not silently cover
@@ -194,6 +197,7 @@ function authoredTool(
           escalate: ctx.escalate,
           approvalPollMs: ctx.approvalPollMs,
           approvalTimeoutMs: ctx.approvalTimeoutMs,
+          signal: options?.abortSignal,
         });
         if (refusal) return refusal;
       }

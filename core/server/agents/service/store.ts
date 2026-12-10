@@ -232,7 +232,7 @@ export function createStore(query: QueryFn) {
 
     async getHistory(sessionId: string) {
       const r = await query(
-        `SELECT t.id, t.seq, t.message, t.metadata,
+        `SELECT t.id, t.seq, t.message, t.metadata, t.status, t.error,
                 COALESCE(jsonb_agg(jsonb_build_object('kind', s.kind, 'name', s.name, 'payload', s.payload)
                          ORDER BY s.seq) FILTER (WHERE s.id IS NOT NULL), '[]') AS steps
          FROM agents.turns t LEFT JOIN agents.steps s ON s.turn_id = t.id
@@ -560,6 +560,30 @@ export function createStore(query: QueryFn) {
         message: row.message,
         originChildSessionId: row.origin_child_session_id ?? null,
       }));
+    },
+
+    // Steering's drain (service/steer.ts): the same oldest-first DELETE as
+    // takeFollowUps, but only rows nobody queued on a child's behalf. A
+    // child's result is left for the end-of-turn chain, which is what reads
+    // its origin and charges the wake budget for it; steering it into the
+    // running turn would skip both.
+    async takeSteerableFollowUps(sessionId: string): Promise<string[]> {
+      const r = await query(
+        `WITH taken AS (
+           DELETE FROM agents.turn_followups
+            WHERE session_id = $1 AND origin_child_session_id IS NULL
+           RETURNING message, created_at
+         )
+         SELECT message FROM taken ORDER BY created_at`,
+        [sessionId],
+      );
+      return r.rows.map((row: { message: string }) => row.message);
+    },
+
+    // denyApprovalsForTurns over this store's query — the cancel route uses it
+    // so a gate parked in the cancelled turn cannot be answered afterwards.
+    denyTurnApprovals(turnIds: string[]): Promise<number> {
+      return denyApprovalsForTurns(turnIds, query);
     },
 
     // Looks up the tool + scope an approval request was raised for, so a sticky

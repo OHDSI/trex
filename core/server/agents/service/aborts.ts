@@ -1,5 +1,6 @@
-// The live-child abort registry: how `agent_stop` actually interrupts a child
-// instead of merely abandoning it.
+// The per-worker turn abort registry: how `agent_stop` actually interrupts a
+// child instead of merely abandoning it, and how POST /eve/v1/session/:id/cancel
+// interrupts a top-level turn.
 //
 // Scope, stated plainly because the tool description and COMPAT.md both
 // promise exactly this and no more: this registry is PER WORKER (per isolate).
@@ -19,21 +20,45 @@
 // note on agent_wait polling for the same gap), so it is deliberately out of
 // scope here rather than half-built.
 
-// Keyed by CHILD SESSION id — the same id `agent_stop` is handed, and the
-// same id the child's own turn runs under. Entries are added when a child
-// turn starts and removed when it ends, in that turn's `finally`, so a
-// long-lived worker holds one entry per genuinely-running child and nothing
-// else.
+// Keyed by SESSION id — for a child, the same id `agent_stop` is handed; for
+// a top-level session, the id POST /eve/v1/session/:id/cancel names. Every
+// running turn on this worker registers here (handler.ts's startTurn), not
+// only children, so a human can interrupt a top-level turn too. Entries are
+// added when a turn starts and removed when it ends, in that turn's
+// `finally`, so a long-lived worker holds one entry per genuinely-running
+// turn and nothing else.
 const controllers = new Map<string, AbortController>();
 
 /**
- * Registers a fresh controller for a child turn about to start, replacing any
+ * The abort reason a user cancel carries (the cancel route). Distinguishes an
+ * interrupt the user asked for from agent_stop (which aborts with no reason)
+ * so the turn can end as "cancelled" rather than "failed". A string, not an
+ * Error: ai serializes the reason into its `abort` stream part with
+ * getErrorMessage, and a string survives that unchanged.
+ */
+export const TURN_CANCEL_REASON = "turn cancelled by user";
+
+/**
+ * What a cancelled turn's row carries in `agents.turns.error` (status stays
+ * `failed` — V1's CHECK allows nothing else, and every reader of `failed`
+ * already treats it as "ended, not completed"). history.ts keys the
+ * <turn_aborted> note off exactly this text, so it must never change.
+ */
+export const TURN_CANCELLED_ERROR = "turn cancelled by user";
+
+/** Whether this signal was aborted by a user cancel (not agent_stop, not a timeout). */
+export function isUserCancel(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && signal.reason === TURN_CANCEL_REASON;
+}
+
+/**
+ * Registers a fresh controller for a turn about to start, replacing any
  * stale entry for the same session (a previous turn that died without
  * clearing — a crash between registration and its `finally`). Returns the
  * controller so the caller can hand its signal to `streamText` and pass the
- * controller itself back to `clearChildTurnAbort`.
+ * controller itself back to `clearTurnAbort`.
  */
-export function registerChildTurnAbort(sessionId: string): AbortController {
+export function registerTurnAbort(sessionId: string): AbortController {
   const controller = new AbortController();
   controllers.set(sessionId, controller);
   return controller;
@@ -45,29 +70,43 @@ export function registerChildTurnAbort(sessionId: string): AbortController {
  * for the same session has already registered) cannot unregister the newer
  * turn's controller and leave it un-abortable.
  */
-export function clearChildTurnAbort(sessionId: string, controller: AbortController): void {
+export function clearTurnAbort(sessionId: string, controller: AbortController): void {
   if (controllers.get(sessionId) === controller) controllers.delete(sessionId);
 }
 
 /**
- * Aborts a child turn running on THIS worker. Returns whether one was found:
- * `false` means the child is running somewhere else (or has already ended),
+ * Aborts a turn running on THIS worker. Returns whether one was found:
+ * `false` means the turn is running somewhere else (or has already ended),
  * and the caller's database marking is the whole of the stop — see this
- * module's own header.
+ * module's own header. `reason` is handed to the controller; pass
+ * TURN_CANCEL_REASON for a user cancel.
  */
-export function abortChildTurn(sessionId: string): boolean {
+export function abortTurn(sessionId: string, reason?: unknown): boolean {
   const controller = controllers.get(sessionId);
   if (!controller) return false;
-  controller.abort();
+  if (reason === undefined) controller.abort();
+  else controller.abort(reason);
   // Dropped immediately rather than left for the turn's own `finally`: the
   // turn is over as far as anyone is concerned, and a second stop of the same
-  // child should report "not running here" rather than abort a spent
+  // turn should report "not running here" rather than abort a spent
   // controller.
   controllers.delete(sessionId);
   return true;
 }
 
+/** Whether a turn for this session is registered (running) on this worker. */
+export function hasTurnAbort(sessionId: string): boolean {
+  return controllers.has(sessionId);
+}
+
 /** Live entries — for tests, and for a leak assertion if one is ever wanted. */
-export function liveChildTurnAborts(): number {
+export function liveTurnAborts(): number {
   return controllers.size;
 }
+
+// The child-named originals, kept as aliases: agent_stop (spawn.ts) and its
+// tests speak of children, and the registry they use is the same one.
+export const registerChildTurnAbort = registerTurnAbort;
+export const clearChildTurnAbort = clearTurnAbort;
+export const abortChildTurn = (sessionId: string): boolean => abortTurn(sessionId);
+export const liveChildTurnAborts = liveTurnAborts;

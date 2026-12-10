@@ -11,6 +11,7 @@ import { createSpawnCapabilities, type SpawnCapabilities } from "./spawn.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
 import { assembleHistory, ensureToolResultsPresent, SYNTHETIC_RESULT_TEXT, type TurnRow } from "./context/history.ts";
 import { publish } from "./stream.ts";
+import { TURN_CANCEL_REASON } from "./aborts.ts";
 
 const TOY = new URL("../testdata/toy-agent/agent", import.meta.url).pathname;
 
@@ -1601,4 +1602,97 @@ Deno.test("mid-turn compaction: replaying the session afterwards matches what th
   }
   // And nothing summarized away reappears.
   assert(!s.includes(`"c-1"`));
+});
+
+// --- steering (steer.ts) and user cancel -------------------------------------
+
+Deno.test("steering: a message queued while a top-level multi-step turn runs reaches the model at the next step", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const steps: Array<{ kind: string; payload: unknown }> = [];
+  let drains = 0;
+  const wrapped = {
+    ...store,
+    // Nothing before step 0; the message lands while step 0's tool runs.
+    takeSteerableFollowUps: (_sid: string) => Promise.resolve(++drains === 2 ? ["use the staging db instead"] : []),
+    addStep: (_t: string, _s: number, kind: string, _n: unknown, payload: unknown) => {
+      steps.push({ kind, payload });
+      return Promise.resolve();
+    },
+  };
+  const events: AgentEvent[] = [];
+  const { model, calls } = capturingModel(
+    toolCallChunks("echo", { text: "one" }, "c-1"),
+    toolCallChunks("echo", { text: "two" }, "c-2"),
+    textChunks("done"),
+  );
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [],
+    message: "migrate it", store: wrapped as never, emit: (e) => events.push(e),
+    model, depth: 0,
+  });
+  const prompts = calls.map((c) => JSON.stringify(c.prompt));
+  assert(!prompts[0].includes("use the staging db"), "not before it was sent");
+  assert(prompts[1].includes("use the staging db instead"), "the next step must see the steered message");
+  assert(prompts[2].includes("use the staging db instead"), "and it stays part of the conversation for later steps");
+  assertEquals(prompts[2].split("use the staging db instead").length - 1, 1, "exactly once per prompt");
+  assert(steps.some((s) => s.kind === "user-message" && (s.payload as { text: string }).text === "use the staging db instead"));
+  assert(events.some((e) => e.type === "message.steered"));
+});
+
+Deno.test("steering is top-level only: no steering drain without depth 0", async () => {
+  const agent = await loadAgent(TOY);
+  for (const depth of [undefined, 1]) {
+    const { store } = memoryStoreCalls();
+    let steerDrains = 0;
+    const wrapped = {
+      ...store,
+      takeSteerableFollowUps: () => {
+        steerDrains++;
+        return Promise.resolve([]);
+      },
+    };
+    await runTurn({
+      agent, sessionId: "s-1", turnId: "t-1", history: [],
+      message: "hi", store: wrapped as never, emit: () => {},
+      model: sequencedModel(toolCallChunks("echo", { text: "x" }), textChunks("ok")),
+      ...(depth === undefined ? {} : { depth }),
+    });
+    assertEquals(steerDrains, 0, `depth ${depth} must not steer`);
+  }
+});
+
+Deno.test("a user-cancelled turn persists an error step marked cancelled", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const steps: Array<{ kind: string; payload: unknown }> = [];
+  const recording = {
+    ...store,
+    takeSteerableFollowUps: () => Promise.resolve([]),
+    addStep: (_t: string, _s: number, kind: string, _n: unknown, payload: unknown) => {
+      steps.push({ kind, payload });
+      return Promise.resolve();
+    },
+  };
+  const controller = new AbortController();
+  const model = new MockLanguageModelV3({
+    // deno-lint-ignore no-explicit-any
+    doStream: async (options: any) => {
+      await new Promise<void>((resolve) => {
+        if (options.abortSignal?.aborted) return resolve();
+        options.abortSignal?.addEventListener("abort", () => resolve());
+      });
+      return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+    },
+  });
+  const run = runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [],
+    message: "long job", store: recording as never, emit: () => {},
+    model, depth: 0, abortSignal: controller.signal,
+  });
+  controller.abort(TURN_CANCEL_REASON);
+  await assertRejects(() => run, Error);
+  const errorStep = steps.find((s) => s.kind === "error");
+  assert(errorStep);
+  assertEquals((errorStep.payload as { cancelled?: boolean }).cancelled, true);
 });

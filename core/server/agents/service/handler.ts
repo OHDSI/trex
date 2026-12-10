@@ -296,7 +296,13 @@ export function stepToEvent(row: { turn_id: string; kind: string; name: string |
     case "finish":
       return { type: "turn.completed", data: { turnId, finishReason: p.finishReason, usage: row.usage ?? {} } };
     case "error":
-      return { type: "turn.failed", data: { turnId, message: p.message } };
+      // `cancelled` (runner.ts's errorPayload) replays a user cancel the way
+      // it was published live — see startTurn's catch.
+      return { type: "turn.failed", data: { turnId, message: p.message, ...(p.cancelled === true ? { cancelled: true } : {}) } };
+    case "user-message":
+      // A message steered into the running turn (steer.ts) — same shape as
+      // the live event it was published as.
+      return { type: "message.steered", data: { turnId, text: p.text } };
     case "text":
       return { type: "message.completed", data: { turnId, message: p.text, finishReason: p.finishReason ?? "stop" } };
     case "custom":
@@ -366,7 +372,12 @@ async function startCrossWorkerFallback(opts: {
           sent.add(i);
         }
       });
-      const failure = rows.find((r) => r.turn_id === awaited && r.kind === "error");
+      // A cancelled turn leaves the session waiting, not failed (startTurn's
+      // catch publishes the same live).
+      const failure = rows.find((r) =>
+        r.turn_id === awaited && r.kind === "error" &&
+        (r.payload as { cancelled?: unknown } | null)?.cancelled !== true
+      );
       controller.enqueue(ndjsonEncode(failure
         ? { type: "session.failed", data: { sessionId, message: String((failure.payload as { message?: unknown } | null)?.message ?? "turn failed") } }
         : { type: "session.waiting", data: { wait: "next-user-message" } }));
@@ -419,7 +430,7 @@ function connectionOptsFor(deps: Deps) {
 export { HEARTBEAT_STALE_MS, STALE_TURN_MS } from "./turn-lifetime.ts";
 import { HEARTBEAT_STALE_MS, STALE_TURN_MS } from "./turn-lifetime.ts";
 import { startTurnHeartbeat } from "./heartbeat.ts";
-import { clearChildTurnAbort, registerChildTurnAbort } from "./aborts.ts";
+import { abortTurn, clearTurnAbort, isUserCancel, registerTurnAbort, TURN_CANCEL_REASON, TURN_CANCELLED_ERROR } from "./aborts.ts";
 import { notifyReaped } from "./reap-notify.ts";
 
 // A turn's `message` column (and the follow-up queue) both want a plain
@@ -1060,15 +1071,13 @@ function startTurn(
     // Built once, reused by both the success and failure delivery calls
     // below — see buildDeliverDeps' own comment.
     const deliverDeps = buildDeliverDeps(deps);
-    // What makes agent_stop an interrupt rather than only an abandonment, for
-    // a child running on THIS worker: the controller is registered under the
-    // child's session id (the id agent_stop is handed) and its signal goes to
-    // streamText. Children only — nothing else is stoppable from outside
-    // today, and registering every turn would grow the map by one entry per
-    // turn for a capability no caller has. Cleared in the `finally` below,
-    // which is also what keeps the registry from leaking. See aborts.ts for
-    // the per-worker limitation this deliberately does not paper over.
-    const abort = depth === 1 ? registerChildTurnAbort(sessionId) : undefined;
+    // What makes agent_stop (a child) and POST .../cancel (any session) an
+    // interrupt rather than only an abandonment, for a turn running on THIS
+    // worker: the controller is registered under the session id and its
+    // signal goes to streamText. Cleared in the `finally` below, which is
+    // also what keeps the registry from leaking. See aborts.ts for the
+    // per-worker limitation this deliberately does not paper over.
+    const abort = registerTurnAbort(sessionId);
     try {
       // The cut-over: an engine executes the whole turn on its own loop, so
       // none of runTurn's model/tool wiring applies to it (see delegate.ts).
@@ -1076,7 +1085,7 @@ function startTurn(
         await runDelegatedTurn({
           agent: deps.agent, engine, sessionId, turnId: turn.id, message: turnMessage, metadata,
           store: deps.store, emit: (e) => publish(sessionId, e), hookCtx,
-          ...(abort ? { abortSignal: abort.signal } : {}),
+          abortSignal: abort.signal,
         });
       } else {
         // Task 15: whatever ToolSearch has activated on earlier turns of THIS
@@ -1116,7 +1125,7 @@ function startTurn(
           approvalMode,
           escalate: resolveEscalate(deps),
           retrySleep: deps.retrySleep,
-          ...(abort ? { abortSignal: abort.signal } : {}),
+          abortSignal: abort.signal,
         });
       }
       // Fix round 1 (2026-08-27-agent-orchestration, tasks 12-13 review):
@@ -1218,13 +1227,29 @@ function startTurn(
         );
       }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      publish(sessionId, { type: "turn.failed", data: { turnId: turn.id, message: msg } });
+      // A user cancel (POST .../cancel) ends here too, however the abort
+      // surfaced. It is recorded as `failed` with TURN_CANCELLED_ERROR (what
+      // history.ts's <turn_aborted> note keys on), flagged `cancelled` on the
+      // wire, and leaves the session waiting rather than failed: nothing went
+      // wrong, and the next message starts a fresh turn. Queued followups are
+      // deliberately NOT chained here (Codex: an interrupt ends the turn; the
+      // next user input starts the next one, draining the queue as it does).
+      const cancelled = isUserCancel(abort.signal);
+      const msg = cancelled ? TURN_CANCELLED_ERROR : e instanceof Error ? e.message : String(e);
+      publish(sessionId, {
+        type: "turn.failed",
+        data: { turnId: turn.id, message: msg, ...(cancelled ? { cancelled: true } : {}) },
+      });
       // See the success path's own comment above — `finished` distinguishes
       // "this call owns the turn's outcome" from "a reap already does".
       const finished = await deps.store.finishTurn(turn.id, "failed", msg);
       if (finished) {
-        publish(sessionId, { type: "session.failed", data: { sessionId, message: msg } });
+        publish(
+          sessionId,
+          cancelled
+            ? { type: "session.waiting", data: { wait: "next-user-message" } }
+            : { type: "session.failed", data: { sessionId, message: msg } },
+        );
         // A thrown turn is still a terminal state for a child — the parent
         // must hear about it too (invariant: a failure must reach the parent,
         // never vanish silently into a queue nobody drains).
@@ -1244,11 +1269,11 @@ function startTurn(
       // `status = 'running'` guard makes that harmless, but leaving the timer
       // running would leak one per turn for the worker's whole lifetime.)
       heartbeat.stop();
-      // Same reason, same place: a child that finished on its own is no longer
-      // stoppable, and a worker that ran thousands of children must not still
+      // Same reason, same place: a turn that finished on its own is no longer
+      // stoppable, and a worker that ran thousands of turns must not still
       // be holding thousands of controllers. Passing the controller (not just
       // the id) means a turn ending LATE cannot unregister a newer turn's.
-      if (abort) clearChildTurnAbort(sessionId, abort);
+      clearTurnAbort(sessionId, abort);
     }
   })().catch((e) => console.error("agents: turn crashed:", e));
 }
@@ -1727,6 +1752,46 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         return json({ error: "message, inputResponses or approvalMode required" }, 400);
       }
       return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }) }, 202);
+    }
+
+    // Additive (not part of eve's documented HTTP surface — see COMPAT.md):
+    // interrupt the session's running turn (Codex "interrupt"). Owner-only,
+    // like the approval routes. `{cancelled:false}` means nothing was running.
+    //
+    // A turn on THIS worker is aborted through its controller (aborts.ts):
+    // its model call and every later step stop, and startTurn's catch records
+    // it as cancelled. A turn running on another worker cannot be reached
+    // from here, so it is marked cancelled in the database instead — the same
+    // fallback agent_stop uses; that worker's own completion is then
+    // discarded (finishTurn only wins a `running` row). Either way any gate
+    // the turn is parked on is denied, so a late click cannot answer it.
+    // Queued messages stay queued: the next message drains them.
+    const cancelRoute = path.match(/^\/eve\/v1\/session\/([^/]+)\/cancel$/);
+    if (cancelRoute && req.method === "POST") {
+      const [, sessionId] = cancelRoute;
+      const session = await store.getSession(sessionId);
+      if (!session) return json({ error: "session not found" }, 404);
+      if (session.created_by != null && session.created_by !== createdBy) {
+        return json({ error: "a turn can only be cancelled by the session owner" }, 403);
+      }
+      const running = await store.getRunningTurn(sessionId);
+      const local = abortTurn(sessionId, TURN_CANCEL_REASON);
+      if (running) {
+        await store.denyTurnApprovals([running.id]).catch((e) =>
+          console.error(`agents: cancel could not deny turn ${running.id}'s approvals:`, e)
+        );
+      }
+      if (local) return json({ cancelled: true });
+      if (!running) return json({ cancelled: false });
+      const marked = await store.failTurnsForSession(sessionId, TURN_CANCELLED_ERROR);
+      if (marked > 0) {
+        publish(sessionId, {
+          type: "turn.failed",
+          data: { turnId: running.id, message: TURN_CANCELLED_ERROR, cancelled: true },
+        });
+        publish(sessionId, { type: "session.waiting", data: { wait: "next-user-message" } });
+      }
+      return json({ cancelled: marked > 0 });
     }
 
     // Additive convenience route (not part of eve's documented HTTP surface

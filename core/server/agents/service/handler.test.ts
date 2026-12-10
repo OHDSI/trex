@@ -14,7 +14,8 @@ import type { AgentEvent } from "./events.ts";
 import { formatDiscordMessageContextBlock, formatMessagesBlock, type HistoryMessage } from "../channels/adapters/discord-messages.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
 import { ABANDONED_CHILD_ERROR } from "./sweep.ts";
-import { abortChildTurn, liveChildTurnAborts } from "./aborts.ts";
+import { abortChildTurn, hasTurnAbort, liveChildTurnAborts, TURN_CANCELLED_ERROR } from "./aborts.ts";
+import { TURN_ABORTED_NOTE } from "./context/history.ts";
 import type { EscalateList } from "./approval-policy.ts";
 import { deriveScopeKey } from "./scope-key.ts";
 import type { AgentEngine } from "../eve-shim/types.ts";
@@ -297,6 +298,17 @@ function inMemoryDb() {
       t.finishedAt = new Date();
       return Promise.resolve({ rows: [{ id: t.id }] });
     }
+    if (sql.includes("UPDATE agents.turns SET status = 'failed', error = $2")) {
+      // failTurnsForSession — params [sessionId, error]; every running turn
+      // of the session.
+      const hit = turns.filter((t) => t.session_id === params[0] && t.status === "running");
+      for (const t of hit) {
+        t.status = "failed";
+        t.error = params[1] as string;
+        t.finishedAt = new Date();
+      }
+      return Promise.resolve({ rows: hit.map((t) => ({ id: t.id })) });
+    }
     if (sql.includes("UPDATE agents.turns") && sql.includes("RETURNING id")) {
       // reapStaleTurns — cutoff is a JS-computed Date passed as a param (see
       // store.ts), matched against each turn's real startedAt the same way
@@ -333,6 +345,13 @@ function inMemoryDb() {
       });
       return Promise.resolve({ rows: [] });
     }
+    if (sql.includes("DELETE FROM agents.turn_followups") && sql.includes("origin_child_session_id IS NULL")) {
+      // takeSteerableFollowUps — only rows no child caused, oldest-first.
+      const sid = params[0] as string;
+      const mine = followUps.filter((f) => f.session_id === sid && f.origin_child_session_id === null);
+      for (const f of mine) followUps.splice(followUps.indexOf(f), 1);
+      return Promise.resolve({ rows: mine.map((f) => ({ message: f.message })) });
+    }
     if (sql.includes("DELETE FROM agents.turn_followups")) {
       // takeFollowUps — drains (removes) every queued follow-up for
       // the session, oldest-first (insertion order, same as the CTE's
@@ -360,6 +379,13 @@ function inMemoryDb() {
         scopeKey: (params[4] as string | null) ?? "",
       });
       return Promise.resolve({ rows: [{ request_id: id }] });
+    }
+    if (sql.includes("UPDATE agents.approvals") && sql.includes("turn_id = ANY($1)")) {
+      // denyApprovalsForTurns — every still-undecided approval of the turns.
+      const ids = params[0] as string[];
+      const denied = [...approvals.entries()].filter(([, a]) => ids.includes(a.turnId) && a.decision === null);
+      for (const [, a] of denied) a.decision = "deny";
+      return Promise.resolve({ rows: denied.map(([id]) => ({ request_id: id })) });
     }
     if (sql.includes("UPDATE agents.approvals")) {
       // params: [requestId, decision, sessionId] — mirrors store.ts's
@@ -445,6 +471,8 @@ function inMemoryDb() {
           seq: t.seq,
           message: t.message,
           metadata: t.metadata ?? null,
+          status: t.status,
+          error: t.error,
           steps: steps
             .filter((s) => s.turn_id === t.id)
             .sort((a, b) => a.seq - b.seq)
@@ -4462,8 +4490,14 @@ Deno.test("a running child registers an abort controller, and an aborted child's
   const parentId = res.headers.get("x-eve-session-id")!;
 
   // Wait for the child's turn to be genuinely in flight — i.e. registered.
-  await until(() => liveChildTurnAborts() > before);
-  const childEntry = [...db.sessions.entries()].find(([, s]) => s.parent_session_id === parentId);
+  // (The parent's own turn registers too, now that every turn can be
+  // cancelled, so the count alone no longer says the CHILD is running.)
+  const findChild = () => [...db.sessions.entries()].find(([, s]) => s.parent_session_id === parentId);
+  await until(() => {
+    const c = findChild();
+    return c !== undefined && hasTurnAbort(c[0]);
+  });
+  const childEntry = findChild();
   assertExists(childEntry, "expected the agent_spawn call to have created a child session");
   const [childId, childSession] = childEntry;
 
@@ -5779,4 +5813,212 @@ Deno.test("GET /eve/v1/session/:id/auto-reviews is owner-only and validates sinc
   );
   assertEquals(bad.status, 400);
   await bad.body?.cancel();
+});
+
+// --- POST /eve/v1/session/:id/cancel and steering -----------------------------
+
+// A model whose FIRST call stalls until the turn is aborted (an empty stream
+// then, not simulateReadableStream — nothing would consume its timers), and
+// whose later calls answer with text. Records every prompt.
+function stallingThenTextModel(text = "fresh start") {
+  // deno-lint-ignore no-explicit-any
+  const prompts: any[] = [];
+  let call = 0;
+  const model = new MockLanguageModelV3({
+    // deno-lint-ignore no-explicit-any
+    doStream: (options: any) => {
+      prompts.push(options.prompt);
+      if (call++ > 0) return Promise.resolve({ stream: simulateReadableStream({ chunks: textChunks(text) }) });
+      return new Promise((resolve) => {
+        const done = () => resolve({ stream: new ReadableStream({ start(c) { c.close(); } }) });
+        if (options.abortSignal?.aborted) return done();
+        options.abortSignal?.addEventListener("abort", done);
+      });
+    },
+  });
+  return { model, prompts };
+}
+
+const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
+  new Request(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+Deno.test("POST /cancel: 404 for an unknown session, 403 for a non-owner, {cancelled:false} when nothing runs", async () => {
+  const { handler } = await makeHandler();
+  const unknown = await handler(post(`${BASE}/eve/v1/session/nope/cancel`, {}));
+  assertEquals(unknown.status, 404);
+  await unknown.body?.cancel();
+
+  const created = await handler(post(`${BASE}/eve/v1/session`, {}, { "x-user-id": "owner" }));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+
+  const other = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}, { "x-user-id": "intruder" }));
+  assertEquals(other.status, 403);
+  await other.body?.cancel();
+
+  const idle = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}, { "x-user-id": "owner" }));
+  assertEquals(idle.status, 200);
+  assertEquals(await idle.json(), { cancelled: false });
+});
+
+Deno.test("POST /cancel interrupts the running turn: it ends cancelled, the session waits, queued messages stay queued", async () => {
+  const { model } = stallingThenTextModel();
+  const { handler, db } = await makeHandler({ model });
+  const created = await handler(post(`${BASE}/eve/v1/session`, { message: "rewrite everything" }));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+  await until(() => hasTurnAbort(sid));
+
+  // Sent while the turn runs: queued, and — the turn never reaching another
+  // step boundary — still queued after the cancel.
+  const queued = await handler(post(`${BASE}/eve/v1/session/${sid}`, { message: "also the tests" }));
+  await queued.body?.cancel();
+  await until(() => db.followUps.some((f) => f.session_id === sid));
+
+  const live: AgentEvent[] = [];
+  const unsub = subscribe(sid, (e) => live.push(e));
+  const res = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}));
+  assertEquals(await res.json(), { cancelled: true });
+  await until(() => settled(db));
+  await until(() => live.some((e) => e.type === "session.waiting"));
+  unsub();
+
+  assertEquals(db.turns.length, 1, "a cancel must not auto-start the queued message as a new turn");
+  assertEquals(db.turns[0].status, "failed");
+  assertEquals(db.turns[0].error, TURN_CANCELLED_ERROR);
+  assertEquals(db.followUps.map((f) => f.message), ["also the tests"]);
+  const failed = live.find((e) => e.type === "turn.failed");
+  assertExists(failed);
+  assertEquals((failed.data as { cancelled?: boolean }).cancelled, true);
+  assert(!live.some((e) => e.type === "session.failed"), "a cancelled turn does not fail the session");
+  assert(!hasTurnAbort(sid), "the controller is released");
+  const errorStep = db.steps.find((s) => s.kind === "error");
+  assertExists(errorStep);
+  assert(String(errorStep.payload).includes('"cancelled":true'));
+
+  // A second cancel finds nothing to stop.
+  const again = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}));
+  assertEquals(await again.json(), { cancelled: false });
+});
+
+Deno.test("after a cancel, the next message drains the queue and the model is told the previous turn was interrupted", async () => {
+  const { model, prompts } = stallingThenTextModel("ok, starting over");
+  const { handler, db } = await makeHandler({ model });
+  const created = await handler(post(`${BASE}/eve/v1/session`, { message: "rewrite everything" }));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+  await until(() => hasTurnAbort(sid));
+  const queued = await handler(post(`${BASE}/eve/v1/session/${sid}`, { message: "also the tests" }));
+  await queued.body?.cancel();
+  await until(() => db.followUps.length === 1);
+  await (await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}))).body?.cancel();
+  await until(() => settled(db));
+
+  await (await handler(post(`${BASE}/eve/v1/session/${sid}`, { message: "just the tests please" }))).body?.cancel();
+  await until(() => db.turns.length === 2 && settled(db));
+  assertEquals(db.turns[1].status, "completed");
+  assertEquals(db.turns[1].message, "also the tests\n\njust the tests please");
+  const prompt = JSON.stringify(prompts[prompts.length - 1]);
+  assert(prompt.includes("<turn_aborted>"), `the next turn's prompt must carry the interrupt note: ${prompt}`);
+  assert(prompt.indexOf("rewrite everything") < prompt.indexOf("turn_aborted"));
+  assert(prompt.indexOf("turn_aborted") < prompt.indexOf("just the tests please"));
+  assert(TURN_ABORTED_NOTE.length > 0);
+});
+
+Deno.test("POST /cancel denies the turn's pending approval and the parked turn ends promptly", async () => {
+  const { handler, db } = await makeHandler({
+    model: sequencedModel(toolCallChunks("guarded", {}), textChunks("done")),
+    mutate: (agent) => {
+      agent.tools.guarded = {
+        description: "guarded", inputSchema: { type: "object", properties: {} },
+        needsApproval: true,
+        execute: () => Promise.resolve({ ran: true }),
+      };
+    },
+  });
+  const created = await handler(post(`${BASE}/eve/v1/session`, { message: "go" }));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+  await until(() => db.approvals.size > 0);
+  const [requestId] = [...db.approvals.keys()];
+
+  const res = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}));
+  assertEquals(await res.json(), { cancelled: true });
+  assertEquals(db.approvals.get(requestId)?.decision, "deny", "the parked gate is denied, not left answerable");
+  await until(() => settled(db), 3000);
+  assertEquals(db.turns[0].status, "failed");
+  assertEquals(db.turns[0].error, TURN_CANCELLED_ERROR);
+  assert(!db.steps.some((s) => s.kind === "tool-result" && String(s.payload).includes('"ran":true')), "the tool never ran");
+});
+
+// A turn running on ANOTHER worker has no controller here. The database
+// marking is what is reachable — the same fallback agent_stop uses.
+Deno.test("POST /cancel on a turn running elsewhere marks it cancelled in the database", async () => {
+  const { handler, db } = await makeHandler();
+  const created = await handler(post(`${BASE}/eve/v1/session`, {}));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+  db.turns.push({
+    id: "t-remote", session_id: sid, seq: 1, status: "running", error: null, message: "x", startedAt: new Date(),
+  });
+  db.approvals.set("r-remote", { decision: null, sessionId: sid, turnId: "t-remote", tool: "guarded" });
+
+  const res = await handler(post(`${BASE}/eve/v1/session/${sid}/cancel`, {}));
+  assertEquals(await res.json(), { cancelled: true });
+  assertEquals(db.turns[0].status, "failed");
+  assertEquals(db.turns[0].error, TURN_CANCELLED_ERROR);
+  assertEquals(db.approvals.get("r-remote")?.decision, "deny");
+});
+
+Deno.test("steering: a message sent mid-turn reaches the model at the next step of the SAME turn", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  // deno-lint-ignore no-explicit-any
+  const prompts: any[] = [];
+  let call = 0;
+  const model = new MockLanguageModelV3({
+    // deno-lint-ignore no-explicit-any
+    doStream: async (options: any) => {
+      prompts.push(options.prompt);
+      const n = call++;
+      if (n === 0) {
+        await gate; // step 0 is "in flight" while the human sends a correction
+        return { stream: simulateReadableStream({ chunks: toolCallChunks("echo", { text: "a" }) }) };
+      }
+      return { stream: simulateReadableStream({ chunks: textChunks("switched to staging") }) };
+    },
+  });
+  const { handler, db } = await makeHandler({ model });
+  const created = await handler(post(`${BASE}/eve/v1/session`, { message: "migrate prod" }));
+  const sid = created.headers.get("x-eve-session-id")!;
+  await created.body?.cancel();
+  await until(() => prompts.length === 1);
+
+  const live: AgentEvent[] = [];
+  const unsub = subscribe(sid, (e) => live.push(e));
+  await (await handler(post(`${BASE}/eve/v1/session/${sid}`, { message: "wait, use staging" }))).body?.cancel();
+  // A child's result queued meanwhile is NOT steered in: it keeps its
+  // end-of-turn chain (and the wake budget that charges it).
+  await until(() => db.followUps.length === 1);
+  db.followUps.push({ session_id: sid, message: "Agent X finished", origin_child_session_id: "c-1" });
+  release();
+  await until(() => prompts.length >= 2);
+  await until(() => db.turns.length >= 1 && db.turns[0].status !== "running");
+  unsub();
+
+  const step1 = JSON.stringify(prompts[1]);
+  assert(step1.includes("wait, use staging"), `the next step must see the steered message: ${step1}`);
+  assert(!step1.includes("Agent X finished"), "a child's result is not steered in");
+  assertEquals(db.turns[0].status, "completed");
+  assertEquals(db.turns[0].message, "migrate prod", "steered into the running turn, not folded into a new one");
+  assert(db.steps.some((s) => s.turn_id === db.turns[0].id && s.kind === "user-message"));
+  assert(live.some((e) => e.type === "message.queued"), "the sender still gets the queued acknowledgement");
+  assert(live.some((e) => e.type === "message.steered"));
+  // The child's result rides the end-of-turn chain as before.
+  await until(() => db.turns.length === 2 && settled(db));
+  assertEquals(db.turns[1].message, "Agent X finished");
+
+  // Replay: the steered message is part of the stored conversation.
+  const history = await buildHistory(sid, createStore(db.query as never), DEFAULT_CONTEXT_CONFIG);
+  assert(JSON.stringify(history).includes("wait, use staging"));
 });

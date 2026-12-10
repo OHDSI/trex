@@ -400,6 +400,35 @@ Deno.test("queueFollowUp records the originating child, and takeFollowUps reads 
   assert(calls[1].sql.includes("origin_child_session_id"), "the drain must return the origin, not just the text");
 });
 
+// Steering (steer.ts) drains only what a human or channel sent: a child's
+// result keeps riding the end-of-turn chain, which is what charges the wake
+// budget for it.
+Deno.test("takeSteerableFollowUps drains only rows with no child origin", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ message: "use release mode" }] }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.takeSteerableFollowUps("s-1"), ["use release mode"]);
+  assert(calls[0].sql.includes("DELETE FROM agents.turn_followups"));
+  assert(calls[0].sql.includes("origin_child_session_id IS NULL"), calls[0].sql);
+  assertStringIncludes(calls[0].sql, "ORDER BY created_at");
+  assertEquals(calls[0].params, ["s-1"]);
+});
+
+Deno.test("getHistory reads each turn's status and error (for the turn_aborted note)", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [] }]);
+  const store = createStore(fn as never);
+  await store.getHistory("s-1");
+  assertStringIncludes(calls[0].sql, "t.status");
+  assertStringIncludes(calls[0].sql, "t.error");
+});
+
+Deno.test("denyTurnApprovals denies the still-pending approvals of the given turns", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r-1" }] }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.denyTurnApprovals(["t-1"]), 1);
+  assertStringIncludes(calls[0].sql, "decision = 'deny'");
+  assertEquals(calls[0].params, [["t-1"]]);
+});
+
 // The stamp V10 replaces is gone from the store entirely — a superseded
 // approximation left beside its own fix only invites the two to drift.
 Deno.test("resetConsecutiveWakes zeroes the counter and no longer touches the retired session stamp", async () => {

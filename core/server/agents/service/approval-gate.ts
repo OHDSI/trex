@@ -51,7 +51,7 @@ export interface ApprovalGateOpts {
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
   // An aborted turn stops waiting for a decision that can no longer drive
-  // anything. Unused by authoredTool (whose execute has no signal); the
+  // anything. authoredTool passes the abortSignal ai hands its execute; the
   // engine path passes the turn's.
   signal?: AbortSignal;
   // Auto mode (auto-review.ts): with approvalMode "auto" and a reviewer, a

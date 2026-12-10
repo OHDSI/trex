@@ -88,9 +88,29 @@ export function historyToV26Lines(turns: HistoryTurn[]): V26Line[] {
       stepOpen = false;
       lines.push({ type: "step.completed", data: { turnId, stepIndex, finishReason, usage } });
     };
+    // Messages steered into this running turn (steer.ts). Each becomes a
+    // message.received the turn consumes — eve's shape for a delivery taken
+    // by a running turn — emitted where the model saw it: after the step it
+    // arrived during, before the next one. Held rather than emitted at its own
+    // seq, which can sit between a tool call and its result. Released only by
+    // a LATER row (never at the end of what is stored so far), so a position,
+    // once read, never moves.
+    let steered: Record<string, unknown>[] = [];
+    const releaseSteered = () => {
+      for (const s of steered) lines.push({ type: "message.received", data: { turnId, ...userMessage(s.text) } });
+      steered = [];
+    };
     for (const step of turn.steps) {
       const p = (step.payload ?? {}) as Record<string, unknown>;
+      if (step.kind === "user-message") {
+        steered.push(p);
+        continue;
+      }
       const modelOutput = step.kind === "text" || step.kind === "tool-call" || step.kind === "client-tool-call";
+      if (modelOutput && steered.length > 0) {
+        endStep("tool-calls");
+        releaseSteered();
+      }
       if (modelOutput && (afterToolResult || !stepOpen)) {
         endStep("tool-calls");
         startStep();
@@ -118,11 +138,19 @@ export function historyToV26Lines(turns: HistoryTurn[]): V26Line[] {
           break;
         case "finish":
           endStep(p.finishReason, p.usage);
+          releaseSteered();
           lines.push({ type: "turn.completed", data: { turnId } });
           break;
         case "error":
           endStep("error");
-          lines.push({ type: "turn.failed", data: { turnId, message: p.message } });
+          releaseSteered();
+          // A turn the user cancelled (runner.ts marks its error step) ends
+          // in eve's `cancelled` outcome rather than `failed`.
+          lines.push(
+            p.cancelled === true
+              ? { type: "turn.cancelled", data: { turnId } }
+              : { type: "turn.failed", data: { turnId, message: p.message } },
+          );
           break;
         default:
           // Steps with no v27 meaning (custom tool events, ...) still occupy a

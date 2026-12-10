@@ -86,7 +86,16 @@ export type AgentEvent =
   // usage/finishReason are additive here (eve puts them on step.completed,
   // which we don't implement — see COMPAT.md) rather than turn.completed.
   | { type: "turn.completed"; data: { turnId: string; usage?: { inputTokens?: number; outputTokens?: number }; finishReason?: string } }
-  | { type: "turn.failed"; data: { turnId: string; message: string } }
+  // `cancelled` marks a turn the user interrupted (POST .../cancel). Kept on
+  // turn.failed rather than a new terminal type so every existing reader of
+  // turn ends (channel delivery, claw's code-session cursor) still sees one;
+  // the v27 stream translates it to eve's `turn.cancelled` (stream-v27.ts).
+  | { type: "turn.failed"; data: { turnId: string; message: string; cancelled?: boolean } }
+  // Trex extension: a message sent while this turn was running was delivered
+  // to it at a step boundary (service/steer.ts) instead of waiting for the
+  // turn to end. Persisted as a `user-message` step and replayed as this same
+  // event, so it counts toward a replay cursor like any other stored step.
+  | { type: "message.steered"; data: { turnId: string; text: string } }
   | { type: "session.waiting"; data: { wait: "next-user-message" } }
   | { type: "session.failed"; data: { sessionId: string; message: string } }
   // Trex extension (not part of eve's documented vocabulary — see
