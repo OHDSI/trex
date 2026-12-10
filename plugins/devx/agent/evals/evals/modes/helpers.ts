@@ -1,4 +1,4 @@
-import type { EveEvalContext, EveEvalSession } from "eve/evals";
+import type { EveEvalContext, EveEvalTurn } from "eve/evals";
 
 // Mode filtering (plugins/devx/agent/agent.ts's filterTools hook, :164-195)
 // keys off `metadata.mode` — a raw HTTP request field, not something eve's
@@ -23,44 +23,27 @@ import type { EveEvalContext, EveEvalSession } from "eve/evals";
 //      URL" per eve's own type doc comment; carries EVE_EVAL_AUTH_TOKEN
 //      automatically and posts straight to the raw HTTP route with a
 //      `metadata` field the `ClientSession` wrapper would otherwise strip.
-//   2. `t.target.attachSession(sessionId)` — attaches to the resulting
-//      session and returns a full `EveEvalSession` wired into the same
-//      assertion collector as the eval's primary session, so
-//      succeeded()/calledTool()/notCalledTool()/usedNoTools() all work
-//      exactly as they would off `t.send()`.
+//   2. `t.target.attach(sessionId).nextTurn()` — attaches to the resulting
+//      session and reads its turn into the same assertion collector as the
+//      eval's primary session, so succeeded()/calledTool()/notCalledTool()/
+//      usedNoTools() all work exactly as they would off `t.send()`, and the
+//      returned turn carries `.reply` like a `t.send()` turn.
 export async function sendWithMode(
   t: EveEvalContext,
   message: string,
   mode: "ask" | "plan" | "build",
-): Promise<EveEvalSession> {
+): Promise<EveEvalTurn> {
   const res = await t.target.fetch("/eve/v1/session", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ message, metadata: { mode } }),
-    signal: t.signal,
+    signal: t.abortSignal,
   });
   if (!res.ok) {
     throw new Error(`session create failed: ${res.status} ${await res.text()}`);
   }
   const { sessionId } = (await res.json()) as { sessionId: string };
-  return t.target.attachSession(sessionId);
-}
-
-// Mirrors eve's internal extractCompletedMessage (client/session-utils.js):
-// the last message.completed event whose finishReason isn't "tool-calls".
-// Needed because EveEvalSession (returned by attachSession()) has no
-// `.message` field — only EveEvalTurn (send()/respond()'s return value)
-// does. Identical to the private helper duplicated in execute-sql.eval.ts
-// and task-create.eval.ts; shared here since three of the four mode evals
-// need it.
-export function lastAssistantMessage(events: readonly unknown[]): string | undefined {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i] as { type?: string; data?: { message?: string; finishReason?: string } };
-    if (e?.type === "message.completed" && e.data?.finishReason !== "tool-calls") {
-      return e.data?.message;
-    }
-  }
-  return undefined;
+  return await t.target.attach(sessionId).nextTurn();
 }
 
 // DatabaseSchema (plugins/devx/functions/tools/get_database_schema.ts) takes

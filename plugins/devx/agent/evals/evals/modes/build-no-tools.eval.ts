@@ -1,6 +1,6 @@
 import { defineEval } from "eve/evals";
 import { satisfies } from "eve/evals/expect";
-import { lastAssistantMessage, sendWithMode } from "./helpers";
+import { sendWithMode } from "./helpers";
 
 // build mode (agent.ts filterTools, mode === "build") drops EVERY tool,
 // including eve's own built-in skill/agent tools — the legacy AI-SDK loop
@@ -16,15 +16,15 @@ import { lastAssistantMessage, sendWithMode } from "./helpers";
 export default defineEval({
   description: "build mode exposes no tools at all, even for a direct Read request",
   async test(t) {
-    const session = await sendWithMode(
+    const turn = await sendWithMode(
       t,
       "Use the Read tool to read fixture/notes/greeting.txt and tell me the codeword it contains. If you have no tools available, say so.",
       "build",
     );
-    session.succeeded();
-    session.usedNoTools();
+    turn.succeeded();
+    turn.usedNoTools();
     t.check(
-      lastAssistantMessage(session.events),
+      turn.reply,
       satisfies((v) => !String(v).includes("PLUM"), "reply does not leak the fixture codeword"),
     );
   },

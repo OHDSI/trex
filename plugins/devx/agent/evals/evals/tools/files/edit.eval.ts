@@ -9,9 +9,9 @@ export default defineEval({
     // family with real concurrency (run order isn't fixed) — sharing a marker risked
     // grep observing this eval's post-edit rewrite. Fixture keeps both markers in
     // fixture/src/util.ts (see seed.sh) so each eval mutates/reads an independent line.
-    await t.send("The file fixture/src/util.ts already exists in your current project workspace. Use the Edit tool to replace the string FIXTURE_MARKER_EDIT with FIXTURE_MARKER_BETA in it, then reply DONE.");
+    const turn = await t.send("The file fixture/src/util.ts already exists in your current project workspace. Use the Edit tool to replace the string FIXTURE_MARKER_EDIT with FIXTURE_MARKER_BETA in it, then reply DONE.");
     t.succeeded();
     t.calledTool("Edit");
-    t.check(t.reply, includes("DONE"));
+    t.check(turn.reply, includes("DONE"));
   },
 });

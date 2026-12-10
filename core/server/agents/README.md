@@ -396,7 +396,8 @@ via `ToolContext.bearerToken`.
 curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session \
   -H 'content-type: application/json' \
   -d '{"message": "Use the echo tool to echo the word banana."}'
-# -> 200 {"sessionId": "...", "continuationToken": "..."}, header x-eve-session-id: <id>
+# -> 200 {"sessionId": "...", "continuationToken": "...", "deliveryId": "delivery_..."},
+#    header x-eve-session-id: <id>
 ```
 
 `continuationToken` is always equal to `sessionId` — trex has no separate channel layer to own a
@@ -409,8 +410,9 @@ not a `/message` sub-path:
 curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id> \
   -H 'content-type: application/json' \
   -d '{"message": "Now propose a card titled Ship it."}'
-# -> 202 {"accepted": true}  (fire-and-forget: the reply streams over /stream, this
-#    response does NOT carry a turnId or the reply text)
+# -> 202 {"accepted": true, "sessionId": "...", "deliveryId": "delivery_..."}
+#    (fire-and-forget: the reply streams over /stream, this response does NOT carry
+#    a turnId or the reply text)
 ```
 
 To answer a pending `needsApproval` request instead of (or in addition to) sending a message, pass
@@ -428,14 +430,18 @@ eve's `ask_question`. `"always"`/`"never"` additionally require an `x-user-id`-a
 (400 without one), and resolving any decision requires the caller to own the session, once it has a
 known owner (403 otherwise — see "Runtime hooks" above).
 
-**Stream events** (NDJSON, one JSON object per line, resumable):
+**Stream events** (NDJSON, one JSON object per line, resumable). The stream is eve's version 27
+by default (what eve 1.x clients require); add `?streamVersion=26` (or the request header
+`x-eve-stream-version: 26`) for the v26 vocabulary below, which trex's own clients use. See
+COMPAT.md, "eve 1.10 (stream version 27)":
 
 ```bash
 curl -sN https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream
 # reconnect from where you left off:
 curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?startIndex=12"
-# replay only, no live tail (trex extension, useful for tests/tooling):
-curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?replayOnly=1"
+# replay only, no live tail: eve's ?follow=false (v27), or trex's own ?replayOnly=1 (v26):
+curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?follow=false"
+curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?replayOnly=1&streamVersion=26"
 ```
 
 **Health / info** — the routes a real eve target-check (`eve eval --url`, `eve dev <url>`) polls
@@ -463,7 +469,7 @@ curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/appro
   -d '{"requestId": "<request-id>", "decision": "approve"}'
 ```
 
-Stream event vocabulary: `turn.started`, `message.appended`, `message.completed`,
+v26 stream event vocabulary: `turn.started`, `message.appended`, `message.completed`,
 `actions.requested`, `action.result`, `input.requested`, `turn.completed`, `turn.failed`,
 `session.waiting`, `session.failed`. A client should end its per-turn read on
 `session.waiting`/`session.failed` (mirroring eve's own client), not on
@@ -945,9 +951,10 @@ npx eve eval --url https://<trex>/plugins/<scope>/<agent>
 ```
 
 This has been verified end-to-end: against a live target running trex's actual
-`handler.ts`/`store.ts`/`runner.ts`/`loader.ts` code, the real `eve@0.19.0` CLI passes all three
-gates (`succeeded`, `calledTool(echo)`, `includes(banana)`) — `3/3` — with no fallback runner
-needed. `core/server/agents/eve-shim/evals.ts` only exists to make `.eval.ts` files loadable by a
+`handler.ts`/`store.ts`/`runner.ts`/`loader.ts` code, the real `eve@1.10.0` CLI passes a single
+turn (`succeeded`, `calledTool(echo)`, `includes(banana)`), a follow-up on the same session, and a
+raw POST read back with `t.target.attach(id).nextTurn()`, with no fallback runner needed. The
+`eve` CLI 1.x needs Node.js 24 or newer. `core/server/agents/eve-shim/evals.ts` only exists to make `.eval.ts` files loadable by a
 possible trex-side fallback runner in the future; it is not required for the `eve eval --url` path
 above to work. See COMPAT.md's "eve-eval verdict" section for the full run log.
 

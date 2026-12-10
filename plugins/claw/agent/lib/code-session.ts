@@ -346,7 +346,7 @@ export async function openEventStream(
   mint: (userId: string) => Promise<string> = mintToken,
 ): Promise<Response> {
   const url =
-    `${agentLoopbackBase()}/eve/v1/session/${args.codeSessionId}/stream?startIndex=${args.startCursor}`;
+    `${agentLoopbackBase()}/eve/v1/session/${args.codeSessionId}/stream?startIndex=${args.startCursor}&streamVersion=26`;
   const h: Record<string, string> = { ...headers(args.userId) };
   // No user id means nothing to mint for; let the mount reject it so the caller
   // reports that status rather than throwing something less informative here.
@@ -362,7 +362,7 @@ export async function attachCodeStream(client: TokioClient, args: StreamArgs): P
   // not ride the channel.
   const res = client.stream
     ? await client.stream(
-      `${CODE_BASE}/eve/v1/session/${args.codeSessionId}/stream?startIndex=${args.startCursor}`,
+      `${CODE_BASE}/eve/v1/session/${args.codeSessionId}/stream?startIndex=${args.startCursor}&streamVersion=26`,
       { method: "GET", headers: headers(args.userId) },
     )
     : await openEventStream(args);

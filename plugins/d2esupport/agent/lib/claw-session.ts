@@ -69,7 +69,7 @@ export async function runClawTurn(
     await res.body?.cancel();
   }
 
-  const res = await f(`${clawBase()}/eve/v1/session/${clawSessionId}/stream?startIndex=${args.startCursor}`, { headers });
+  const res = await f(`${clawBase()}/eve/v1/session/${clawSessionId}/stream?startIndex=${args.startCursor}&streamVersion=26`, { headers });
   if (!res.ok || !res.body) throw new Error(`claw stream failed: ${res.status}`);
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();

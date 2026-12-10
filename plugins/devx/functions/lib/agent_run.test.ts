@@ -119,7 +119,7 @@ Deno.test("a plan run reaches eve through the one seam, with no provider special
 
   assertEquals(a.log, [
     `POST ${BASE}`,
-    `GET ${BASE}/s-1/stream?startIndex=0`,
+    `GET ${BASE}/s-1/stream?startIndex=0&streamVersion=26`,
     `POST ${BASE}/s-1`,
   ]);
   const turn = JSON.parse(a.calls[2].body);
@@ -148,7 +148,7 @@ Deno.test("a plan run's isolated worktree and allowlist are on the session row B
   assertEquals(log, [
     `POST ${BASE}`,
     "sql UPDATE agents.sessions SET",
-    `GET ${BASE}/s-1/stream?startIndex=0`,
+    `GET ${BASE}/s-1/stream?startIndex=0&streamVersion=26`,
     `POST ${BASE}/s-1`,
   ]);
   assertEquals(updates[0].params, [["Read", "Write"], true, "/w/u-1/app-1/.worktrees/run-1", "s-1"]);

@@ -10,6 +10,6 @@ export default defineEval({
       "I want to run my Data2Evidence (d2e) Prefect flow locally and confirm it completes. How do I trigger it and check the result?",
     );
     t.succeeded();
-    t.loadedSkill("testing-d2e-flows");
+    t.calledSkill("testing-d2e-flows");
   },
 });

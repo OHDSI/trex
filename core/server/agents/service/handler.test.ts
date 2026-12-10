@@ -252,6 +252,7 @@ function inMemoryDb() {
       const t = {
         id: `t-${++n}`, session_id: params[0] as string, seq, status: "running", error: null,
         message: JSON.parse(params[1] as string), startedAt: new Date(),
+        metadata: params[2] == null ? null : JSON.parse(params[2] as string),
       };
       turns.push(t);
       return Promise.resolve({ rows: [{ id: t.id, seq }] });
@@ -432,7 +433,7 @@ function inMemoryDb() {
           id: t.id,
           seq: t.seq,
           message: t.message,
-          metadata: null,
+          metadata: t.metadata ?? null,
           steps: steps
             .filter((s) => s.turn_id === t.id)
             .sort((a, b) => a.seq - b.seq)
@@ -653,7 +654,7 @@ Deno.test("GET /stream replays persisted events as NDJSON after the turn ran", a
   }));
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => settled(db)); // let the async turn finish (mock model is instant)
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
   assertEquals(res.headers.get("content-type"), "application/x-ndjson");
   const text = await res.text();
   assert(text.includes('"turn.completed"'));
@@ -685,7 +686,7 @@ Deno.test("replay preserves live event order: message.completed before turn.comp
   }));
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => settled(db));
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
   const types = (await res.text()).split("\n").filter((l) => l !== "")
     .map((l) => (JSON.parse(l) as { type: string }).type);
   const completedIdx = types.indexOf("message.completed");
@@ -720,7 +721,7 @@ Deno.test("GET /stream replays a persisted custom step as tool.event", async () 
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => settled(db));
   assert(db.steps.some((s) => s.kind === "custom"), "expected a persisted custom step");
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
   const text = await res.text();
   assert(text.includes('"tool.event"'), `no tool.event in replay: ${text}`);
   const lines = text.split("\n").filter((l) => l !== "").map((l) => JSON.parse(l));
@@ -756,7 +757,7 @@ Deno.test("replay orders tool.event before message.completed before turn.complet
   }));
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => settled(db));
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
   const types = (await res.text()).split("\n").filter((l) => l !== "")
     .map((l) => (JSON.parse(l) as { type: string }).type);
   const toolEventIdx = types.indexOf("tool.event");
@@ -771,21 +772,69 @@ Deno.test("replay orders tool.event before message.completed before turn.complet
 
 Deno.test("unknown session 404s; unknown route 404s; healthz/eve-info list tools", async () => {
   const { handler } = await makeHandler();
-  assertEquals((await handler(new Request(`${BASE}/eve/v1/session/nope/stream`))).status, 404);
+  assertEquals((await handler(new Request(`${BASE}/eve/v1/session/nope/stream?streamVersion=26`))).status, 404);
   assertEquals((await handler(new Request(`${BASE}/eve/v1/session/nope`, { method: "POST", body: "{}" }))).status, 404);
   assertEquals((await handler(new Request(`${BASE}/bogus`))).status, 404);
   // basePath is anchored: unprefixed paths never hit our routes.
   assertEquals((await handler(new Request(`http://local/healthz`))).status, 404);
   const health = await (await handler(new Request(`${BASE}/healthz`))).json();
   assertEquals(health.tools.sort(), ["echo", "propose_card"]);
-  assertEquals((await handler(new Request(`${BASE}/eve/v1/health`))).status, 200);
+  // eve 1.x clients validate the health body strictly.
+  assertEquals(await (await handler(new Request(`${BASE}/eve/v1/health`))).json(), { ok: true, status: "ready", workflowId: "toy" });
   const info = await (await handler(new Request(`${BASE}/eve/v1/info`))).json();
   assertEquals(info.kind, "eve-agent-info");
-  assertEquals(info.tools.authored.map((t: { name: string }) => t.name).sort(), ["echo", "propose_card"]);
+  assertEquals(info.version, 5);
+  assertEquals(info.tools.static.map((t: { name: string }) => t.name).sort(), ["echo", "propose_card"]);
   // trex extension: /info surfaces clientOnly (always present as a boolean).
-  const byName = Object.fromEntries(info.tools.authored.map((t: { name: string; clientOnly: boolean }) => [t.name, t.clientOnly]));
+  const byName = Object.fromEntries(info.tools.static.map((t: { name: string; clientOnly: boolean }) => [t.name, t.clientOnly]));
   assertEquals(byName.propose_card, true);
   assertEquals(byName.echo, false);
+});
+
+Deno.test("POST /eve/v1/session and follow-ups return a delivery id the v27 stream reports", async () => {
+  const { handler, db } = await makeHandler();
+  const create = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  const created = await create.json();
+  const sid = created.sessionId;
+  assert(typeof created.deliveryId === "string" && created.deliveryId.startsWith("delivery_"));
+  await until(() => settled(db));
+
+  const follow = await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "again" }),
+  }));
+  assertEquals(follow.status, 202);
+  const followed = await follow.json();
+  assertEquals(followed.sessionId, sid);
+  assert(typeof followed.deliveryId === "string" && followed.deliveryId !== created.deliveryId);
+  await until(() => db.turns.length === 2 && settled(db));
+
+  // No opt-in: stream version 27, with both deliveries admitted under the
+  // ids the POSTs returned.
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?follow=false`));
+  assertEquals(res.headers.get("x-eve-stream-version"), "27");
+  const lines = (await res.text()).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const admitted = lines.flatMap((l) => l.facts ?? [])
+    .filter((f: { type: string }) => f.type === "delivery.admitted")
+    .map((f: { data: { deliveryId: string } }) => f.data.deliveryId);
+  assertEquals(admitted, [created.deliveryId, followed.deliveryId]);
+});
+
+Deno.test("GET /stream?streamVersion=26 keeps the v26 vocabulary", async () => {
+  const { handler, db } = await makeHandler();
+  const create = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  const sid = (await create.json()).sessionId;
+  await until(() => settled(db));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?replayOnly=1&streamVersion=26`));
+  assertEquals(res.headers.get("x-eve-stream-version"), null);
+  const types = (await res.text()).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l).type);
+  assert(types.includes("turn.completed"), types.join(", "));
 });
 
 Deno.test("POST /eve/v1/session/:id (bare) on an existing session accepts and records a turn", async () => {
@@ -2652,7 +2701,7 @@ Deno.test("GET /stream (live tail) delivers events published after replay comple
   }));
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => settled(db));
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?streamVersion=26`));
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let text = "";
@@ -2704,7 +2753,7 @@ Deno.test("GET /stream subscribes before replay: an event published during the r
     agent, store: gatedStore, plugin: "toy-agent", agentName: "toy", basePath: "/plugins/trex/toy",
   });
 
-  const streamPromise = gatedHandler(new Request(`${BASE}/eve/v1/session/${sid}/stream`));
+  const streamPromise = gatedHandler(new Request(`${BASE}/eve/v1/session/${sid}/stream?streamVersion=26`));
   // Let microtasks run: the route's async start() calls subscribe()
   // synchronously before its first await (on the gated listEvents()), so by
   // the time this resolves, the subscription is already live.
@@ -2761,7 +2810,7 @@ Deno.test("GET /stream releases the subscriber when replay (listEvents) fails", 
   });
 
   const before = subscriberCount(sid);
-  const res = await failingHandler(new Request(`${BASE}/eve/v1/session/${sid}/stream`));
+  const res = await failingHandler(new Request(`${BASE}/eve/v1/session/${sid}/stream?streamVersion=26`));
   // The rejection surfaces through the errored stream body, not the
   // (already-sent) 200 response head.
   let errored = false;
@@ -5489,7 +5538,7 @@ Deno.test("GET /stream yields a first chunk even with nothing to replay", async 
 
   // startIndex past the end: the replay slice is empty, exactly like a relay
   // re-attaching at the cursor it already consumed to.
-  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?startIndex=9999`));
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?startIndex=9999&streamVersion=26`));
   assertEquals(res.headers.get("content-type"), "application/x-ndjson");
   const reader = res.body!.getReader();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5555,7 +5604,7 @@ Deno.test("GET /stream ends a turn that finished before the stream attached with
   await until(() => settled(db));
 
   const types = await readStreamTypes(
-    await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream`)),
+    await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?streamVersion=26`)),
     { until: "session.waiting", ms: 5_000 },
   );
   assert(types.includes("session.waiting"), `no session.waiting: [${types.join(", ")}]`);
@@ -5582,7 +5631,7 @@ Deno.test("GET /stream on a worker that did not run the turn still delivers the 
   turn.status = "running";
   turn.finishedAt = undefined;
 
-  const streamRes = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream`));
+  const streamRes = await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?streamVersion=26`));
   setTimeout(() => {
     db.steps.push(...pending);
     turn.status = "completed";
@@ -5609,7 +5658,7 @@ Deno.test("GET /stream does not resend a turn that finished before the grace win
   db.turns[0].finishedAt = new Date(Date.now() - 60_000);
 
   const types = await readStreamTypes(
-    await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?startIndex=9999`)),
+    await handler(new Request(`${BASE}/eve/v1/session/${sid}/stream?startIndex=9999&streamVersion=26`)),
     { ms: 1_500 },
   );
   assertEquals(types, []);

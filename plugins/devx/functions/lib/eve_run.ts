@@ -178,7 +178,7 @@ export async function runOnEve(opts: RunOnEveOpts): Promise<RunOnEveResult> {
 
   // Subscribe FIRST. Posting the turn before this attach loses every event it
   // emits in the gap — the 90-minute silent hang Phase 1 shipped.
-  const stream = await f(`${base}/${sessionId}/stream?startIndex=0`, { method: "GET", headers });
+  const stream = await f(`${base}/${sessionId}/stream?startIndex=0&streamVersion=26`, { method: "GET", headers });
   if (!stream.ok || !stream.body) {
     await stream.body?.cancel();
     throw new Error(`eve stream failed: ${stream.status}`);

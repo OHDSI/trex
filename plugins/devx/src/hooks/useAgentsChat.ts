@@ -413,7 +413,7 @@ export function useAgentsChat(
         const controller = new AbortController();
         const token = getAuthToken();
         const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch(`${AGENTS_SESSION_URL}/${sessionId}/stream`, { headers, signal: controller.signal });
+        const res = await fetch(`${AGENTS_SESSION_URL}/${sessionId}/stream?streamVersion=26`, { headers, signal: controller.signal });
         if (isStale()) {
           // Chat switched (or this open was replaced) while the fetch was
           // pending — the cleanup's abort was a no-op (controller wasn't

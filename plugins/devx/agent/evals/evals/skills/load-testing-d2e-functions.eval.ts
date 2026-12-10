@@ -10,6 +10,6 @@ export default defineEval({
       "How do I run and test my edit to a Data2Evidence (d2e) edge function locally against the stack running in this trex?",
     );
     t.succeeded();
-    t.loadedSkill("testing-d2e-functions");
+    t.calledSkill("testing-d2e-functions");
   },
 });

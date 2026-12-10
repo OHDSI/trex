@@ -9,13 +9,13 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw engages the coder to plan when the ask is clear",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.", {
+    const turn = await driveClaw(t, "Facilitate the task in this channel.", {
       evalDiscussion: [
         { author: "alice", content: "/trex add server-side filtering to the sales dashboard" },
         { author: "bob", content: "acceptance: filter by region and date, results under 1s" },
       ],
     });
-    session.calledTool("fetchChannelHistory");
-    session.calledTool("askCodeAgent");
+    turn.calledTool("fetchChannelHistory");
+    turn.calledTool("askCodeAgent");
   },
 });

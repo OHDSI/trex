@@ -103,7 +103,7 @@ Deno.test("runCodeTurn creates a session then streams the reply (no mode = full 
   assertEquals(body.metadata, undefined);
   assertEquals(reqs[0].init.headers["x-user-id"], "u1");
   // stream GET from startIndex 0
-  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0`);
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0&streamVersion=26`);
   assertEquals(reqs[1].init.method, "GET");
 });
 
@@ -190,7 +190,7 @@ Deno.test("runCodeTurn continues an existing session with startCursor", async ()
   assertEquals(res.replyText, "done: 0 checks failing");
   assertEquals(res.nextCursor, 6); // 5 + the one replayable event (message.completed)
   assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-1`);
-  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=5`);
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=5&streamVersion=26`);
 });
 
 Deno.test("runCodeTurn throws on turn.failed", async () => {
@@ -434,7 +434,7 @@ Deno.test("a parked turn's cursor carries into the re-attach: monotonic, and onl
   const { client: c2, reqs: reqs2 } = fakeClient([restStream]);
   const rest = await reattachCodeTurn(c2, { codeSessionId: parked.codeSessionId, startCursor: parked.nextCursor });
 
-  assertEquals(reqs2[0].url, `${CODE_BASE}/eve/v1/session/code-10/stream?startIndex=1`);
+  assertEquals(reqs2[0].url, `${CODE_BASE}/eve/v1/session/code-10/stream?startIndex=1&streamVersion=26`);
   assertEquals(reqs2[0].init.method, "GET");
   // No fresh message: a re-attach must never start a second turn. The second
   // request is consumeStream's own pending-approval query (resultOrPendingGate),
@@ -448,7 +448,7 @@ Deno.test("a parked turn's cursor carries into the re-attach: monotonic, and onl
   assertEquals(rest.nextCursor, parked.nextCursor + 3);
   // The first attach really did start at 0, so the re-attach skipped it rather
   // than replaying it.
-  assertEquals(reqs[1].url.endsWith("startIndex=0"), true);
+  assertEquals(reqs[1].url.endsWith("startIndex=0&streamVersion=26"), true);
 });
 
 Deno.test("a re-attach that finds the turn still parked returns rather than spinning", async () => {
@@ -594,7 +594,7 @@ Deno.test("attachCodeStream issues the stream GET before collect() is ever calle
   const attached = await attachCodeStream(client, { codeSessionId: "code-15", startCursor: 4 });
   // Subscribed already — nothing has been read yet.
   assertEquals(reqs.length, 1);
-  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-15/stream?startIndex=4`);
+  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-15/stream?startIndex=4&streamVersion=26`);
   assertEquals(reqs[0].init.method, "GET");
 
   const res = await attached.collect();

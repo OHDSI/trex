@@ -1,12 +1,63 @@
 # eve compatibility notes
 
 This documents how trex's `agents` plugin type (spec `specs/006-agents-plugin-type/`)
-compares to real eve, as reconciled against `npm:eve@0.19.0` (`npm pack eve@latest`,
+compares to real eve. It was first reconciled against `npm:eve@0.19.0` (`npm pack eve@latest`,
 2026-07-03 — docs and source read from the packed tarball under
-`docs/` and `dist/`). It supersedes the provisional vocabulary this
+`docs/` and `dist/`); the surface `eve eval` and other eve clients talk to was
+then updated to eve 1.10.0 (2026-12-10) — see "eve 1.10 (stream version 27)"
+below, which takes precedence over older notes where they disagree. It supersedes the provisional vocabulary this
 implementation started with; `core/server/agents/service/events.ts` and
 `handler.ts` were updated in the same commit as this file so the wire surface
 matches what's documented below, not the earlier guesses.
+
+## eve 1.10 (stream version 27)
+
+eve 1.0 replaced the session stream format (v26 → v27, most event names
+changed) and tightened the health and info contracts. eve 1.x clients
+(`eve eval --url`, `eve/client`) refuse anything else, and they send no
+version preference, so trex now serves the 1.x contract by default on the
+same `/eve/v1` routes. Verified end to end with the real `eve@1.10.0` CLI
+against the real handler/store/loader (single turn, a follow-up on the same
+session, and a raw POST read back with `t.target.attach(id).nextTurn()`).
+
+- **Health:** `GET /eve/v1/health` → `{ ok: true, status: "ready", workflowId }`
+  (eve validates this shape strictly).
+- **Info:** `GET /eve/v1/info` is agent-info version 5 (`service/agent-info.ts`).
+  trex's additions ride inside the entries: `clientOnly` on tools, `pack` on
+  skills.
+- **Delivery ids:** `POST /eve/v1/session` and `POST /eve/v1/session/:id` return
+  `{ sessionId, deliveryId }`. The id is recorded on the turn as
+  `metadata.eveDeliveryId`, and the stream admits that turn's delivery under
+  it, which is what eve 1.x clients wait for.
+- **Stream:** `GET /eve/v1/session/:id/stream` is version 27 by default
+  (`service/stream-v27.ts`): `x-eve-stream-version: 27`,
+  `x-eve-stream-format: ndjson`, `x-eve-stream-tail-index`, and eve's
+  `startIndex` (negative counts from the tail), `follow` and
+  `includeTailIndex` semantics. The lines are derived from the persisted
+  turns and steps — not the live publish() fan-out — so every read of a
+  session numbers its lines identically, and translated by eve's own v26
+  reader, taken over unmodified (apart from import paths) from eve 1.10.0 into
+  `eve-protocol/` (Apache-2.0, see its LICENSE and NOTICE). trex's built-in
+  `skill` tool is reported as a skill load (`calledSkill`), and a tool call
+  with no stored result is settled `interrupted` when its turn ends.
+- **v26 opt-in:** send `x-eve-stream-version: 26` or `?streamVersion=26` to get
+  the previous vocabulary, byte for byte. trex's own clients (devx, claw,
+  d2esupport, web) pin this until they move to v27.
+
+Known gaps:
+
+- Publish-only events (text deltas, `tool.event`, `message.queued`, …) have no
+  stored row and so are absent from the v27 stream; a v27 reader sees each
+  reply when it completes.
+- A message queued behind a running turn is stored without metadata, so the
+  turn that later drains it does not carry that POST's delivery id.
+- Approvals are not translated to v27 interactions yet (`input.requested` is
+  publish-only), and eve 1.x `answers` are not accepted — use
+  `inputResponses` or the approval route.
+- The eve channel adapter's stream (`channels/adapters/eve.ts`) still serves
+  v26.
+- eve 1.x routes `cancel`, `clear`, `compact` and `end` are not implemented.
+- The `eve` CLI 1.x needs Node.js 24 or newer.
 
 ## What we implement
 
