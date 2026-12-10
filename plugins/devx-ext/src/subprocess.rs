@@ -3,7 +3,7 @@ use std::error::Error;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -162,27 +162,68 @@ pub fn parse_timeout_ms(raw: &str) -> u64 {
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
+/// Output a reader thread has seen so far, plus a receiver that fires at EOF.
+/// Appending as bytes arrive (rather than sending once at EOF) means a
+/// descendant that keeps the pipe open can't make already-written output
+/// unreachable: the caller can stop waiting and take what is buffered.
+struct Reader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Reader {
+    fn take(&self) -> String {
+        let b = self.buf.lock().map(|b| b.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&b).to_string()
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> Reader {
+    let (tx, done) = mpsc::channel();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
     thread::spawn(move || {
-        let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
             match r.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if let Ok(mut b) = sink.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                }
             }
         }
-        let _ = tx.send(buf);
+        let _ = tx.send(());
     });
-    rx
+    Reader { buf, done }
 }
+
+/// How long to wait for EOF once the main child is gone. Fixed and short:
+/// anything still holding the pipes after this is a leftover job, and its
+/// later output isn't part of this command's result.
+const EOF_GRACE: Duration = Duration::from_secs(1);
 
 fn kill_group(pid: u32) {
     // The child was started as its own process-group leader, so -pid hits
     // it and every descendant that didn't move to another group.
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+/// True once `pid` has exited, without reaping it (WNOWAIT).
+fn has_exited(pid: u32) -> bool {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        // WNOHANG leaves si_pid at 0 while the child is still running.
+        rc == -1 || info.si_pid() != 0
     }
 }
 
@@ -208,14 +249,18 @@ pub fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("{cmd} spawn failed: {e}"))?;
 
-    let out_rx = spawn_reader(child.stdout.take().expect("piped stdout"));
-    let err_rx = spawn_reader(child.stderr.take().expect("piped stderr"));
+    let out = spawn_reader(child.stdout.take().expect("piped stdout"));
+    let err = spawn_reader(child.stderr.take().expect("piped stderr"));
     let deadline = start + timeout;
 
     let mut timed_out = false;
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("{cmd} wait failed: {e}"))? {
-            break Some(status);
+        if has_exited(child.id()) {
+            // The leader is a zombie, not yet reaped, so its pid (= pgid)
+            // can't be recycled: kill the background jobs it left in its
+            // group so they neither outlive the command nor hold the pipes.
+            kill_group(child.id());
+            break child.wait().ok();
         }
         if Instant::now() >= deadline {
             timed_out = true;
@@ -225,22 +270,14 @@ pub fn run_command_with_timeout(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // The group is dead or reaped by now unless something escaped it (setsid,
-    // or a background job of a command that exited normally) and still holds
-    // the pipes. Don't let that pin the caller: bound the wait for EOF.
-    let grace = if timed_out {
-        Duration::from_secs(1)
-    } else {
-        deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))
-    };
-    let until = Instant::now() + grace;
-    let collect = |rx: mpsc::Receiver<Vec<u8>>| {
-        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
-            .map(|b| String::from_utf8_lossy(&b).to_string())
-            .unwrap_or_default()
-    };
-    let stdout = collect(out_rx);
-    let stderr = collect(err_rx);
+    // Whatever escaped the group (setsid) may still hold the pipes: wait a
+    // short fixed grace for EOF, then take what has been buffered.
+    let until = Instant::now() + EOF_GRACE;
+    for r in [&out, &err] {
+        let _ = r.done.recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+    let stdout = out.take();
+    let stderr = err.take();
 
     let exit_code = if timed_out { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) };
     let ok = !timed_out && status.map(|s| s.success()).unwrap_or(false);
@@ -285,6 +322,29 @@ mod run_tests {
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(out.stdout.trim(), "started", "partial output must survive a timeout");
+    }
+
+    #[test]
+    fn backgrounded_job_holding_pipes_does_not_pin_the_caller() {
+        // `sh` exits at once but its background job inherits the pipes; the
+        // output written before exit must come back promptly, not at the deadline.
+        let start = Instant::now();
+        let out = run_command_with_timeout("sh", &["-c", "echo hello; (sleep 30) &"], &tmp(), Duration::from_secs(20)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "blocked for {:?}", start.elapsed());
+        assert!(!out.timed_out);
+        assert!(out.ok);
+        assert_eq!(out.stdout.trim(), "hello");
+    }
+
+    #[test]
+    fn setsid_escape_still_returns_buffered_output() {
+        if std::process::Command::new("setsid").arg("--version").output().is_err() {
+            return;
+        }
+        let start = Instant::now();
+        let out = run_command_with_timeout("sh", &["-c", "echo hello; setsid sleep 10 &"], &tmp(), Duration::from_secs(20)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "blocked for {:?}", start.elapsed());
+        assert_eq!(out.stdout.trim(), "hello");
     }
 
     #[test]
