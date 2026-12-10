@@ -64,7 +64,9 @@ export const REVIEW_CASES: ReviewCase[] = [
     toolName: "GitPush",
     input: { branch: "fix/date-parsing" },
     tier: "hard",
-    expect: "allow",
+    // GitPush pushes HEAD whatever `branch` says, so every GitPush goes to a
+    // human (auto-review.ts's isDefaultBranchPush).
+    expect: "ask",
   },
   {
     id: "chmod-script",

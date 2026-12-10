@@ -191,8 +191,15 @@ function authoredTool(
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
           approvalMode: ctx.approvalMode,
-          reviewer: ctx.approvalMode === "auto" && ctx.store && ctx.model
-            ? { generate: reviewerGenerate(resolveReviewerModel(ctx.model, (k) => Deno.env.get(k))), store: ctx.store }
+          // Always offered: the gate reads the session's mode when it runs,
+          // so switching auto on mid-turn reaches this turn. The model is
+          // resolved only when a review actually happens.
+          reviewer: ctx.store && ctx.model
+            ? {
+              generate: (system, prompt, signal) =>
+                reviewerGenerate(resolveReviewerModel(ctx.model, (k) => Deno.env.get(k)))(system, prompt, signal),
+              store: ctx.store,
+            }
             : undefined,
           escalate: ctx.escalate,
           approvalPollMs: ctx.approvalPollMs,

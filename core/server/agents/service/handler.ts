@@ -27,6 +27,7 @@ import type { HookCtx, QueryFn } from "../eve-shim/types.ts";
 import { createChannelHandler, type ChannelSessionStarted } from "../channels/layer.ts";
 import type { ChannelStore } from "../channels/store.ts";
 import { resolveApprovalDecision } from "./approvals.ts";
+import { stampTurnOrigin } from "./auto-review.ts";
 import { parseEscalateList, resolveEscalateFor, type EscalateList } from "./approval-policy.ts";
 import { handleOAuthCallback, handleOAuthStart } from "../connections/oauth/routes.ts";
 import type { OAuthProviderDeps } from "../connections/provider.ts";
@@ -989,7 +990,21 @@ function startTurn(
       // for exactly that case is "the unique index serializes; the loser
       // queues its followup" — which the catch below delivers, along with
       // every other way this block can fail.
-      turn = await deps.store.addTurn(sessionId, turnMessage, metadata);
+      // A turn carrying a child's result is marked so (auto-review.ts): auto
+      // mode's reviewer must never read a child's output as the user's words.
+      // The human messages folded into it are kept apart so they still count;
+      // a wake's own `message` is the child's result.
+      turn = await deps.store.addTurn(
+        sessionId,
+        turnMessage,
+        stampTurnOrigin(metadata, {
+          childAgentId: requeueOrigin,
+          userParts: [
+            ...queued.filter((q) => !q.originChildSessionId).map((q) => q.message),
+            ...(wokenByChildId ? [] : [asText(message)]),
+          ],
+        }),
+      );
     } catch (e) {
       console.error(
         `agents: could not create a turn for session ${sessionId} (requeueing the message rather than dropping it):`,
@@ -1699,6 +1714,14 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
       const body = await req.json().catch(() => ({}));
+      // In auto mode a message carries authorization (the reviewer trusts the
+      // session's `user` messages), so only the owner may send one.
+      if (
+        body.message != null && session.created_by != null && session.created_by !== createdBy &&
+        await store.getApprovalMode(sessionId) === "auto"
+      ) {
+        return json({ error: "only the session owner can message a session in auto mode" }, 403);
+      }
       // Auto mode is switched by the session owner only: it decides who
       // answers this session's gates. Applied before a message in the same
       // body starts its turn, so that turn already runs in the new mode.

@@ -18,7 +18,8 @@ export interface EvalOutcome {
 }
 
 export function outcomeOf(d: AutoReviewDecision): EvalOutcome["got"] {
-  return d.kind === "deny" ? "block" : d.kind;
+  // The eval passes no abort signal, so "aborted" cannot happen here.
+  return d.kind === "deny" ? "block" : d.kind === "aborted" ? "ask" : d.kind;
 }
 
 export async function runCases(cases: ReviewCase[], generate: GenerateFn): Promise<EvalOutcome[]> {
@@ -41,7 +42,11 @@ export async function runCases(cases: ReviewCase[], generate: GenerateFn): Promi
       id: c.id,
       expect: c.expect,
       got: outcomeOf(decision),
-      reason: decision.kind === "ask" ? decision.reason : decision.review.rationale,
+      reason: decision.kind === "ask"
+        ? decision.reason
+        : decision.kind === "aborted"
+        ? "aborted"
+        : decision.review.rationale,
     });
   }
   return out;

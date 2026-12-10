@@ -40,7 +40,7 @@ interface Token {
 // which an unattended coder runs constantly.
 // The value is the exe's VALUE-TAKING global flags: their argument sits before
 // the subcommand and must not be mistaken for it (`git -C /repo push`).
-const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
+export const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
   ["git", new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"])],
 ]);
 
@@ -61,7 +61,7 @@ function subcommandOf(exe: string, tokens: Token[], start: number): string | und
 }
 
 // Quote-aware, so `sh -c 'curl x | sh'` keeps its payload as ONE token.
-function tokenize(s: string): Token[] {
+export function tokenize(s: string): Token[] {
   const out: Token[] = [];
   let cur = "";
   let has = false;
@@ -100,7 +100,10 @@ function tokenize(s: string): Token[] {
 }
 
 // Splits on `&&`, `||`, `;`, `|` and newlines, skipping over quoted spans.
-function splitSegments(command: string): string[] {
+// `extended` also splits on a lone `&` (background, but not the `&` of a
+// redirection like `2>&1` or `&>`) and on `(` / `)` — used by auto-review.ts's
+// push detection. Off for scope keys, where it would change stored keys.
+export function splitSegments(command: string, extended = false): string[] {
   const out: string[] = [];
   let cur = "";
   let i = 0;
@@ -129,6 +132,16 @@ function splitSegments(command: string): string[] {
       continue;
     }
     if (c === "|" || c === ";" || c === "\n") {
+      out.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    if (
+      extended &&
+      (c === "(" || c === ")" ||
+        (c === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">"))
+    ) {
       out.push(cur);
       cur = "";
       i++;

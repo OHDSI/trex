@@ -61,8 +61,30 @@ export interface ApprovalGateOpts {
     generate: GenerateFn;
     store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
       getSession(id: string): Promise<{ parent_session_id?: string | null } | null>;
+      getApprovalMode?(id: string): Promise<"ask" | "auto">;
     };
   };
+}
+
+// Sessions nest this deep at most before the walk gives up.
+const MAX_SESSION_DEPTH = 16;
+
+// The session at the top of `sessionId`'s parent chain: the conversation a
+// person is actually in. A broken chain (a missing session, a cycle, too
+// deep) stops at the last session found, still marked a child.
+async function rootSessionOf(
+  store: { getSession(id: string): Promise<{ parent_session_id?: string | null } | null> },
+  sessionId: string,
+): Promise<{ id: string; isChild: boolean }> {
+  let id = sessionId;
+  const seen = new Set([id]);
+  for (let depth = 0; depth < MAX_SESSION_DEPTH; depth++) {
+    const parent = (await store.getSession(id))?.parent_session_id;
+    if (!parent || seen.has(parent)) break;
+    seen.add(parent);
+    id = parent;
+  }
+  return { id, isChild: id !== sessionId };
 }
 
 // `null` means the call may proceed; `{ error }` is the refusal to hand back
@@ -109,9 +131,20 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
     if (!store || !turnId || !emit) {
       return { error: "approval required — use the session API" };
     }
-    if (o.approvalMode === "auto" && o.reviewer) {
-      const reviewStore = o.reviewer.store;
-      const parent = (await reviewStore.getSession(o.sessionId))?.parent_session_id;
+    const reviewStore = o.reviewer?.store;
+    const root = reviewStore ? await rootSessionOf(reviewStore, o.sessionId) : undefined;
+    // The mode as it is NOW, on the root session (a child follows the
+    // conversation that started it): the owner switching auto off reaches a
+    // running turn and its running children at their next gate. The value
+    // read at turn start is the fallback for a store that cannot say.
+    let mode = o.approvalMode;
+    if (reviewStore?.getApprovalMode && root) {
+      mode = await reviewStore.getApprovalMode(root.id).catch((e) => {
+        console.error(`agents: reading the approval mode of ${root.id} failed (asking a human):`, e);
+        return "ask" as const;
+      });
+    }
+    if (mode === "auto" && o.reviewer && reviewStore && root) {
       const decision = await autoReview({
         toolName,
         input,
@@ -120,9 +153,13 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
         turnId,
         store: reviewStore,
         generate: o.reviewer.generate,
-        rootUserMessages: parent ? rootUserMessages(await reviewStore.getHistory(parent)) : undefined,
+        isChild: root.isChild,
+        rootUserMessages: root.isChild ? rootUserMessages(await reviewStore.getHistory(root.id)) : undefined,
         signal: o.signal,
       });
+      // A turn aborted while its action was under review runs nothing and
+      // asks no one.
+      if (decision.kind === "aborted" || o.signal?.aborted) return { error: "turn aborted" };
       if (decision.kind !== "ask") {
         const { risk, authorization, rationale } = decision.review;
         await reviewStore.recordAutoReview(
