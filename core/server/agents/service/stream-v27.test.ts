@@ -3,7 +3,7 @@
 // The v27 stream is checked against eve's own stream checker (eve/events), so
 // a translation eve would reject fails here rather than in a live `eve eval`.
 import { assert, assertEquals } from "jsr:@std/assert";
-import { createStreamChecker } from "npm:eve@1.10.0/events";
+import { createStreamChecker } from "../eve-protocol/public/events/stream-checker.js";
 import { historyToV26Lines, streamV27, wantsV26, type HistoryTurn } from "./stream-v27.ts";
 
 const echoTurn: HistoryTurn = {
