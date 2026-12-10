@@ -69,8 +69,6 @@ import { enterPlanModeTool } from "./enter_plan_mode.ts";
 import { enterWorktreeTool, exitWorktreeTool } from "./worktree.ts";
 // Cron
 import { cronCreateTool, cronDeleteTool, cronListTool } from "./cron.ts";
-// Messaging
-import { sendMessageTool } from "./send_message.ts";
 // Skills
 import { skillTool } from "./skill_tool.ts";
 // Tool search
@@ -167,8 +165,6 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   cronCreateTool,
   cronDeleteTool,
   cronListTool,
-  // Messaging
-  sendMessageTool,
   // Skills
   skillTool,
   // Tool search

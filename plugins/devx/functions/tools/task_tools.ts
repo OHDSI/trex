@@ -170,7 +170,7 @@ export const taskStopTool: ToolDefinition<{
 }> = {
   name: "TaskStop",
   description:
-    "Delete/cancel a task by its ID, removing it from the database.",
+    "Delete/cancel a task of the current conversation by its ID, removing it from the database.",
   parameters: {
     type: "object",
     properties: {
@@ -187,10 +187,19 @@ export const taskStopTool: ToolDefinition<{
   async execute(args, ctx) {
     const { task_id } = args;
 
-    await ctx.sql(
-      `DELETE FROM devx.agent_todos WHERE id = $1`,
-      [task_id],
+    // Scoped to the conversation like TaskCreate/TaskList: an id alone must
+    // not reach another chat's task. An empty chatId means the chat could not
+    // be verified as the caller's, so nothing is deleted.
+    if (!ctx.chatId) {
+      return `Error: task ${task_id} not found in this conversation (no verified chat)`;
+    }
+    const result = await ctx.sql(
+      `DELETE FROM devx.agent_todos WHERE id = $1 AND chat_id = $2 RETURNING id`,
+      [task_id, ctx.chatId],
     );
+    if (result.rows.length === 0) {
+      return `Error: task ${task_id} not found in this conversation`;
+    }
 
     return "Task removed";
   },

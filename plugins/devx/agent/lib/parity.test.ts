@@ -3,7 +3,7 @@
 // explicit, documented exclusion list. This is the "honest accounting" the
 // plan calls for — only once both batches (A: fs/workspace/bash/git/github,
 // 25 entries; B: db/web/planning/tasks/app-control/kb/playwright/cron/
-// messaging/tool-search, 41 entries) exist does this equation close:
+// tool-search, 41 entries, 40 since SendMessage was removed) exist does this equation close:
 //
 //   TOOL_DEFINITIONS names  ==  loadAgent(devx/agent).tools keys  ∪  EXCLUDED
 //
@@ -71,8 +71,10 @@ Deno.test("parity: ported tool-name set equals legacy TOOL_DEFINITIONS minus the
 // A and B are the historical port batches and are closed. Tools added to the
 // legacy registry afterwards get their own term, so a later addition surfaces
 // here as a distinct number instead of silently inflating a closed batch.
-Deno.test("parity: registry total accounts for exactly batch A (25) + batch B (41) + Figma (2) + exclusions (3)", () => {
-  assertEquals(TOOL_DEFINITIONS.length, 25 + 41 + 2 + 3);
+// Batch B shipped 41; SendMessage (a stub that reported delivery and sent
+// nothing) was later removed outright, so 40 remain.
+Deno.test("parity: registry total accounts for exactly batch A (25) + batch B (40) + Figma (2) + exclusions (3)", () => {
+  assertEquals(TOOL_DEFINITIONS.length, 25 + 40 + 2 + 3);
 });
 
 // ---------------------------------------------------------------------------
