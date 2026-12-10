@@ -292,16 +292,29 @@ define_vtab_1param!(DevxTscCheckVTab, TscCheckBind, TscCheckInit, tsc_check_impl
 // Run Command VTab
 // ---------------------------------------------------------------------------
 
-fn run_command_impl(path: &str, command: &str) -> Result<String, Box<dyn Error>> {
+fn run_command_with_deadline(path: &str, command: &str, timeout_ms: u64) -> Result<String, Box<dyn Error>> {
     validation::validate_workspace_path(path)?;
     let (cmd, args) = validation::validate_command(command)?;
     let arg_refs: Vec<&str> = args.iter().copied().collect();
-    let (ok, code, stdout, stderr) = subprocess::run_command(cmd, &arg_refs, path)?;
-    let output = if stdout.is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
-    Ok(serde_json::json!({"ok": ok, "exit_code": code, "output": output}).to_string())
+    let outcome = subprocess::run_command_with_timeout(
+        cmd,
+        &arg_refs,
+        path,
+        std::time::Duration::from_millis(timeout_ms),
+    )?;
+    Ok(outcome.to_json())
+}
+
+fn run_command_impl(path: &str, command: &str) -> Result<String, Box<dyn Error>> {
+    run_command_with_deadline(path, command, subprocess::DEFAULT_TIMEOUT_MS)
+}
+
+fn run_command_timeout_impl(path: &str, command: &str, timeout_ms: &str) -> Result<String, Box<dyn Error>> {
+    run_command_with_deadline(path, command, subprocess::parse_timeout_ms(timeout_ms))
 }
 
 define_vtab_2param!(DevxRunCommandVTab, RunCommandBind, RunCommandInit, run_command_impl);
+define_vtab_3param!(DevxRunCommandTimeoutVTab, RunCommandTimeoutBind, RunCommandTimeoutInit, run_command_timeout_impl);
 
 // ---------------------------------------------------------------------------
 // Process Manager VTabs
@@ -335,6 +348,7 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
     con.register_table_function::<DevxNpmInstallVTab>("trex_devx_npm_install")?;
     con.register_table_function::<DevxTscCheckVTab>("trex_devx_tsc_check")?;
     con.register_table_function::<DevxRunCommandVTab>("trex_devx_run_command")?;
+    con.register_table_function::<DevxRunCommandTimeoutVTab>("trex_devx_run_command_timeout")?;
     con.register_table_function::<DevxProcessStartVTab>("trex_devx_process_start")?;
     con.register_table_function::<DevxProcessStopVTab>("trex_devx_process_stop")?;
     con.register_table_function::<DevxProcessStatusVTab>("trex_devx_process_status")?;

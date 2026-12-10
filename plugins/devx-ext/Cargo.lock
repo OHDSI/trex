@@ -368,6 +368,7 @@ version = "0.1.0"
 dependencies = [
  "duckdb",
  "duckdb-loadable-macros",
+ "libc",
  "libduckdb-sys",
  "serde",
  "serde_json",

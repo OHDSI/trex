@@ -139,7 +139,8 @@ class GitOps {
     const json = await duckdb(`SELECT * FROM trex_devx_run_command('${escapeSql(repoRoot)}', '${escapeSql(cmd)}')`);
     const r = JSON.parse(json);
     if (!r.ok) throw new Error(r.output || `git failed: ${cmd}`);
-    return r.output || "";
+    // `output` also carries stderr (progress, hints); callers parse stdout.
+    return String(r.stdout ?? r.output ?? "").trim();
   }
 
   // Fetch a ref from a remote (best-effort; caller decides how to handle failure).

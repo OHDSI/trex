@@ -1,6 +1,18 @@
 use crate::validation::strip_credentials;
 use std::error::Error;
-use std::process::Command;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Deadline for `trex_devx_run_command(path, command)` callers that don't
+/// pass one. Long enough for a cold `npm install`, short enough that a
+/// command waiting on stdin can't wedge an agent turn forever.
+pub const DEFAULT_TIMEOUT_MS: u64 = 600_000;
+/// Upper bound for an explicit timeout; anything larger is clamped.
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 // SSH_AUTH_SOCK deliberately excluded: it forwards live signing authority
 // (auth as the host to every trusting SSH endpoint), not a static secret.
@@ -99,23 +111,242 @@ pub fn run_git(args: &[&str], cwd: &str) -> Result<String, Box<dyn Error>> {
     Ok(stdout.trim().to_string())
 }
 
-/// Run an allowlisted command in the given working directory.
-/// Returns (success, exit_code, stdout, stderr).
-pub fn run_command(cmd: &str, args: &[&str], cwd: &str) -> Result<(bool, i32, String, String), Box<dyn Error>> {
+/// Result of a command run under a deadline.
+#[derive(Debug, Clone)]
+pub struct CommandOutcome {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub wall_ms: u128,
+}
+
+impl CommandOutcome {
+    /// stdout then stderr, each trimmed, newline-separated when both exist.
+    pub fn combined(&self) -> String {
+        combine_output(&self.stdout, &self.stderr)
+    }
+
+    /// The JSON row `trex_devx_run_command*` returns. `output` stays for
+    /// existing callers but now carries both streams.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "ok": self.ok,
+            "exit_code": self.exit_code,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "output": self.combined(),
+            "timed_out": self.timed_out,
+            "wall_ms": self.wall_ms as u64,
+        })
+        .to_string()
+    }
+}
+
+pub fn combine_output(stdout: &str, stderr: &str) -> String {
+    let (o, e) = (stdout.trim(), stderr.trim());
+    match (o.is_empty(), e.is_empty()) {
+        (false, false) => format!("{o}\n{e}"),
+        (false, true) => o.to_string(),
+        (true, _) => e.to_string(),
+    }
+}
+
+/// Parse a timeout-in-milliseconds parameter. Empty/invalid/non-positive
+/// values fall back to the default; larger values are clamped.
+pub fn parse_timeout_ms(raw: &str) -> u64 {
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 1.0 => (v as u64).min(MAX_TIMEOUT_MS),
+        _ => DEFAULT_TIMEOUT_MS,
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn kill_group(pid: u32) {
+    // The child was started as its own process-group leader, so -pid hits
+    // it and every descendant that didn't move to another group.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+/// Run an allowlisted command in the given working directory, killing its
+/// whole process group if it outlives `timeout`.
+pub fn run_command_with_timeout(
+    cmd: &str,
+    args: &[&str],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<CommandOutcome, Box<dyn Error>> {
     let extra = std::env::var("DEVX_CHILD_ENV_EXTRA").ok();
-    let output = Command::new(cmd)
+    let start = Instant::now();
+    let mut child = Command::new(cmd)
         .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(filtered_env(std::env::vars(), extra.as_deref()))
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("{cmd} spawn failed: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let code = output.status.code().unwrap_or(-1);
+    let out_rx = spawn_reader(child.stdout.take().expect("piped stdout"));
+    let err_rx = spawn_reader(child.stderr.take().expect("piped stderr"));
+    let deadline = start + timeout;
 
-    Ok((output.status.success(), code, stdout, stderr))
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("{cmd} wait failed: {e}"))? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            kill_group(child.id());
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // The group is dead or reaped by now unless something escaped it (setsid,
+    // or a background job of a command that exited normally) and still holds
+    // the pipes. Don't let that pin the caller: bound the wait for EOF.
+    let grace = if timed_out {
+        Duration::from_secs(1)
+    } else {
+        deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))
+    };
+    let until = Instant::now() + grace;
+    let collect = |rx: mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default()
+    };
+    let stdout = collect(out_rx);
+    let stderr = collect(err_rx);
+
+    let exit_code = if timed_out { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) };
+    let ok = !timed_out && status.map(|s| s.success()).unwrap_or(false);
+    Ok(CommandOutcome { ok, exit_code, stdout, stderr, timed_out, wall_ms: start.elapsed().as_millis() })
+}
+
+/// Run an allowlisted command in the given working directory under the
+/// default deadline. Returns (success, exit_code, stdout, stderr).
+pub fn run_command(cmd: &str, args: &[&str], cwd: &str) -> Result<(bool, i32, String, String), Box<dyn Error>> {
+    let o = run_command_with_timeout(cmd, args, cwd, Duration::from_millis(DEFAULT_TIMEOUT_MS))?;
+    if o.timed_out {
+        return Err(format!("{cmd} timed out after {}s", DEFAULT_TIMEOUT_MS / 1000).into());
+    }
+    Ok((o.ok, o.exit_code, o.stdout, o.stderr))
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{combine_output, run_command_with_timeout};
+    use std::time::{Duration, Instant};
+
+    fn tmp() -> String {
+        std::env::temp_dir().to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn hanging_command_times_out_and_is_killed() {
+        let start = Instant::now();
+        let out = run_command_with_timeout("sh", &["-c", "sleep 5"], &tmp(), Duration::from_millis(500)).unwrap();
+        assert!(out.timed_out, "expected timed_out");
+        assert!(!out.ok);
+        assert!(start.elapsed() < Duration::from_secs(3), "child was not killed promptly: {:?}", start.elapsed());
+        assert!(out.wall_ms >= 450 && out.wall_ms < 3000, "wall_ms = {}", out.wall_ms);
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        // The grandchild `sleep` holds the pipes open; killing only `sh`
+        // would leave the readers blocked until it exits on its own.
+        let start = Instant::now();
+        let out = run_command_with_timeout("sh", &["-c", "echo started; sleep 5; echo never"], &tmp(), Duration::from_millis(500)).unwrap();
+        assert!(out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(out.stdout.trim(), "started", "partial output must survive a timeout");
+    }
+
+    #[test]
+    fn keeps_stderr_when_stdout_is_non_empty() {
+        let out = run_command_with_timeout("sh", &["-c", "echo out; echo err 1>&2; exit 3"], &tmp(), Duration::from_secs(10)).unwrap();
+        assert!(!out.timed_out);
+        assert!(!out.ok);
+        assert_eq!(out.exit_code, 3);
+        assert_eq!(out.stdout.trim(), "out");
+        assert_eq!(out.stderr.trim(), "err");
+        assert_eq!(out.combined(), "out\nerr");
+    }
+
+    #[test]
+    fn normal_exit_codes() {
+        let ok = run_command_with_timeout("sh", &["-c", "echo hi"], &tmp(), Duration::from_secs(10)).unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.exit_code, 0);
+        assert!(!ok.timed_out);
+        assert_eq!(ok.combined(), "hi");
+        let fail = run_command_with_timeout("sh", &["-c", "exit 2"], &tmp(), Duration::from_secs(10)).unwrap();
+        assert!(!fail.ok);
+        assert_eq!(fail.exit_code, 2);
+    }
+
+    #[test]
+    fn spawn_failure_is_an_error() {
+        assert!(run_command_with_timeout("definitely-not-a-binary-xyz", &[], &tmp(), Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn json_row_carries_both_streams_and_timing() {
+        let out = run_command_with_timeout("sh", &["-c", "echo out; echo err 1>&2"], &tmp(), Duration::from_secs(10)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out.to_json()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["exit_code"], 0);
+        assert_eq!(v["stdout"].as_str().unwrap().trim(), "out");
+        assert_eq!(v["stderr"].as_str().unwrap().trim(), "err");
+        assert_eq!(v["output"], "out\nerr");
+        assert_eq!(v["timed_out"], false);
+        assert!(v["wall_ms"].is_u64());
+    }
+
+    #[test]
+    fn parse_timeout_defaults_and_clamps() {
+        use super::{parse_timeout_ms, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
+        assert_eq!(parse_timeout_ms("500"), 500);
+        assert_eq!(parse_timeout_ms(" 1500.7 "), 1500);
+        assert_eq!(parse_timeout_ms(""), DEFAULT_TIMEOUT_MS);
+        assert_eq!(parse_timeout_ms("abc"), DEFAULT_TIMEOUT_MS);
+        assert_eq!(parse_timeout_ms("0"), DEFAULT_TIMEOUT_MS);
+        assert_eq!(parse_timeout_ms("-5"), DEFAULT_TIMEOUT_MS);
+        assert_eq!(parse_timeout_ms("99999999999"), MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn combine_output_joins_trimmed_streams() {
+        assert_eq!(combine_output("a\n", ""), "a");
+        assert_eq!(combine_output("", " b\n"), "b");
+        assert_eq!(combine_output("a\n", "b\n"), "a\nb");
+        assert_eq!(combine_output("", ""), "");
+    }
 }
 
 #[cfg(test)]
