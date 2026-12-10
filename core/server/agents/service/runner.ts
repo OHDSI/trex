@@ -3,14 +3,32 @@
 // via the store AND emits live events. Extracted/adapted from
 // plugins/devx/functions/agent.ts.
 // deno-lint-ignore-file no-explicit-any
-import { streamText, stepCountIs } from "ai";
-import { cacheProviderOptions, mergeProviderOptions, reasoningEffortProviderOptions, resolveModelForTurn, withSystemCachePoint } from "./model.ts";
+import { generateText, streamText, stepCountIs } from "ai";
+import {
+  cacheProviderOptions,
+  mergeProviderOptions,
+  parseModelString,
+  reasoningEffortProviderOptions,
+  resolveModelForTurn,
+  withSystemCachePoint,
+} from "./model.ts";
+import { estimatePrefixTokens, resolveContextWindow } from "./context/budget.ts";
+import type { ModelMessage } from "./context/history.ts";
+import { makeMidTurnCompactor } from "./context/midturn.ts";
 import type { HookCtx, ToolDef } from "../eve-shim/types.ts";
 import type { LoadedAgent } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
 import { buildSdkTools, resolveInstructions, resolveUserMessage } from "./toolset.ts";
-import { classifyModelError, type ModelRetryOpts, retryEmitter, streamWithModelRetry } from "./retry.ts";
+import {
+  classifyModelError,
+  COMPACTION_MAX_ATTEMPTS,
+  COMPACTION_MAX_RETRY_DELAY_MS,
+  type ModelRetryOpts,
+  retryEmitter,
+  streamWithModelRetry,
+  withModelRetry,
+} from "./retry.ts";
 import type { ConnectionProviderOpts } from "../connections/provider.ts";
 import type { SpawnCapabilities } from "./spawn.ts";
 import type { EscalateList } from "./approval-policy.ts";
@@ -87,6 +105,11 @@ interface RunTurnOpts {
   // test assert the 5s/10s/20s/40s waits without spending 75 seconds in
   // them. Undefined in production, where retry.ts uses a real timer.
   retrySleep?: ModelRetryOpts["sleep"];
+  // Test seam for mid-turn compaction's summarizer (context/midturn.ts).
+  // Undefined in production, where the summary comes from a tools-less
+  // generateText call on this turn's own model — the same request shape
+  // handler.ts builds for pre-turn compaction.
+  summarizer?: (req: { system: string; messages: ModelMessage[] }) => Promise<string>;
 }
 
 // A child has exactly ONE turn, so a message queued for it (spawn.ts's
@@ -248,6 +271,58 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // empty and destroy them. See makePrepareStep.
   const prep = opts.depth === 1 ? makePrepareStep({ sessionId: opts.sessionId, store: opts.store }) : undefined;
 
+  // Mid-turn compaction (context/midturn.ts), for every turn. Hoisted for the
+  // same reason as `prep`: it holds the turn's checkpoint, which every later
+  // step (and a retried attempt) must keep applying. Pure computation unless
+  // the prompt is over the threshold, so unlike the follow-up drain it costs
+  // nothing on the common path.
+  const contextConfig = agent.config.context;
+  let modelId = typeof model?.modelId === "string" ? model.modelId : "";
+  try {
+    if (agent.config.model) modelId = parseModelString(agent.config.model).modelId;
+  } catch {
+    // Malformed static model string: keep the resolved model's own id (or ""
+    // -> the conservative fallback window), as handler.ts does pre-turn.
+  }
+  const compactor = makeMidTurnCompactor({
+    config: contextConfig,
+    window: resolveContextWindow(modelId, contextConfig.contextWindow),
+    prefixTokens: estimatePrefixTokens(system, Object.entries(tools) as never),
+    initialMessageCount: messages.length,
+    turnId,
+    callModel: opts.summarizer ?? ((req) =>
+      withModelRetry(async () => {
+        const { text } = await generateText({
+          model,
+          system: req.system,
+          messages: req.messages as any,
+          maxOutputTokens: agent.config.maxOutputTokens,
+          abortSignal: opts.abortSignal,
+        });
+        return text;
+      }, {
+        onRetry: retryEmitter(emit, { turnId, phase: "compaction" }),
+        maxAttempts: COMPACTION_MAX_ATTEMPTS,
+        maxDelayMs: COMPACTION_MAX_RETRY_DELAY_MS,
+        sleep: opts.retrySleep,
+        signal: opts.abortSignal,
+      })),
+    persist: (checkpoint) => persist("compaction", null, checkpoint),
+    emit,
+    onCompact: agent.config.onCompact,
+    hookCtx: opts.hookCtx,
+  });
+  // Compaction first, then a child's follow-ups on top: a follow-up is meant
+  // for this step only (makePrepareStep), and must not be summarized away.
+  const prepareStep = async (args: { messages: any[]; steps?: any[] }) => {
+    const compacted = await compactor.prepare(args);
+    if (prep) {
+      const r = await prep.prepareStep({ messages: compacted ?? args.messages });
+      if ("messages" in r) return r;
+    }
+    return compacted ? { messages: compacted } : {};
+  };
+
   // A factory, not a value: streamWithModelRetry calls it again for each
   // retry, and a streamText result is single-use. Every argument it closes
   // over is already resolved above and identical across attempts, so a retried
@@ -275,14 +350,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
         cacheProviderOptions(model, agent.dir),
         reasoningEffortProviderOptions(model, agent.config.reasoningEffort, agent.dir),
       ),
-      // Only wired for a CHILD turn (depth===1). prepareStep runs on every
-      // step of every turn if it's set at all — leaving it undefined for the
-      // overwhelming majority (top-level) case means zero DB round trips for
-      // a feature only children use, rather than relying on makePrepareStep's
-      // own no-op path to be cheap enough. `opts.depth` is already derived once
-      // per turn by handler.ts's startTurn (store.isChildSession) — reusing it
-      // here costs nothing extra.
-      ...(prep ? { prepareStep: prep.prepareStep } : {}),
+      // Wired for every turn now (mid-turn compaction), but the follow-up
+      // drain inside it still runs only for a CHILD turn (depth===1): a
+      // top-level turn makes zero DB round trips here — see `prep` above.
+      prepareStep,
       // ai's default onError console.errors EVERY stream failure, including
       // the attempts retry.ts is about to abandon — so a 429 that recovered on
       // attempt 2 still printed a stack trace that reads like a failed turn.

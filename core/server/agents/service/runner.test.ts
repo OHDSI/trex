@@ -9,6 +9,7 @@ import type { AgentEvent } from "./events.ts";
 import type { HookCtx } from "../eve-shim/types.ts";
 import { createSpawnCapabilities, type SpawnCapabilities } from "./spawn.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
+import { assembleHistory, ensureToolResultsPresent, SYNTHETIC_RESULT_TEXT, type TurnRow } from "./context/history.ts";
 import { publish } from "./stream.ts";
 
 const TOY = new URL("../testdata/toy-agent/agent", import.meta.url).pathname;
@@ -1440,4 +1441,164 @@ Deno.test("a throwing tool persists a failed tool-result step and emits a failed
   assertEquals(result!.data.result.callId, "c-1");
   assertEquals(result!.data.result.output, { error: "old_text not found in file" });
   assertEquals(result!.data.error?.message, "old_text not found in file");
+});
+
+// --- mid-turn compaction (context/midturn.ts) --------------------------------
+
+// Every persisted step, payload parsed — enough to replay the turn through
+// history.ts afterwards.
+function stepCapturingStore() {
+  const steps: Array<{ kind: string; name: string | null; payload: unknown }> = [];
+  const fn = (sql: string, params: unknown[] = []) => {
+    if (sql.includes("RETURNING id, seq")) return Promise.resolve({ rows: [{ id: "t-2", seq: 2 }] });
+    if (sql.includes("INSERT INTO agents.steps")) {
+      steps.push({
+        kind: params[2] as string,
+        name: params[3] as string | null,
+        payload: params[4] == null ? null : JSON.parse(params[4] as string),
+      });
+    }
+    return Promise.resolve({ rows: [] });
+  };
+  return { store: createStore(fn as never), steps };
+}
+
+// Each echo carries ~10k chars in its input AND its output, so every step
+// adds ~5k tokens to the prompt; a 17k ceiling is crossed after 3-4 steps.
+const BIG = (ch: string) => ch.repeat(10_000);
+async function compactingTurn(opts: {
+  compactAtTokens: number;
+  summarizer: (req: { system: string; messages: unknown[] }) => Promise<string>;
+  history?: unknown[];
+}) {
+  const base = await loadAgent(TOY);
+  const agent: LoadedAgent = {
+    ...base,
+    config: { ...base.config, context: { ...DEFAULT_CONTEXT_CONFIG, compactAtTokens: opts.compactAtTokens } },
+  };
+  const { store, steps } = stepCapturingStore();
+  const events: AgentEvent[] = [];
+  const { model, calls } = capturingModel(
+    toolCallChunks("echo", { text: BIG("A") }, "c-1"),
+    toolCallChunks("echo", { text: BIG("B") }, "c-2"),
+    toolCallChunks("echo", { text: BIG("C") }, "c-3"),
+    toolCallChunks("echo", { text: BIG("D") }, "c-4"),
+    textChunks("done"),
+  );
+  const res = await runTurn({
+    agent, sessionId: "s-1", turnId: "t-2", history: opts.history ?? [],
+    message: "please echo four things", store, emit: (e) => events.push(e),
+    model, summarizer: opts.summarizer,
+  });
+  return { res, calls, steps, events };
+}
+
+// deno-lint-ignore no-explicit-any
+function assertNoOrphanResults(prompt: any[]) {
+  const calls = new Set<string>();
+  for (const m of prompt) {
+    if (m.role === "assistant") for (const p of m.content) if (p.type === "tool-call") calls.add(p.toolCallId);
+    if (m.role === "tool") for (const p of m.content) assert(calls.has(p.toolCallId), `orphan result ${p.toolCallId}`);
+  }
+}
+
+Deno.test("mid-turn compaction: a turn over the threshold gets a compacted prompt on the next step", async () => {
+  const seen: string[] = [];
+  const { res, calls, steps, events } = await compactingTurn({
+    compactAtTokens: 17_000,
+    summarizer: (req) => {
+      seen.push(JSON.stringify(req.messages));
+      return Promise.resolve("SUMMARY: echoed A and B");
+    },
+  });
+  assertEquals(res.text, "done");
+  assertEquals(calls.length, 5);
+  const last = calls[4].prompt;
+  const s = JSON.stringify(last);
+  assert(!s.includes(BIG("A")), "the oldest tool call/output must be gone");
+  assert(s.includes("SUMMARY: echoed A and B"), "the summary must be in the prompt");
+  assert(s.includes("Summary of earlier work in this turn"), "the summary must be labelled as such");
+  assert(s.includes("please echo four things"), "the user message must survive intact");
+  // The latest tool pair is intact: its call and its result.
+  type PromptMsg = { role: string; content: Array<{ toolCallId?: string }> };
+  const has = (role: string) => (m: PromptMsg) => m.role === role && m.content.some((p) => p.toolCallId === "c-4");
+  const lastCall = (last as PromptMsg[]).find(has("assistant"));
+  const lastResult = (last as PromptMsg[]).find(has("tool"));
+  assert(lastCall && lastResult, "the latest tool pair must be intact");
+  assertNoOrphanResults(last);
+  assertEquals(last[0].role, "system", "the system prompt is kept");
+  // The summarizer saw what was compacted away.
+  assert(seen.length >= 1 && seen[0].includes("AAAA"));
+  // A checkpoint step was persisted and an event emitted.
+  const cps = steps.filter((st) => st.kind === "compaction");
+  assert(cps.length >= 1);
+  assertEquals((cps[0].payload as { midTurn: boolean }).midTurn, true);
+  const ev = events.find((e) => e.type === "context.compacted") as { data: { midTurn?: boolean; turnId?: string } } | undefined;
+  assert(ev && ev.data.midTurn === true && ev.data.turnId === "t-2");
+});
+
+Deno.test("mid-turn compaction: below the threshold nothing changes", async () => {
+  let called = false;
+  const { res, calls, steps } = await compactingTurn({
+    compactAtTokens: 1_000_000,
+    summarizer: () => {
+      called = true;
+      return Promise.resolve("never");
+    },
+  });
+  assertEquals(res.text, "done");
+  assertEquals(called, false);
+  const s = JSON.stringify(calls[4].prompt);
+  for (const ch of ["A", "B", "C", "D"]) assert(s.includes(BIG(ch)));
+  assert(!steps.some((st) => st.kind === "compaction"));
+});
+
+Deno.test("mid-turn compaction: a summarizer failure leaves the turn running, uncompacted", async () => {
+  const { res, calls, steps, events } = await compactingTurn({
+    compactAtTokens: 17_000,
+    summarizer: () => Promise.reject(new Error("summarizer 502")),
+  });
+  assertEquals(res.text, "done");
+  assertEquals(calls.length, 5);
+  assert(JSON.stringify(calls[4].prompt).includes(BIG("A")));
+  assert(!steps.some((st) => st.kind === "compaction"));
+  assert(!events.some((e) => e.type === "context.compacted"));
+});
+
+Deno.test("mid-turn compaction: replaying the session afterwards matches what the model saw", async () => {
+  const prior: TurnRow = {
+    seq: 1, message: "earlier question", metadata: null,
+    steps: [
+      { kind: "tool-call", name: "echo", payload: { toolCallId: "h-1", input: { text: "H" } } },
+      { kind: "tool-result", name: "echo", payload: { toolCallId: "h-1", output: { echoed: BIG("H") } } },
+      { kind: "text", name: null, payload: { text: "earlier answer" } },
+    ],
+  };
+  const cfg = DEFAULT_CONTEXT_CONFIG;
+  const history = ensureToolResultsPresent(assembleHistory([prior], cfg));
+  const { calls, steps } = await compactingTurn({
+    compactAtTokens: 17_000,
+    summarizer: () => Promise.resolve("SUMMARY-X"),
+    history,
+  });
+  const current: TurnRow = { seq: 2, message: "please echo four things", metadata: null, steps };
+  const replay = ensureToolResultsPresent(assembleHistory([prior, current], cfg));
+  const s = JSON.stringify(replay);
+  assert(s.includes("SUMMARY-X"), "replay starts from the checkpoint summary");
+  assert(!s.includes(BIG("A")), "summarized steps are not replayed");
+  assert(!s.includes(BIG("H")), "summarized history is not replayed");
+  assert(s.includes(BIG("D")), "kept steps replay");
+  assert(s.includes("done"), "the turn's final text replays");
+  assert(!s.includes(SYNTHETIC_RESULT_TEXT), "no call left without its result");
+  const users = (c: string) => replay.filter((m) => m.role === "user" && m.content === c).length;
+  assertEquals(users("please echo four things"), 1);
+  assertEquals(users("earlier question"), 1);
+  // Every tool call the model saw on its final step is in the replay — the
+  // next turn continues from the same context the turn ended with.
+  for (const m of calls[4].prompt) {
+    if (m.role !== "assistant") continue;
+    for (const p of m.content) if (p.type === "tool-call") assert(s.includes(`"${p.toolCallId}"`), `${p.toolCallId} missing`);
+  }
+  // And nothing summarized away reappears.
+  assert(!s.includes(`"c-1"`));
 });

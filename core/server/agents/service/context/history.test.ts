@@ -280,3 +280,61 @@ Deno.test("a failed tool call replays as an error result, not as an interrupted 
   assert(!JSON.stringify(msgs).includes(SYNTHETIC_RESULT_TEXT));
   assertEquals(await runModel([...msgs, { role: "user", content: "try again" }]), "ok");
 });
+
+// --- mid-turn checkpoints (midturn.ts) ----------------------------------------
+
+const call = (id: string) => ({ kind: "tool-call", name: "Read", payload: { toolCallId: id, input: { id } } });
+const res = (id: string) => ({ kind: "tool-result", name: "Read", payload: { toolCallId: id, output: `out-${id}` } });
+const midCheckpoint = (prefix: ModelMessage[], summarizedToolCallIds: string[]) => ({
+  kind: "compaction", name: null,
+  payload: { midTurn: true, summary: "S", prefix, summarizedToolCallIds, tokensBefore: 10, tokensAfter: 5 },
+});
+
+Deno.test("a mid-turn checkpoint replays its prefix then the turn's unsummarized steps", () => {
+  const prefix: ModelMessage[] = [
+    { role: "user", content: "first" },
+    { role: "user", content: "second" },
+    { role: "user", content: "[Summary of earlier work in this turn] S" },
+  ];
+  const turns: TurnRow[] = [
+    turn("first", [call("h1"), res("h1"), { kind: "text", name: null, payload: { text: "done 1" } }]),
+    turn("second", [
+      call("a"), res("a"), call("b"), res("b"),
+      midCheckpoint(prefix, ["h1", "a"]),
+      call("c"), res("c"),
+      { kind: "text", name: null, payload: { text: "done 2" } },
+    ]),
+    turn("third", [{ kind: "text", name: null, payload: { text: "done 3" } }]),
+  ];
+  const msgs = ensureToolResultsPresent(assembleHistory(turns, DEFAULT_CONTEXT_CONFIG));
+  const s = JSON.stringify(msgs);
+  assertEquals(msgs.slice(0, 3), prefix);
+  for (const gone of ["out-h1", "out-a", "done 1"]) assert(!s.includes(gone), `${gone} should be summarized away`);
+  for (const kept of ["out-b", "out-c", "done 2", "done 3"]) assert(s.includes(kept), `${kept} should replay`);
+  // The checkpoint turn's own user message is not repeated.
+  assertEquals(msgs.filter((m) => m.role === "user" && m.content === "second").length, 1);
+  assertEquals(msgs.filter((m) => m.role === "user" && m.content === "third").length, 1);
+  assert(!s.includes(SYNTHETIC_RESULT_TEXT), "no tool call may be left without its result");
+});
+
+Deno.test("a summarized step's result persisted after the checkpoint is still filtered out", () => {
+  const turns: TurnRow[] = [turn("go", [
+    call("a"),
+    midCheckpoint([{ role: "user", content: "go" }], ["a"]),
+    res("a"),
+    call("b"), res("b"),
+  ])];
+  const msgs = ensureToolResultsPresent(assembleHistory(turns, DEFAULT_CONTEXT_CONFIG));
+  assert(!JSON.stringify(msgs).includes("out-a"));
+  assertEquals(msgs.filter((m) => m.role === "tool").length, 1);
+});
+
+Deno.test("a later pre-turn checkpoint supersedes a mid-turn one", () => {
+  const turns: TurnRow[] = [
+    turn("one", [call("a"), res("a"), midCheckpoint([{ role: "user", content: "one" }], ["a"]),
+      { kind: "compaction", name: null, payload: { summary: "WHOLE" } }]),
+    turn("two", []),
+  ];
+  const msgs = assembleHistory(turns, DEFAULT_CONTEXT_CONFIG);
+  assertEquals(msgs, [{ role: "user", content: SUMMARY_PREFIX + "WHOLE" }, { role: "user", content: "two" }]);
+});

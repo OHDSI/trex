@@ -776,9 +776,9 @@ function startTurn(
       requeueOrigin = wokenByChildId ?? queued.find((q) => q.originChildSessionId)?.originChildSessionId ?? undefined;
 
       // Pre-turn compaction (task 12; see compact.ts's maybeCompact for the
-      // full rationale). Deliberately PRE-turn only — never mid-stream, since a
-      // mid-turn summary would have to be injected above the last user message
-      // or the model misreads it. Cheap no-op on the common case: an empty or
+      // full rationale). Compaction inside a running turn is separate — see
+      // context/midturn.ts, wired into runner.ts's prepareStep — and leaves a
+      // mid-turn checkpoint that history.ts replays from. Cheap no-op on the common case: an empty or
       // comfortably-under-budget session short-circuits inside maybeCompact
       // without ever calling a model.
       // Resolved BEFORE the compaction block, not at the run call below,

@@ -3,10 +3,10 @@
 // prompts.ts for why SUMMARIZATION_PROMPT/SUMMARY_PREFIX live outside this
 // file (avoiding a circular import with history.ts) — import them from there
 // directly; this module deliberately re-exports neither.
-import { assembleHistory, type ModelMessage, type TurnRow } from "./history.ts";
+import { assembleHistory, isMidTurnCheckpoint, type ModelMessage, type TurnRow } from "./history.ts";
 import { type ContextConfig, estimateTokens, resolveContextWindow, shouldCompact } from "./budget.ts";
 import { capHookOutput } from "./hook-output.ts";
-import { SUMMARIZATION_PROMPT } from "./prompts.ts";
+import { MID_TURN_SUMMARY_PREFIX, SUMMARIZATION_PROMPT, SUMMARY_PREFIX } from "./prompts.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./truncate.ts";
 import type { AgentEvent } from "../events.ts";
 import type { AgentConfig, HookCtx } from "../../eve-shim/types.ts";
@@ -26,21 +26,46 @@ import type { AgentConfig, HookCtx } from "../../eve-shim/types.ts";
  * toolCallId or a structured input envelope, only for what was called and
  * what came back.
  */
-export function flattenForSummary(msgs: ModelMessage[]): string {
+export function flattenForSummary(
+  // deno-lint-ignore no-explicit-any
+  msgs: ModelMessage[] | readonly any[],
+  // Mid-turn compaction (midturn.ts) summarizes live ai messages whose tool
+  // outputs have not been through history.ts's tier caps; this bounds each one
+  // so the summarizer's own request fits.
+  opts: { maxOutputChars?: number } = {},
+): string {
   const lines: string[] = [];
-  for (const m of msgs) {
+  // Tolerant of both history.ts's shape and the ai SDK's live one (string or
+  // part-array content, reasoning parts): anything unrecognised is skipped.
+  // deno-lint-ignore no-explicit-any
+  const text = (c: any): string =>
+    typeof c === "string"
+      ? c
+      : Array.isArray(c)
+      // deno-lint-ignore no-explicit-any
+      ? c.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n")
+      : "";
+  // deno-lint-ignore no-explicit-any
+  for (const m of msgs as any[]) {
     if (m.role === "user") {
-      lines.push(`User: ${m.content}`);
+      const t = text(m.content);
+      lines.push(t.startsWith(SUMMARY_PREFIX) || t.startsWith(MID_TURN_SUMMARY_PREFIX) ? `Earlier summary: ${t}` : `User: ${t}`);
       continue;
     }
     if (m.role === "assistant") {
-      for (const p of m.content) {
+      if (typeof m.content === "string") {
+        if (m.content) lines.push(`Assistant: ${m.content}`);
+        continue;
+      }
+      for (const p of m.content ?? []) {
         if (p.type === "text") lines.push(`Assistant: ${p.text}`);
-        else lines.push(`Assistant called ${p.toolName}(${JSON.stringify(p.input ?? {})})`);
+        else if (p.type === "tool-call") lines.push(`Assistant called ${p.toolName}(${JSON.stringify(p.input ?? {})})`);
       }
       continue;
     }
-    for (const p of m.content) {
+    if (m.role !== "tool") continue;
+    for (const p of m.content ?? []) {
+      if (p.type !== "tool-result") continue;
       // history.ts tags every replayed output as ai@6's ToolResultOutput
       // ({type,value}); unwrap it so the summarizer reads the tool's actual
       // output rather than the envelope around it. A bare value (a
@@ -49,7 +74,8 @@ export function flattenForSummary(msgs: ModelMessage[]): string {
         ? (p.output as { value: unknown }).value
         : p.output;
       const output = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
-      lines.push(`Result of ${p.toolName}: ${output}`);
+      const capped = opts.maxOutputChars !== undefined ? truncateMiddle(output, opts.maxOutputChars) : output;
+      lines.push(`Result of ${p.toolName}: ${capped}`);
     }
   }
   return lines.join("\n");
@@ -85,7 +111,7 @@ export type CompactOutcome =
 // runner.ts's onTurnEnd posture: a hookCtx-less config is a caller wiring
 // bug, not a hook failure, so it warns rather than throwing or silently
 // skipping.
-async function runOnCompact(
+export async function runOnCompact(
   onCompact: AgentConfig["onCompact"] | undefined,
   hookCtx: HookCtx | undefined,
   phase: "pre" | "post",
@@ -105,11 +131,10 @@ async function runOnCompact(
   }
 }
 
-// Pre-turn only (see the design note in task-12-brief.md): this is called
-// once, before a turn starts, never mid-stream. A mid-turn summary would
-// have to be injected above the last user message or the model misreads it —
-// deliberately deferred. A turn that exhausts the window mid-stream fails
-// with a clear error; the NEXT turn is what compacts.
+// Pre-turn: called once, before a turn starts. Compaction WITHIN a running
+// turn is midturn.ts's job (runner.ts wires it into prepareStep); it leaves a
+// `midTurn` checkpoint on the turn, which this function must compact past —
+// see the cutoff below.
 export async function maybeCompact(opts: {
   turns: TurnRow[];
   msgs: ModelMessage[];
@@ -169,7 +194,16 @@ export async function maybeCompact(opts: {
   // mid-stream just fails — see the module comment). So compact at least the
   // single oldest turn rather than doing nothing.
   const keep = config.verbatimTurnsAfterCompaction;
-  const cutoff = Math.max(1, turns.length - keep);
+  // A mid-turn checkpoint is a replay START point (history.ts): every turn
+  // before the one carrying it is already folded into its prefix. A boundary
+  // placed earlier than that turn would be superseded by the mid-turn
+  // checkpoint on replay, so the summary would shorten nothing and every
+  // following turn would compact again. Compact through that turn instead.
+  let lastMidTurn = -1;
+  for (const [i, t] of turns.entries()) {
+    if (t.steps.some((s) => s.kind === "compaction" && isMidTurnCheckpoint(s.payload))) lastMidTurn = i;
+  }
+  const cutoff = Math.max(1, turns.length - keep, lastMidTurn + 1);
   const replacedTurnSeqTo = turns[cutoff - 1].seq;
   const hookInfo = { messageCount: msgs.length, tokenEstimate: inputTokens };
   // pre runs before the summary input is assembled (both the summary and

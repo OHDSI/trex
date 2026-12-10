@@ -46,30 +46,56 @@ export type ModelMessage =
   | { role: "assistant"; content: AssistantPart[] }
   | { role: "tool"; content: ToolResultPart[] };
 
+/** A "compaction" step written by midturn.ts while its turn was still running. */
+export function isMidTurnCheckpoint(payload: unknown): boolean {
+  return (payload as { midTurn?: unknown } | null)?.midTurn === true;
+}
+
 export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelMessage[] {
   const msgs: ModelMessage[] = [];
 
-  // Resume from the newest compaction checkpoint, if one exists: everything
-  // up to and including the turn that carries the "compaction" step was
-  // folded into that step's summary by compact.ts's maybeCompact and is
-  // never replayed again. Only the LATEST checkpoint matters — an earlier
-  // one is itself inside the range this one already replaced.
+  // Resume from the newest compaction checkpoint, if one exists. Only the
+  // LATEST checkpoint matters — an earlier one is itself inside the range
+  // this one already replaced. Steps are in seq order, so a turn carrying
+  // both kinds resolves to whichever was written last.
+  //
+  // Pre-turn (compact.ts's maybeCompact): everything up to and including the
+  // turn that carries the step was folded into its summary and is never
+  // replayed again.
+  //
+  // Mid-turn (midturn.ts): the checkpoint's turn is still replayed, but from
+  // the checkpoint's `prefix` — the kept user messages, the summary, and any
+  // kept message that came from before the turn — followed by the turn's own
+  // steps minus the ones the summary replaced (`summarizedToolCallIds`). That
+  // is exactly what the model saw for the rest of the turn. Filtering by id,
+  // not by position, matters: a summarized step's tool-result can be persisted
+  // AFTER the checkpoint (the stream consumer lags the SDK's step loop).
   let scopeStart = 0;
   let summary: string | null = null;
+  let midTurn: { prefix: ModelMessage[]; summarized: Set<string> } | null = null;
   for (const [i, t] of turns.entries()) {
-    const step = t.steps.find((s) => s.kind === "compaction");
-    if (!step) continue;
-    // Only `summary` is read. The payload also carries replacedTurnSeqTo /
-    // replacedTurnSeqFrom / tokensBefore / tokensAfter (see handler.ts's
-    // persist), but resumption here is by ARRAY POSITION — the checkpoint
-    // step hangs off the last replaced turn, so `i + 1` is the resume point —
-    // and naming a field this function never consults implied otherwise.
-    const p = step.payload as { summary?: string };
-    summary = p.summary ?? null;
-    scopeStart = i + 1;
+    for (const step of t.steps) {
+      if (step.kind !== "compaction") continue;
+      // Pre-turn: only `summary` is read. The payload also carries
+      // replacedTurnSeqTo / replacedTurnSeqFrom / tokensBefore / tokensAfter
+      // (see handler.ts's persist), but resumption here is by ARRAY POSITION —
+      // the checkpoint step hangs off the last replaced turn, so `i + 1` is
+      // the resume point.
+      const p = step.payload as { summary?: string; prefix?: ModelMessage[]; summarizedToolCallIds?: string[] };
+      if (isMidTurnCheckpoint(p)) {
+        midTurn = { prefix: p.prefix ?? [], summarized: new Set(p.summarizedToolCallIds ?? []) };
+        summary = null;
+        scopeStart = i;
+      } else {
+        midTurn = null;
+        summary = p.summary ?? null;
+        scopeStart = i + 1;
+      }
+    }
   }
   const scoped = turns.slice(scopeStart);
-  if (summary) msgs.push({ role: "user", content: SUMMARY_PREFIX + summary });
+  if (midTurn) msgs.push(...midTurn.prefix);
+  else if (summary) msgs.push({ role: "user", content: SUMMARY_PREFIX + summary });
 
   // Last `freshTurns` turns (inclusive, counting back from the most recent)
   // keep near-full tool output; everything older is squeezed hard — recent
@@ -77,9 +103,18 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
   // within the post-checkpoint scope, not the raw turn list.
   const freshFrom = Math.max(0, scoped.length - config.freshTurns);
   for (const [turnIndex, t] of scoped.entries()) {
-    msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
+    // The mid-turn checkpoint's own turn: its user message is in the prefix
+    // (or was deliberately truncated/dropped there), and its summarized steps
+    // are in the summary.
+    const summarized = midTurn && turnIndex === 0 ? midTurn.summarized : null;
+    if (!summarized) {
+      msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
+    }
     for (const s of t.steps) {
       const p = (s.payload ?? {}) as Record<string, unknown>;
+      if (summarized && (s.kind === "tool-call" || s.kind === "tool-result") && summarized.has(String(p.toolCallId))) {
+        continue;
+      }
       if (s.kind === "text" && typeof p.text === "string") {
         msgs.push({ role: "assistant", content: [{ type: "text", text: p.text }] });
       } else if (s.kind === "tool-call") {

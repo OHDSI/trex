@@ -147,7 +147,10 @@ export type AgentEvent =
   // message.queued/turn.reaped above.
   | {
     type: "context.compacted";
-    data: { via: "summary" | "drop"; replacedTurnSeqTo: number; warning?: string };
+    // `midTurn` marks a compaction INSIDE a running turn (context/midturn.ts):
+    // it carries that turn's id, and replacedTurnSeqTo is -1 because no whole
+    // turn was replaced.
+    data: { via: "summary" | "drop"; replacedTurnSeqTo: number; warning?: string; midTurn?: boolean; turnId?: string };
   }
   // Trex extension (not part of eve's documented vocabulary): a model call
   // was refused with a 429/5xx/connection error and will be retried after

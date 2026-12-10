@@ -254,7 +254,7 @@ export function buildReviewInput(opts: {
         entries.push({ trusted: false, text: `tool ${s.name} result: ${cap(oneLine(p.output), TOOL_ENTRY_CHARS)}` });
       } else if (s.kind === "compaction" && typeof p.summary === "string") {
         // A generated summary is not user authorization.
-        entries.push({ trusted: false, text: `assistant (summary of earlier turns): ${cap(oneLine(p.summary), MESSAGE_ENTRY_CHARS)}` });
+        entries.push({ trusted: false, text: `assistant (summary of earlier work): ${cap(oneLine(p.summary), MESSAGE_ENTRY_CHARS)}` });
       }
       // Reasoning and every other step kind are left out.
     }
