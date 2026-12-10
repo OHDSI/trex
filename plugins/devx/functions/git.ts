@@ -18,13 +18,31 @@ interface GitCommit {
 
 const BRANCH_NAME_REGEX = /^[a-zA-Z0-9/_.-]+$/;
 
-function validateBranchName(name: string): void {
+/**
+ * `git check-ref-format --branch` rules over a conservative charset (which
+ * already excludes space, control chars, ~ ^ : ? * [ \ and '@{'), plus no
+ * leading '-' so a name can never be read as an option. Mirrors devx-ext's
+ * validate_branch_name.
+ */
+export function validateBranchName(name: string): void {
   if (!BRANCH_NAME_REGEX.test(name)) {
     throw new Error(`Invalid branch name: "${name}"`);
   }
-  if (name.includes("..") || name === "HEAD" || name.endsWith(".lock")) {
+  if (
+    name === "HEAD" || name === "@" || name.startsWith("-") || name.includes("..") || name.endsWith(".") ||
+    name.split("/").some((c) => c === "" || c.startsWith(".") || c.endsWith(".lock"))
+  ) {
     throw new Error(`Invalid branch name: "${name}"`);
   }
+}
+
+/** Query for GitPush: the named local branch, or the current one (HEAD). */
+export function pushSql(wsPath: string, remoteUrl: string, branch?: string): string {
+  if (!branch) {
+    return `SELECT * FROM trex_devx_git_push('${escapeSql(wsPath)}', '${escapeSql(remoteUrl)}')`;
+  }
+  validateBranchName(branch);
+  return `SELECT * FROM trex_devx_git_push_branch('${escapeSql(wsPath)}', '${escapeSql(remoteUrl)}', '${escapeSql(branch)}')`;
 }
 
 class GitOps {
@@ -117,8 +135,8 @@ class GitOps {
     return result.message;
   }
 
-  async push(wsPath: string, remoteUrl: string, _branch?: string): Promise<string> {
-    const json = await duckdb(`SELECT * FROM trex_devx_git_push('${escapeSql(wsPath)}', '${escapeSql(remoteUrl)}')`);
+  async push(wsPath: string, remoteUrl: string, branch?: string): Promise<string> {
+    const json = await duckdb(pushSql(wsPath, remoteUrl, branch));
     const result = JSON.parse(json);
     return result.message;
   }

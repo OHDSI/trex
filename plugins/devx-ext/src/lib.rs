@@ -241,6 +241,7 @@ define_vtab_2param!(DevxGitBranchCreateVTab, GitBranchCreateBind, GitBranchCreat
 define_vtab_2param!(DevxGitBranchSwitchVTab, GitBranchSwitchBind, GitBranchSwitchInit, git::git_branch_switch);
 define_vtab_2param!(DevxGitRevertVTab, GitRevertBind, GitRevertInit, git::git_revert);
 define_vtab_2param!(DevxGitPushVTab, GitPushBind, GitPushInit, git::git_push);
+define_vtab_3param!(DevxGitPushBranchVTab, GitPushBranchBind, GitPushBranchInit, git::git_push_branch);
 define_vtab_2param!(DevxGitPullVTab, GitPullBind, GitPullInit, git::git_pull);
 define_vtab_2param!(DevxGitSetRemoteVTab, GitSetRemoteBind, GitSetRemoteInit, git::git_set_remote);
 
@@ -343,6 +344,7 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
     con.register_table_function::<DevxGitBranchSwitchVTab>("trex_devx_git_branch_switch")?;
     con.register_table_function::<DevxGitRevertVTab>("trex_devx_git_revert")?;
     con.register_table_function::<DevxGitPushVTab>("trex_devx_git_push")?;
+    con.register_table_function::<DevxGitPushBranchVTab>("trex_devx_git_push_branch")?;
     con.register_table_function::<DevxGitPullVTab>("trex_devx_git_pull")?;
     con.register_table_function::<DevxGitSetRemoteVTab>("trex_devx_git_set_remote")?;
     con.register_table_function::<DevxNpmInstallVTab>("trex_devx_npm_install")?;
