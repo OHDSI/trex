@@ -92,6 +92,17 @@ export async function denyApprovalsForTurns(turnIds: string[], query: QueryFn): 
 // rejection.
 export const RUNNING_TURN_INDEX = "idx_agents_turns_one_running_per_session";
 
+export type ApprovalMode = "ask" | "auto";
+
+export interface AutoReviewRow {
+  request_id: string;
+  tool: string;
+  input: unknown;
+  decision: "approve" | "deny";
+  review: { risk?: string; authorization?: string; rationale?: string } | null;
+  created_at: string | Date;
+}
+
 export function createStore(query: QueryFn) {
   return {
     async createSession(
@@ -100,11 +111,12 @@ export function createStore(query: QueryFn) {
       createdBy?: string,
       unattended?: boolean,
       approverReachable?: boolean,
+      approvalMode?: ApprovalMode,
     ): Promise<string> {
       const r = await query(
-        `INSERT INTO agents.sessions (plugin, agent, created_by, unattended, approver_reachable)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-        [plugin, agent, createdBy ?? null, unattended === true, approverReachable === true],
+        `INSERT INTO agents.sessions (plugin, agent, created_by, unattended, approver_reachable, approval_mode)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [plugin, agent, createdBy ?? null, unattended === true, approverReachable === true, approvalMode === "auto" ? "auto" : "ask"],
       );
       return r.rows[0].id;
     },
@@ -665,6 +677,74 @@ export function createStore(query: QueryFn) {
       return r.rows[0]?.approver_reachable === true;
     },
 
+    // Auto mode (service/auto-review.ts): whether a gate that would wait for a
+    // human is first put to the reviewer. A missing session reads 'ask'.
+    async getApprovalMode(sessionId: string): Promise<ApprovalMode> {
+      const r = await query(`SELECT approval_mode FROM agents.sessions WHERE id = $1`, [sessionId]);
+      return r.rows[0]?.approval_mode === "auto" ? "auto" : "ask";
+    },
+
+    async setApprovalMode(sessionId: string, mode: ApprovalMode): Promise<void> {
+      await query(`UPDATE agents.sessions SET approval_mode = $2 WHERE id = $1`, [sessionId, mode]);
+    },
+
+    // A gate the reviewer decided without asking: written already decided, so
+    // it never shows as pending, and kept for the audit trail.
+    async recordAutoReview(
+      sessionId: string,
+      turnId: string,
+      tool: string,
+      input: unknown,
+      scopeKey: string,
+      decision: "approve" | "deny",
+      review: unknown,
+    ): Promise<string> {
+      const r = await query(
+        `INSERT INTO agents.approvals (session_id, turn_id, tool, input, scope_key, decision, decided_at, decided_by, review)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), 'auto-review', $7) RETURNING request_id`,
+        [sessionId, turnId, tool, input == null ? null : JSON.stringify(input), scopeKey, decision, JSON.stringify(review)],
+      );
+      return r.rows[0].request_id;
+    },
+
+    // The reviewer's denials within one turn: in total, and since the last
+    // approved action (by the reviewer or a human). auto-review.ts hands the
+    // turn's remaining gates to a human once either passes its limit.
+    async autoReviewDenials(sessionId: string, turnId: string): Promise<{ consecutive: number; total: number }> {
+      const r = await query(
+        `SELECT
+           COUNT(*) FILTER (WHERE decided_by = 'auto-review' AND decision = 'deny') AS total,
+           COUNT(*) FILTER (WHERE decided_by = 'auto-review' AND decision = 'deny'
+             AND created_at > COALESCE(
+               (SELECT MAX(created_at) FROM agents.approvals
+                 WHERE session_id = $1 AND turn_id = $2 AND decision = 'approve'),
+               '-infinity'::timestamptz)) AS consecutive
+         FROM agents.approvals WHERE session_id = $1 AND turn_id = $2`,
+        [sessionId, turnId],
+      );
+      const row = r.rows[0];
+      return { consecutive: Number(row?.consecutive ?? 0), total: Number(row?.total ?? 0) };
+    },
+
+    // The reviewer's decisions, newest last: for the reviewer's own context
+    // (`limit`) and for a relay that reports what was decided since it last
+    // looked (`since`).
+    async listAutoReviews(
+      sessionId: string,
+      opts: { since?: string; limit?: number } = {},
+    ): Promise<AutoReviewRow[]> {
+      const r = await query(
+        `SELECT * FROM (
+           SELECT request_id, tool, input, decision, review, created_at FROM agents.approvals
+            WHERE session_id = $1 AND decided_by = 'auto-review'
+              AND ($2::timestamptz IS NULL OR created_at > $2::timestamptz)
+            ORDER BY created_at DESC LIMIT $3) recent
+         ORDER BY created_at`,
+        [sessionId, opts.since ?? null, opts.limit ?? 100],
+      );
+      return r.rows as AutoReviewRow[];
+    },
+
     async isChannelBound(sessionId: string): Promise<boolean> {
       const r = await query(`SELECT 1 FROM agents.channel_sessions WHERE session_id = $1 LIMIT 1`, [sessionId]);
       return r.rows.length > 0;
@@ -680,11 +760,12 @@ export function createStore(query: QueryFn) {
       nickname: string;
       detached: boolean;
       unattended?: boolean;
+      approvalMode?: ApprovalMode;
     }): Promise<string> {
       const r = await query(
         `INSERT INTO agents.sessions
-           (plugin, agent, created_by, parent_session_id, parent_turn_id, subagent, nickname, detached, unattended)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+           (plugin, agent, created_by, parent_session_id, parent_turn_id, subagent, nickname, detached, unattended, approval_mode)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
         [
           opts.plugin,
           opts.agent,
@@ -695,6 +776,7 @@ export function createStore(query: QueryFn) {
           opts.nickname,
           opts.detached,
           opts.unattended === true,
+          opts.approvalMode === "auto" ? "auto" : "ask",
         ],
       );
       return r.rows[0].id as string;

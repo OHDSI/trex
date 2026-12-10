@@ -116,6 +116,7 @@ export interface SpawnStore {
     nickname: string;
     detached: boolean;
     unattended?: boolean;
+    approvalMode?: "ask" | "auto";
   }): Promise<string>;
   // A child of an unattended parent has no human approver either, so the flag
   // is inherited from durable state rather than threaded down from spawn time.
@@ -123,6 +124,8 @@ export interface SpawnStore {
   // unattended-ness comes from the binding (handler.ts resolves the same pair).
   isUnattended(sessionId: string): Promise<boolean>;
   isChannelBound(sessionId: string): Promise<boolean>;
+  // A child of an auto-mode parent is reviewed the same way (auto-review.ts).
+  getApprovalMode?(sessionId: string): Promise<"ask" | "auto">;
   getHistory(sessionId: string): Promise<TurnRow[]>;
   getChild(agentId: string, parentSessionId: string): Promise<ChildAgent | null>;
   failTurnsForSession(sessionId: string, error: string): Promise<number>;
@@ -242,6 +245,7 @@ export function createSpawnCapabilities(deps: SpawnDeps): SpawnCapabilities {
         detached,
         unattended: (await store.isUnattended(parentSessionId)) ||
           (await store.isChannelBound(parentSessionId)),
+        approvalMode: (await store.getApprovalMode?.(parentSessionId)) ?? "ask",
       });
 
       await deps.startChildTurn({

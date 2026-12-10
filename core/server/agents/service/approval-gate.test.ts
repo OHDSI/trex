@@ -164,3 +164,63 @@ Deno.test("consent keys: a key with nothing to coarsen issues no second query", 
   await runApprovalGate({ ...base(store, events), approvalTimeoutMs: 20 });
   assertEquals(store.lookups, ["/w+bash:ls"]);
 });
+
+// Auto mode: the reviewer decides before any human is asked.
+function reviewerFor(answer: string, opts: { parent?: string | null } = {}) {
+  const recorded: Array<{ tool: string; decision: string; review: unknown }> = [];
+  return {
+    recorded,
+    reviewer: {
+      generate: () => Promise.resolve(answer),
+      store: {
+        getHistory: () => Promise.resolve([{ message: "clean the build output", metadata: null, steps: [] }]),
+        autoReviewDenials: () => Promise.resolve({ consecutive: 0, total: 0 }),
+        listAutoReviews: () => Promise.resolve([]),
+        getSession: () => Promise.resolve({ parent_session_id: opts.parent ?? null }),
+        recordAutoReview: (_s: string, _t: string, tool: string, _i: unknown, _k: string, decision: string, review: unknown) => {
+          recorded.push({ tool, decision, review });
+          return Promise.resolve("ar-1");
+        },
+      },
+    },
+  };
+}
+
+Deno.test("approval gate (auto): a reviewer allow runs the call without asking anyone, and is recorded", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(await runApprovalGate({ ...base(store, events), approvalMode: "auto", reviewer }), null);
+  assertEquals(store.created.length, 0);
+  assertEquals(events.length, 0);
+  assertEquals(recorded.map((r) => r.decision), ["approve"]);
+});
+
+Deno.test("approval gate (auto): a reviewer deny refuses the call with the reason, and is recorded", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor('{"outcome":"deny","risk_level":"high","rationale":"wipes the workspace"}');
+  const result = await runApprovalGate({ ...base(store, events), approvalMode: "auto", reviewer });
+  assertEquals(result?.error.includes("wipes the workspace"), true);
+  assertEquals(store.created.length, 0);
+  assertEquals(recorded.map((r) => r.decision), ["deny"]);
+});
+
+Deno.test("approval gate (auto): when the reviewer cannot decide, the human gate opens as usual", async () => {
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor("not json");
+  assertEquals(await runApprovalGate({ ...base(store, events), approvalMode: "auto", reviewer }), null);
+  assertEquals(store.created.length, 1);
+  assertEquals(events[0].type, "input.requested");
+  assertEquals(recorded.length, 0);
+});
+
+Deno.test("approval gate (ask mode): the reviewer is never consulted", async () => {
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(await runApprovalGate({ ...base(store, events), approvalMode: "ask", reviewer }), null);
+  assertEquals(store.created.length, 1);
+  assertEquals(recorded.length, 0);
+});

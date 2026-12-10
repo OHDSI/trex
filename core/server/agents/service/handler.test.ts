@@ -74,6 +74,7 @@ function inMemoryDb() {
     consecutive_wakes?: number;
     unattended?: boolean;
     approverReachable?: boolean;
+    approvalMode?: string;
     createdAt: Date;
   }>();
   const turns: Array<
@@ -178,6 +179,7 @@ function inMemoryDb() {
         created_by: (params[2] as string | null) ?? null,
         unattended: params[3] === true,
         approverReachable: params[4] === true,
+        approvalMode: (params[5] as string | undefined) ?? "ask",
         createdAt: new Date(),
       });
       return Promise.resolve({ rows: [{ id }] });
@@ -209,6 +211,15 @@ function inMemoryDb() {
     if (sql.includes("SELECT approver_reachable FROM agents.sessions")) {
       const s2 = sessions.get(params[0] as string);
       return Promise.resolve({ rows: s2 ? [{ approver_reachable: s2.approverReachable === true }] : [] });
+    }
+    if (sql.includes("SELECT approval_mode FROM agents.sessions")) {
+      const s3 = sessions.get(params[0] as string);
+      return Promise.resolve({ rows: s3 ? [{ approval_mode: s3.approvalMode ?? "ask" }] : [] });
+    }
+    if (sql.includes("UPDATE agents.sessions SET approval_mode")) {
+      const s3 = sessions.get(params[0] as string);
+      if (s3) s3.approvalMode = params[1] as string;
+      return Promise.resolve({ rows: [] });
     }
     if (sql.includes("SELECT unattended FROM agents.sessions")) {
       const s = sessions.get(params[0] as string);
@@ -2689,7 +2700,7 @@ Deno.test("x-user-id header populates created_by on session creation (POST /eve/
   }));
   const insert = db.calls.find((c) => c.sql.includes("INSERT INTO agents.sessions"));
   assert(insert, "expected an agents.sessions insert");
-  assertEquals(insert!.params, ["toy-agent", "toy", "user-42", false, false]);
+  assertEquals(insert!.params, ["toy-agent", "toy", "user-42", false, false, "ask"]);
 });
 
 Deno.test("created_by is null when x-user-id header is absent (POST /eve/v1/session)", async () => {
@@ -2700,7 +2711,7 @@ Deno.test("created_by is null when x-user-id header is absent (POST /eve/v1/sess
   }));
   const insert = db.calls.find((c) => c.sql.includes("INSERT INTO agents.sessions"));
   assert(insert, "expected an agents.sessions insert");
-  assertEquals(insert!.params, ["toy-agent", "toy", null, false, false]);
+  assertEquals(insert!.params, ["toy-agent", "toy", null, false, false, "ask"]);
 });
 
 Deno.test("x-user-id header populates created_by on the /chat endpoint's session", async () => {
@@ -2716,7 +2727,7 @@ Deno.test("x-user-id header populates created_by on the /chat endpoint's session
   await res.text();
   const insert = db.calls.find((c) => c.sql.includes("INSERT INTO agents.sessions"));
   assert(insert, "expected an agents.sessions insert");
-  assertEquals(insert!.params, ["toy-agent", "toy", "user-7", false, false]);
+  assertEquals(insert!.params, ["toy-agent", "toy", "user-7", false, false, "ask"]);
 });
 
 Deno.test("GET /stream (live tail) delivers events published after replay completes", async () => {
@@ -5688,4 +5699,84 @@ Deno.test("GET /stream does not resend a turn that finished before the grace win
     { ms: 1_500 },
   );
   assertEquals(types, []);
+});
+
+// Auto mode (V15): set at creation with a strict "auto", switchable later by
+// the session owner only, and read back once per turn like approverReachable.
+Deno.test("POST /eve/v1/session persists approvalMode 'auto' only for the exact string", async () => {
+  for (
+    const [body, expected] of [
+      [{ approvalMode: "auto" }, "auto"],
+      [{ approvalMode: "AUTO" }, "ask"],
+      [{ approvalMode: true }, "ask"],
+      [{}, "ask"],
+    ] as Array<[Record<string, unknown>, string]>
+  ) {
+    const { handler, db } = await makeHandler();
+    const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    assertEquals(res.status, 200);
+    assertEquals([...db.sessions.values()][0].approvalMode, expected, `body ${JSON.stringify(body)}`);
+  }
+});
+
+Deno.test("POST /eve/v1/session/:id switches approvalMode for the owner, and refuses anyone else", async () => {
+  const { handler, db } = await makeHandler();
+  const create = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-user-id": "owner" },
+    body: JSON.stringify({}),
+  }));
+  const sid = create.headers.get("x-eve-session-id")!;
+  const other = await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-user-id": "intruder" },
+    body: JSON.stringify({ approvalMode: "auto" }),
+  }));
+  assertEquals(other.status, 403);
+  assertEquals(db.sessions.get(sid)!.approvalMode, "ask");
+  const own = await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-user-id": "owner" },
+    body: JSON.stringify({ approvalMode: "auto" }),
+  }));
+  assertEquals(own.status, 202);
+  await own.json();
+  assertEquals(db.sessions.get(sid)!.approvalMode, "auto");
+});
+
+Deno.test("a turn reads approvalMode back off the session", async () => {
+  const { handler, db } = await makeHandler();
+  const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi", approvalMode: "auto" }),
+  }));
+  await res.json();
+  await until(() => settled(db));
+  assert(db.calls.find((c) => c.sql.includes("SELECT approval_mode FROM agents.sessions")));
+});
+
+Deno.test("GET /eve/v1/session/:id/auto-reviews is owner-only and validates since", async () => {
+  const { handler } = await makeHandler();
+  const create = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-user-id": "owner" },
+    body: JSON.stringify({}),
+  }));
+  const sid = create.headers.get("x-eve-session-id")!;
+  const own = await handler(new Request(`${BASE}/eve/v1/session/${sid}/auto-reviews`, { headers: { "x-user-id": "owner" } }));
+  assertEquals(own.status, 200);
+  assertEquals((await own.json()).reviews, []);
+  const other = await handler(new Request(`${BASE}/eve/v1/session/${sid}/auto-reviews`, { headers: { "x-user-id": "x" } }));
+  assertEquals(other.status, 403);
+  await other.body?.cancel();
+  const bad = await handler(
+    new Request(`${BASE}/eve/v1/session/${sid}/auto-reviews?since=yesterday`, { headers: { "x-user-id": "owner" } }),
+  );
+  assertEquals(bad.status, 400);
+  await bad.body?.cancel();
 });

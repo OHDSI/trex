@@ -7,7 +7,8 @@
 // than a second copy that can drift on what "gated" means.
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
-import { DEFAULT_ESCALATE_LIST, type EscalateList, resolveApproval } from "./approval-policy.ts";
+import { DEFAULT_ESCALATE_LIST, type EscalateList, matchEscalate, resolveApproval } from "./approval-policy.ts";
+import { autoReview, type AutoReviewStore, type GenerateFn, rootUserMessages } from "./auto-review.ts";
 import { coarseScopeKey } from "./scope-key.ts";
 
 // Exported for tests. An explicit approvalPollMs stays flat (tests depend on a
@@ -53,6 +54,15 @@ export interface ApprovalGateOpts {
   // anything. Unused by authoredTool (whose execute has no signal); the
   // engine path passes the turn's.
   signal?: AbortSignal;
+  // Auto mode (auto-review.ts): with approvalMode "auto" and a reviewer, a
+  // gate is put to the reviewer before any human is asked.
+  approvalMode?: "ask" | "auto";
+  reviewer?: {
+    generate: GenerateFn;
+    store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
+      getSession(id: string): Promise<{ parent_session_id?: string | null } | null>;
+    };
+  };
 }
 
 // `null` means the call may proceed; `{ error }` is the refusal to hand back
@@ -98,6 +108,35 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
   if (verdict.outcome === "gate") {
     if (!store || !turnId || !emit) {
       return { error: "approval required — use the session API" };
+    }
+    if (o.approvalMode === "auto" && o.reviewer) {
+      const reviewStore = o.reviewer.store;
+      const parent = (await reviewStore.getSession(o.sessionId))?.parent_session_id;
+      const decision = await autoReview({
+        toolName,
+        input,
+        tier: matchEscalate(o.escalate ?? DEFAULT_ESCALATE_LIST, toolName, scopeKey),
+        sessionId: o.sessionId,
+        turnId,
+        store: reviewStore,
+        generate: o.reviewer.generate,
+        rootUserMessages: parent ? rootUserMessages(await reviewStore.getHistory(parent)) : undefined,
+        signal: o.signal,
+      });
+      if (decision.kind !== "ask") {
+        const { risk, authorization, rationale } = decision.review;
+        await reviewStore.recordAutoReview(
+          o.sessionId,
+          turnId,
+          toolName,
+          input,
+          scopeKey,
+          decision.kind === "allow" ? "approve" : "deny",
+          { risk, authorization, rationale },
+        );
+        return decision.kind === "allow" ? null : { error: decision.message };
+      }
+      // "ask": the reviewer could not or should not decide; a human does.
     }
     const requestId = await store.createApproval(o.sessionId, turnId, toolName, input, scopeKey);
     emit({

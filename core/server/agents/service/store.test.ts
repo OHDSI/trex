@@ -37,7 +37,7 @@ Deno.test("createSession inserts and returns id", async () => {
   const id = await store.createSession("toy-agent", "toy", "user-1");
   assertEquals(id, "s-1");
   assert(calls[0].sql.includes("INSERT INTO agents.sessions"));
-  assertEquals(calls[0].params, ["toy-agent", "toy", "user-1", false, false]);
+  assertEquals(calls[0].params, ["toy-agent", "toy", "user-1", false, false, "ask"]);
 });
 
 Deno.test("addTurn computes next seq atomically in SQL", async () => {
@@ -752,7 +752,7 @@ Deno.test("createChildSession persists unattended, defaulting false", async () =
     detached: true,
   });
   assert(calls[0].sql.includes("unattended"));
-  assertEquals(calls[0].params?.at(-1), false);
+  assertEquals(calls[0].params?.at(8), false);
 
   await store.createChildSession({
     plugin: "devx",
@@ -764,7 +764,7 @@ Deno.test("createChildSession persists unattended, defaulting false", async () =
     detached: true,
     unattended: true,
   });
-  assertEquals(calls[1].params?.at(-1), true);
+  assertEquals(calls[1].params?.at(8), true);
 });
 
 Deno.test("countChildren returns live and total separately", async () => {
@@ -970,4 +970,59 @@ Deno.test("getTouchedPaths returns the stored set, empty for an unknown turn", a
     ["a"],
   );
   assertEquals(await createStore(() => Promise.resolve({ rows: [] })).getTouchedPaths("t1"), []);
+});
+
+Deno.test("createSession persists approval_mode, defaulting to 'ask'", async () => {
+  let sql = "";
+  let params: unknown[] = [];
+  const store = createStore((s, p) => { sql = s; params = p ?? []; return Promise.resolve({ rows: [{ id: "s1" }] }); });
+  await store.createSession("p", "a", "u");
+  assertStringIncludes(sql, "approval_mode");
+  assertEquals(params[5], "ask");
+  await store.createSession("p", "a", "u", false, true, "auto");
+  assertEquals(params[5], "auto");
+});
+
+Deno.test("getApprovalMode reads 'auto' only when stored as such; a missing session reads 'ask'", async () => {
+  assertEquals(await createStore(() => Promise.resolve({ rows: [{ approval_mode: "auto" }] })).getApprovalMode("s1"), "auto");
+  assertEquals(await createStore(() => Promise.resolve({ rows: [{ approval_mode: "ask" }] })).getApprovalMode("s1"), "ask");
+  assertEquals(await createStore(() => Promise.resolve({ rows: [] })).getApprovalMode("s1"), "ask");
+});
+
+Deno.test("setApprovalMode updates the session row", async () => {
+  const { fn, calls } = fakeQuery([]);
+  await createStore(fn).setApprovalMode("s1", "auto");
+  assertStringIncludes(calls[0].sql, "UPDATE agents.sessions SET approval_mode");
+  assertEquals(paramsOf(calls), ["s1", "auto"]);
+});
+
+Deno.test("recordAutoReview writes an already-decided approval attributed to the reviewer", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r1" }] }]);
+  const id = await createStore(fn).recordAutoReview("s1", "t1", "Bash", { command: "ls" }, "Bash:ls", "deny", {
+    risk: "high",
+    authorization: "low",
+    reason: "r",
+  });
+  assertEquals(id, "r1");
+  assertStringIncludes(calls[0].sql, "'auto-review'");
+  const p = paramsOf(calls);
+  assertEquals(p[5], "deny");
+  assertEquals(JSON.parse(p[6] as string).risk, "high");
+});
+
+Deno.test("autoReviewDenials counts the reviewer's denials within one turn", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ consecutive: "2", total: "7" }] }]);
+  assertEquals(await createStore(fn).autoReviewDenials("s1", "t1"), { consecutive: 2, total: 7 });
+  assertEquals(paramsOf(calls), ["s1", "t1"]);
+  assertEquals(await createStore(() => Promise.resolve({ rows: [] })).autoReviewDenials("s1", "t1"), { consecutive: 0, total: 0 });
+});
+
+Deno.test("listAutoReviews filters on the reviewer and an optional since", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r1" }] }, { rows: [] }]);
+  const store = createStore(fn);
+  assertEquals((await store.listAutoReviews("s1", { limit: 8 })).length, 1);
+  assertStringIncludes(calls[0].sql, "decided_by = 'auto-review'");
+  assertEquals(paramsOf(calls), ["s1", null, 8]);
+  await store.listAutoReviews("s1", { since: "2026-12-10T00:00:00Z" });
+  assertEquals(paramsOf(calls, 1), ["s1", "2026-12-10T00:00:00Z", 100]);
 });

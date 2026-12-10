@@ -627,3 +627,27 @@ Deno.test("a child of a channel-bound parent inherits unattended", async () => {
   await caps.spawnChild({ subagent: null, prompt: "x", forkTurns: "none", detached: true });
   assertEquals(unattended, true);
 });
+
+Deno.test("spawnChild gives the child its parent's approval mode", async () => {
+  for (const mode of ["auto", "ask"] as const) {
+    let created: { approvalMode?: string } | undefined;
+    const { deps } = fakeDeps({
+      store: {
+        countChildren: () => Promise.resolve({ live: 0, total: 0 }),
+        listChildren: () => Promise.resolve([]),
+        isUnattended: () => Promise.resolve(false),
+        isChannelBound: () => Promise.resolve(false),
+        getHistory: () => Promise.resolve([]),
+        getApprovalMode: () => Promise.resolve(mode),
+        createChildSession: (o: { approvalMode?: string }) => {
+          created = o;
+          return Promise.resolve("c-1");
+        },
+      },
+    });
+    // deno-lint-ignore no-explicit-any
+    const caps = createSpawnCapabilities(deps as any);
+    await caps.spawnChild({ subagent: null, prompt: "x", forkTurns: "none", detached: true });
+    assertEquals(created?.approvalMode, mode);
+  }
+});

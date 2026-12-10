@@ -17,6 +17,7 @@ import { subscribe } from "./stream.ts";
 import { deriveScopeKey, touchedPaths } from "./scope-key.ts";
 import { type EscalateList } from "./approval-policy.ts";
 import { runApprovalGate } from "./approval-gate.ts";
+import { resolveReviewerModel, reviewerGenerate } from "./auto-review.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
@@ -103,6 +104,8 @@ export interface ToolBuildCtx {
   // See approval-policy.ts's ApprovalPolicyInput.approverReachable — the
   // model loop's half of the same signal the delegated path reads directly.
   approverReachable?: boolean;
+  // See runner.ts's RunTurnOpts.approvalMode.
+  approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
 }
 
@@ -184,6 +187,10 @@ function authoredTool(
           unattended: ctx.unattended,
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
+          approvalMode: ctx.approvalMode,
+          reviewer: ctx.approvalMode === "auto" && ctx.store && ctx.model
+            ? { generate: reviewerGenerate(resolveReviewerModel(ctx.model, (k) => Deno.env.get(k))), store: ctx.store }
+            : undefined,
           escalate: ctx.escalate,
           approvalPollMs: ctx.approvalPollMs,
           approvalTimeoutMs: ctx.approvalTimeoutMs,

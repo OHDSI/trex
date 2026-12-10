@@ -1056,6 +1056,7 @@ function startTurn(
     // A relayed session (claw's coder) is neither channel-bound nor
     // unattended, yet has an approver — see approval-policy.ts.
     const approverReachable = await deps.store.isApproverReachable(sessionId);
+    const approvalMode = await deps.store.getApprovalMode(sessionId);
     // Built once, reused by both the success and failure delivery calls
     // below — see buildDeliverDeps' own comment.
     const deliverDeps = buildDeliverDeps(deps);
@@ -1112,6 +1113,7 @@ function startTurn(
           unattended,
           channelBound,
           approverReachable,
+          approvalMode,
           escalate: resolveEscalate(deps),
           retrySleep: deps.retrySleep,
           ...(abort ? { abortSignal: abort.signal } : {}),
@@ -1649,6 +1651,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         createdBy,
         body.unattended === true,
         body.approverReachable === true,
+        body.approvalMode === "auto" ? "auto" : "ask",
       );
       const deliveryId = body.message != null ? newDeliveryId() : undefined;
       if (body.message != null) {
@@ -1671,6 +1674,16 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
       const body = await req.json().catch(() => ({}));
+      // Auto mode is switched by the session owner only: it decides who
+      // answers this session's gates. Applied before a message in the same
+      // body starts its turn, so that turn already runs in the new mode.
+      const approvalMode = body.approvalMode === "auto" || body.approvalMode === "ask" ? body.approvalMode : undefined;
+      if (approvalMode) {
+        if (session.created_by != null && session.created_by !== createdBy) {
+          return json({ error: "approval mode can only be changed by the session owner" }, 403);
+        }
+        await store.setApprovalMode(sessionId, approvalMode);
+      }
       if (Array.isArray(body.inputResponses)) {
         // Session-ownership check: a session with a known owner (created_by set
         // from x-user-id at creation) only lets that same owner resolve its
@@ -1710,7 +1723,9 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       if (body.message != null) {
         startTurn(deps, sessionId, body.message, { metadata: withDeliveryId(body.metadata, deliveryId), bearerToken, userId: createdBy });
       }
-      else if (!Array.isArray(body.inputResponses)) return json({ error: "message or inputResponses required" }, 400);
+      else if (!Array.isArray(body.inputResponses) && !approvalMode) {
+        return json({ error: "message, inputResponses or approvalMode required" }, 400);
+      }
       return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }) }, 202);
     }
 
@@ -1767,6 +1782,33 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       }
       const pending = await store.getSinglePendingApproval(sessionId);
       return json({ pending });
+    }
+
+    // Additive (not part of eve's surface): what auto mode's reviewer decided
+    // without asking anyone, so a relay can report it (auto-review.ts).
+    const autoReviews = path.match(/^\/eve\/v1\/session\/([^/]+)\/auto-reviews$/);
+    if (autoReviews && req.method === "GET") {
+      const [, sessionId] = autoReviews;
+      const session = await store.getSession(sessionId);
+      if (!session) return json({ error: "session not found" }, 404);
+      if (session.created_by != null && session.created_by !== createdBy) {
+        return json({ error: "reviews can only be read by the session owner" }, 403);
+      }
+      const since = url.searchParams.get("since");
+      if (since !== null && Number.isNaN(Date.parse(since))) return json({ error: "since must be a timestamp" }, 400);
+      const rows = await store.listAutoReviews(sessionId, since ? { since } : {});
+      return json({
+        reviews: rows.map((r) => ({
+          requestId: r.request_id,
+          tool: r.tool,
+          input: r.input,
+          decision: r.decision,
+          risk: r.review?.risk ?? null,
+          authorization: r.review?.authorization ?? null,
+          rationale: r.review?.rationale ?? null,
+          createdAt: new Date(r.created_at).toISOString(),
+        })),
+      });
     }
 
     const stream = path.match(/^\/eve\/v1\/session\/([^/]+)\/stream$/);

@@ -72,6 +72,9 @@ interface RunTurnOpts {
   unattended?: boolean;
   channelBound?: boolean;
   approverReachable?: boolean;
+  // 'auto' puts a gate that would wait for a human to the reviewer first
+  // (auto-review.ts). Read once per turn from the session (V15).
+  approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
   // Cancels this turn's model call and every step after it. Handed straight
   // to streamText, which is the only thing here that can be mid-flight for
