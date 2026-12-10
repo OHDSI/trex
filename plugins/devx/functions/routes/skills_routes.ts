@@ -306,7 +306,9 @@ export async function handleSkillsRoutes(path, method, req, userId, sql, corsHea
 
     if (method === "PATCH") {
       const body = await req.json();
-      const failError = validateHookFail(body.fail);
+      // devx.hooks.fail is NOT NULL: on create a null means the default, but
+      // here it would reach the UPDATE and fail as a 500.
+      const failError = body.fail === null ? 'fail must be "open" or "closed"' : validateHookFail(body.fail);
       if (failError) {
         return Response.json({ error: failError }, { status: 400, headers: corsHeaders });
       }
