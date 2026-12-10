@@ -158,3 +158,20 @@ Deno.test("channel profile reply contract names the same four FULL-track trigger
     assertStringIncludes(prompt, label);
   }
 });
+
+// Edit has no "// ... existing code ..." support, and the edit tools report
+// what they changed, so the prompt must not claim the one or demand a re-read.
+Deno.test("file editing guidance steers multi-hunk edits to ApplyPatch and drops the re-read rule", () => {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  for (
+    const prompt of [
+      constructSystemPrompt("agent", undefined, undefined),
+      constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    ]
+  ) {
+    assertStringIncludes(prompt, "`ApplyPatch`");
+    assertStringIncludes(prompt, "Do not re-read a file just to confirm an edit");
+    assertEquals(prompt.includes("existing code ..."), false);
+    assertEquals(prompt.includes("read the file to verify"), false);
+  }
+});

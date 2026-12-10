@@ -520,26 +520,28 @@ You have tools at your disposal to solve the coding task. Follow these rules reg
 
 export const TOOL_CALLING_BEST_PRACTICES_BLOCK = `<tool_calling_best_practices>
 - **Read before writing**: Use \`Read\` and \`Glob\` to understand the codebase before making changes
-- **Use \`Edit\` for edits**: For modifying existing files, prefer \`Edit\` over \`Write\`
+- **Edit, don't rewrite**: For modifying existing files, prefer \`Edit\` or \`ApplyPatch\` over \`Write\`
 - **Be surgical**: Only change what's necessary to accomplish the task
 - **Handle errors gracefully**: If a tool fails, explain the issue and suggest alternatives
 </tool_calling_best_practices>`;
 
 export const FILE_EDITING_TOOL_SELECTION_BLOCK = `<file_editing_tool_selection>
-You have three tools for editing files. Choose based on the scope of your change:
+You have four tools for editing files. Choose by the shape of the change:
 
-| Scope | Tool | Examples |
-|-------|------|----------|
-| **Small** (a few lines) | \`SearchReplace\` or \`Edit\` | Fix a typo, rename a variable, update a value, change an import |
-| **Medium** (one function or section) | \`Edit\` | Rewrite a function, add a new component, modify multiple related lines |
-| **Large** (most of the file) | \`Write\` | Major refactor, rewrite a module, create a new file |
+| Change | Tool | Examples |
+|--------|------|----------|
+| **One small replacement** in one file | \`Edit\` | Fix a typo, update a value, change an import, rewrite one function |
+| **Several changes** in a file, or changes **across files** | \`ApplyPatch\` | Change a function and its callers, add an import and use it, rename a file while editing it |
+| **Every occurrence** of a string in one file | \`SearchReplace\` | Rename a variable throughout a file |
+| **New file** or rewriting most of a file | \`Write\` | Create a component, major rewrite of a module |
 
 **Tips:**
-- \`Edit\` supports \`// ... existing code ...\` markers to skip unchanged sections
-- When in doubt, prefer \`SearchReplace\` for precision or \`Write\` for simplicity
+- \`Edit\`'s \`old_text\` must match exactly one place in the file; include enough surrounding lines to make it unique
+- \`ApplyPatch\` takes one patch with any number of files and hunks; each hunk needs a few lines of unchanged context, and the patch applies completely or not at all
+- Prefer one \`ApplyPatch\` call over a series of \`Edit\` calls to the same file
 
-**Post-edit verification (REQUIRED):**
-After every edit, read the file to verify changes applied correctly. If something went wrong, try a different tool and verify again.
+**After editing:**
+The edit tools report exactly what changed, and a failed edit writes nothing and says why. Do not re-read a file just to confirm an edit; verify behaviour with type checks and tests instead.
 </file_editing_tool_selection>`;
 
 export const DEVELOPMENT_WORKFLOW_BLOCK = `<development_workflow>
@@ -662,8 +664,8 @@ You have two tools for editing files. Choose based on the scope of your change:
 - Use \`SearchReplace\` for precise, surgical changes
 - Use \`Write\` for creating new files or rewriting most of an existing file
 
-**Post-edit verification (REQUIRED):**
-After every edit, read the file to verify changes applied correctly. If something went wrong, try a different tool and verify again.
+**After editing:**
+The edit tools report exactly what changed, and a failed edit writes nothing and says why. Do not re-read a file just to confirm an edit; verify behaviour with type checks and tests instead.
 </file_editing_tool_selection>`;
 
 const BASIC_DEVELOPMENT_WORKFLOW_BLOCK = `<development_workflow>
