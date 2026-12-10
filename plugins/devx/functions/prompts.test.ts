@@ -87,15 +87,17 @@ Deno.test("channel profile with no ai_rules asserts no tech stack at all", () =>
 Deno.test("channel profile prompt carries the knowledge base block's distinguishing text", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
-  assertStringIncludes(prompt, "mcp__kb__KBSearch");
-  assertStringIncludes(prompt, "Prefer the knowledge base over web search for trex, OHDSI/OMOP/Strategus, and d2e questions");
+  assertStringIncludes(prompt, "`KBSearch`");
+  assertStringIncludes(prompt, "For trex, d2e and OHDSI/OMOP/Strategus questions, prefer the knowledge base over the web");
 });
 
 Deno.test("channel profile prompt carries the tool-calling and development-workflow guidance", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
   assertStringIncludes(prompt, "<tool_calling>");
-  assertStringIncludes(prompt, "<tool_calling_best_practices>");
+  assertStringIncludes(prompt, "<autonomy>");
+  assertStringIncludes(prompt, "<approval_review>");
+  assertStringIncludes(prompt, "<final_answer>");
   assertStringIncludes(prompt, "<file_editing_tool_selection>");
   assertStringIncludes(prompt, "<development_workflow>");
   assertStringIncludes(prompt, "<web_research>");
@@ -116,34 +118,43 @@ Deno.test("channel profile prompt still omits the preview-panel/iframe framing a
   assertEquals(prompt.includes("GenerateImage"), false);
 });
 
-// Composing the channel prompt from the shared blocks pulled in
-// DEVELOPMENT_WORKFLOW_BLOCK's step 2 ("Use `AskUserQuestion`
-// to ask...") and step 4 ("you must ask the user to interact with the
-// application"), both of which contradict <remote_channel_context>'s "Never
-// hand back instructions for the user to execute" — and fn-claude-code's `ask`
-// MCP server is registered unconditionally, so a channel turn that actually
-// called AskUserQuestion would burn its full 10-minute poll with nobody able
-// to answer. The override block must appear, and it must appear AFTER the
-// dev-workflow block's AskUserQuestion mention so recency favours it.
-Deno.test("channel profile prompt overrides the dev-workflow block's question-tool and user-interaction instructions", () => {
+// Nobody is at the keyboard on a channel turn: the question tool is withheld
+// (agent.ts filterTools) and the gated protocol says to put the question in the
+// reply. The ui-only <asking_the_user> block must not leak in and say otherwise,
+// and nothing may tell the coder to have someone interact with the app.
+Deno.test("channel profile prompt never steers the coder to a question tool or to the user's hands", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
-  assertStringIncludes(prompt, "<channel_workflow_override>");
-  assertStringIncludes(prompt, "Never call `AskUserQuestion`");
-  assertStringIncludes(prompt, "Never ask anyone to click, run, submit, or otherwise interact with the app");
-
-  const devWorkflowIdx = prompt.indexOf("Use `AskUserQuestion` to ask 1-3 focused questions");
-  const overrideIdx = prompt.indexOf("<channel_workflow_override>");
-  assertEquals(devWorkflowIdx > -1, true);
-  assertEquals(overrideIdx > -1, true);
-  assertEquals(overrideIdx > devWorkflowIdx, true);
+  assertEquals(prompt.includes("AskUserQuestion"), false);
+  assertEquals(prompt.includes("<asking_the_user>"), false);
+  assertEquals(prompt.includes("ask the user to"), false);
+  assertStringIncludes(prompt, "don't wait on a question tool");
 });
 
-// The UI profile never sees prompts_channel.ts at all — this pins that the
-// override is channel-only, not a change to the shared block itself.
-Deno.test("ui profile prompt carries no channel-workflow override", () => {
+Deno.test("ui profile prompt keeps the question tool guidance", () => {
   const prompt = constructSystemPrompt("agent", undefined, undefined, uiProfile);
-  assertEquals(prompt.includes("<channel_workflow_override>"), false);
+  assertStringIncludes(prompt, "<asking_the_user>");
+  assertStringIncludes(prompt, "`AskUserQuestion`");
+});
+
+// Auto mode: a call the reviewer blocks must not be retried or routed around
+// (core/server/agents/service/auto-review.ts rejectionMessage). Both profiles
+// get the rule; the channel profile also says where the blocker is reported.
+Deno.test("both profiles tell the coder not to work around an approval-review block", () => {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  for (
+    const prompt of [
+      constructSystemPrompt("agent", undefined, undefined, uiProfile),
+      constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    ]
+  ) {
+    assertStringIncludes(prompt, "blocked by automatic approval review");
+    assertStringIncludes(prompt, "don't retry it");
+  }
+  assertStringIncludes(
+    constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    "an action blocked by automatic approval review goes in `blocked`",
+  );
 });
 
 // The reply contract's `triggers` attribute must name the SAME four labels,

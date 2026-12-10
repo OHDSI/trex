@@ -304,22 +304,24 @@ Deno.test("parity smoke (c): userId comes ONLY from ToolContext.userId, never fr
 // its [[AI_RULES]] slot — which happens to ALSO be the last section) is
 // documented here and NOT re-asserted as an error.
 
-// The 10 static <tag> blocks instructions.md was extracted from
-// (prompts.ts's LOCAL_AGENT_SYSTEM_PROMPT minus its trailing [[AI_RULES]]
-// placeholder — see instructions.md's block tags vs. prompts.ts:470-573,
-// 605 for the *_BLOCK constants each corresponds to), in the order both
-// files declare them.
+// The static <tag> blocks instructions.md mirrors (prompts.ts's
+// LOCAL_AGENT_SYSTEM_PROMPT minus its trailing [[AI_RULES]] placeholder), in
+// the order both files declare them.
 const BLOCK_TAGS = [
   "role",
   "app_commands",
   "general_guidelines",
+  "autonomy",
   "tool_calling",
-  "tool_calling_best_practices",
   "file_editing_tool_selection",
   "development_workflow",
+  "asking_the_user",
+  "approval_review",
   "image_generation_guidelines",
   "web_research",
   "knowledge_base",
+  "d2e_testing",
+  "final_answer",
 ];
 
 function blockOrder(text: string): string[] {
