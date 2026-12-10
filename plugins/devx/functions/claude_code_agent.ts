@@ -200,6 +200,9 @@ export async function streamClaudeCodeChat({
     // Only this sidecar registers mcp__ask__ask_question (see server.js) —
     // the rule that instructs the model to use it is safe to enable here.
     askToolAvailable: true,
+    // The SDK's own tools, not the ai-sdk registry's: the prompt must name
+    // those (Edit's old_string, Bash timeout in ms, no ApplyPatch/TypeCheck).
+    engine: "claude-code",
     skills,
   });
   // Remote-channel context is no longer appended here: for a channel turn,

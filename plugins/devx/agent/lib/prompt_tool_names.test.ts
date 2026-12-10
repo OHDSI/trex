@@ -10,8 +10,10 @@
 // ("channel") profiles. Build mode is left out: filterTools gives it no tools
 // at all, and its prompt is a code-tag protocol whose React examples are full
 // of PascalCase identifiers that are not tool names.
-import { assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import { buildInstructions } from "../agent.ts";
+import { buildCoderContext } from "../../functions/coder_context.ts";
+import { unavailableDelegatedTools } from "./sidecar_engine.ts";
 
 // Core's built-in tools (core/server/agents/service/toolset.ts and
 // connections/search.ts) — every other tool is a file in ../tools.
@@ -88,6 +90,58 @@ Deno.test("toolNamesIn finds code-span, PascalCase, MCP and 'X tool' names", () 
     "Use `Edit` or `set_chat_summary`; call SendMessage or mcp__ask__ask_question; the Skill tool; `track`; TypeScript.",
   );
   assertEquals([...found].sort(), ["Edit", "SendMessage", "Skill", "mcp__ask__ask_question", "set_chat_summary"]);
+});
+
+// --- The claude-code sidecar engine -----------------------------------------
+// It shares buildCoderContext but runs the Claude Agent SDK's own tools, so
+// its prompt must name only those: the delegated built-ins (the sidecar
+// engine's own list, queried through unavailableDelegatedTools) plus the two
+// in-process MCP servers fn-claude-code/server.js registers — `ask` and `kb`
+// (whose tools the KB block names by their short names).
+const SIDECAR_MCP_TOOLS = new Set([
+  "mcp__ask__ask_question",
+  "KBListRepos", "KBInit", "KBUpdate", "KBRead", "KBSearch", "KBListFiles", "KBOverview", "KBFindSymbols",
+]);
+// SDK tool parameters the sidecar's editing block names, and EnterPlanMode:
+// an SDK built-in named only in the shared using-skills preamble's flowchart
+// (as a moment to recognise, not an instruction to call it).
+const SIDECAR_NOT_TOOLS = new Set(["old_string", "new_string", "replace_all", "EnterPlanMode"]);
+
+function sidecarHas(name: string): boolean {
+  return SIDECAR_MCP_TOOLS.has(name) || SIDECAR_NOT_TOOLS.has(name) ||
+    (/^mcp__kb__/.test(name)) || unavailableDelegatedTools([name]).length === 0;
+}
+
+const SIDECAR_PROMPTS: Array<[string, { mode: string; remoteChannel?: boolean }]> = [
+  ["sidecar ui/agent", { mode: "agent" }],
+  ["sidecar channel", { mode: "agent", remoteChannel: true }],
+];
+
+for (const [label, input] of SIDECAR_PROMPTS) {
+  Deno.test(`every tool the ${label} prompt names is one the SDK sidecar has`, async () => {
+    const { systemPrompt } = await buildCoderContext({
+      ...input, engine: "claude-code", askToolAvailable: true, settings: {},
+    });
+    const unknown = [...toolNamesIn(systemPrompt)].filter((n) => !sidecarHas(n)).sort();
+    assertEquals(unknown, [], `${label} prompt names tools the sidecar does not have`);
+  });
+}
+
+Deno.test("sidecar prompt states the SDK's Bash timeout in milliseconds and Edit's old_string", async () => {
+  const { systemPrompt } = await buildCoderContext({
+    mode: "agent", engine: "claude-code", askToolAvailable: true, settings: {},
+  });
+  assert(!/timeout[^\n]*\bseconds\b/.test(systemPrompt), "sidecar prompt gives Bash timeout in seconds");
+  assertStringIncludes(systemPrompt, "milliseconds");
+  assertStringIncludes(systemPrompt, "`old_string`");
+  assert(!systemPrompt.includes("`old_text`"), "sidecar prompt names the ai-sdk Edit parameter");
+});
+
+Deno.test("the ai-sdk prompt keeps its own tool blocks", async () => {
+  const { systemPrompt } = await buildCoderContext({ mode: "agent", askToolAvailable: false, settings: {} });
+  assertStringIncludes(systemPrompt, "`ApplyPatch`");
+  assertStringIncludes(systemPrompt, "`old_text`");
+  assertStringIncludes(systemPrompt, "`TypeCheck`");
 });
 
 for (const [label, metadata] of PROMPTS) {

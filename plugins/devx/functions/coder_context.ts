@@ -6,7 +6,7 @@
 // it separately and had already drifted apart — the channel profile reached
 // only one of them, and even the component-selection sentence was worded
 // two ways.
-import { constructSystemPrompt } from "./prompts.ts";
+import { constructSystemPrompt, type CoderEngine } from "./prompts.ts";
 import { resolveCoderProfile } from "./coder_profile.ts";
 
 export const DEFAULT_MAX_STEPS = 100;
@@ -89,6 +89,11 @@ export interface CoderContextInput {
   // explicitly rather than derived. Defaults to false (safe: no engine is
   // assumed to have the tool unless it says so).
   askToolAvailable?: boolean;
+  // Which loop runs the turn. The claude-code sidecar runs the Claude Agent
+  // SDK's own tools (different names, Edit's `old_string`, Bash timeout in
+  // ms), so the prompt's tool blocks must describe those, not the ai-sdk
+  // registry's. Defaults to "ai-sdk".
+  engine?: CoderEngine;
 }
 
 export interface CoderContext {
@@ -99,7 +104,7 @@ export interface CoderContext {
 export async function buildCoderContext(input: CoderContextInput): Promise<CoderContext> {
   const profile = resolveCoderProfile({ remoteChannel: input.remoteChannel === true });
 
-  let systemPrompt = constructSystemPrompt(input.mode, input.aiRules, input.skillContext, profile);
+  let systemPrompt = constructSystemPrompt(input.mode, input.aiRules, input.skillContext, profile, input.engine ?? "ai-sdk");
 
   const skillsPreamble = await loadSkillsPreamble();
   if (skillsPreamble) {

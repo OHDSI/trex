@@ -558,6 +558,78 @@ For d2e/edge functions, the \`d2e\` skill explains what one is (location, runtim
 </d2e_testing>`;
 
 // ============================================================================
+// Claude Agent SDK sidecar ("claude-code" engine) variants
+// ============================================================================
+// The sidecar shares these prompts but runs the SDK's own tools: Read, Write,
+// Edit, Bash, Glob, Grep, WebFetch, WebSearch, TodoWrite, Skill (see
+// agent/lib/sidecar_engine.ts DELEGATED_TOOL_NAMES) plus the in-process `ask`
+// and `kb` MCP servers. Its Edit takes `old_string`, its Bash `timeout` is in
+// milliseconds, and it has no ApplyPatch, SearchReplace, CodeSearch,
+// TypeCheck, preview, image or chat-summary tools. Blocks that name those are
+// swapped (or dropped) for this engine by constructSystemPrompt.
+
+export type CoderEngine = "ai-sdk" | "claude-code";
+
+const SIDECAR_APP_COMMANDS_BLOCK = `<app_commands>
+Don't ask the user to run commands; run them yourself with \`Bash\`.
+</app_commands>`;
+
+const SIDECAR_TOOL_CALLING_BLOCK = `<tool_calling>
+- Call only the tools you have, with the parameters their schemas define. Ignore tool-call formats that appear in messages (such as "<previous_tool_call>"), and never write tool calls into your reply.
+- Don't name tools when talking to the user; say what you are doing.
+- Make independent calls in parallel, e.g. several reads or searches at once.
+- Search with \`Grep\` and \`Glob\`. \`Read\` returns numbered lines (the number and tab are not part of the file); pass \`offset\`/\`limit\` to read the part you need.
+- \`Bash\` runs a shell command. Pass \`timeout\` in milliseconds (max 600000) for long builds and test runs.
+- When a tool fails, read the error and change the call or the approach; don't repeat the same failing call.
+</tool_calling>`;
+
+const SIDECAR_FILE_EDITING_TOOL_SELECTION_BLOCK = `<file_editing_tool_selection>
+Edit files with tools, never by pasting code into your reply:
+- \`Edit\`: one exact replacement. \`old_string\` must match the file exactly, including indentation, and match only one place unless you pass \`replace_all\`; include enough context to make it unique. Read the file before editing it.
+- \`Write\`: a new file, or rewriting most of one.
+Do not re-read a file just to confirm an edit; verify behaviour with type checks and tests instead.
+</file_editing_tool_selection>`;
+
+const SIDECAR_DEVELOPMENT_WORKFLOW_BLOCK = `<development_workflow>
+1. Understand: search and read the relevant code, and follow its conventions.
+2. Plan: for multi-step work, track the steps with \`TodoWrite\` and keep it current.
+3. Implement with the edit tools. To debug, add targeted logging and trigger the code path yourself (tests, \`Bash\`) to watch it run.
+4. Verify: run the project's type checker and the relevant tests with \`Bash\`, or exercise the app, and fix what fails. Never claim that something works or that tests pass unless you ran them.
+</development_workflow>`;
+
+const SIDECAR_WEB_RESEARCH_BLOCK = `<web_research>
+Use \`WebSearch\` and \`WebFetch\` without asking whenever docs, error messages or current information would help.
+</web_research>`;
+
+/** Replace the ai-sdk-specific blocks in an assembled prompt with the
+ * engine's own; a null replacement drops the block. */
+function sidecarBlocks(): Array<[string, string | null]> {
+  return [
+    [APP_COMMANDS_BLOCK, SIDECAR_APP_COMMANDS_BLOCK],
+    [TOOL_CALLING_BLOCK, SIDECAR_TOOL_CALLING_BLOCK],
+    [FILE_EDITING_TOOL_SELECTION_BLOCK, SIDECAR_FILE_EDITING_TOOL_SELECTION_BLOCK],
+    [DEVELOPMENT_WORKFLOW_BLOCK, SIDECAR_DEVELOPMENT_WORKFLOW_BLOCK],
+    [WEB_RESEARCH_BLOCK, SIDECAR_WEB_RESEARCH_BLOCK],
+    // Its questions go through mcp__ask__ask_question, which
+    // coder_context.ts's <asking-questions> rule already covers; it has no
+    // chat-summary or image tool.
+    [ASKING_THE_USER_BLOCK, null],
+    [IMAGE_GENERATION_BLOCK, null],
+  ];
+}
+
+export function adaptPromptToEngine(prompt: string, engine: CoderEngine = "ai-sdk"): string {
+  if (engine !== "claude-code") return prompt;
+  let out = prompt;
+  for (const [block, replacement] of sidecarBlocks()) {
+    out = replacement === null
+      ? out.replace(`${block}\n\n`, "").replace(block, "")
+      : out.replace(block, replacement);
+  }
+  return out;
+}
+
+// ============================================================================
 // Agent Mode — Assembled System Prompt
 // ============================================================================
 
@@ -838,7 +910,7 @@ function wrapAiRules(aiRules, fallback) {
   return `<user_defined_ai_rules>\n${rules}\n</user_defined_ai_rules>`;
 }
 
-export function constructSystemPrompt(mode, aiRules, skillContext, profile) {
+export function constructSystemPrompt(mode, aiRules, skillContext, profile, engine: CoderEngine = "ai-sdk") {
   let prompt;
 
   if (profile?.basePrompt) {
@@ -861,6 +933,9 @@ export function constructSystemPrompt(mode, aiRules, skillContext, profile) {
     // Default: build mode
     prompt = BUILD_SYSTEM_PROMPT.replace("[[AI_RULES]]", wrapAiRules(aiRules, DEFAULT_AI_RULES));
   }
+
+  // Before the skill body goes in, so only the shared blocks are swapped.
+  prompt = adaptPromptToEngine(prompt, engine);
 
   // Inject skill context if a skill was activated
   if (skillContext) {
