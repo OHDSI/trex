@@ -247,7 +247,7 @@ export function useMessages(chatId: string | null, options?: { onAppCommand?: (c
           // Claude Code SDK built-ins, MCP variants, and Bash (which routinely mutates
           // files via heredocs, npm install, git checkout, etc.).
           const FILE_MUTATING_TOOLS = new Set([
-            "Write", "Edit", "MultiEdit", "SearchReplace",
+            "Write", "Edit", "MultiEdit", "SearchReplace", "ApplyPatch",
             "DeleteFile", "CopyFile", "RenameFile", "NotebookEdit",
             "Bash",
           ]);

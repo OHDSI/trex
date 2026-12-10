@@ -63,6 +63,8 @@ Deno.test({
       "TypeCheck", "WebCrawl", "WebFetch", "WebSearch", "WritePlan",
       // Figma (2) — added to the legacy registry after batch B closed
       "FigmaListFrames", "FigmaPullMockups",
+      // Patch-based editing (1)
+      "ApplyPatch",
     ];
     for (const name of expected) {
       assert(name in agent.tools, `tool ${name} missing from loaded agent`);

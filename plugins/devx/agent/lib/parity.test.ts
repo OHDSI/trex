@@ -73,8 +73,8 @@ Deno.test("parity: ported tool-name set equals legacy TOOL_DEFINITIONS minus the
 // here as a distinct number instead of silently inflating a closed batch.
 // Batch B shipped 41; SendMessage (a stub that reported delivery and sent
 // nothing) was later removed outright, so 40 remain.
-Deno.test("parity: registry total accounts for exactly batch A (25) + batch B (40) + Figma (2) + exclusions (3)", () => {
-  assertEquals(TOOL_DEFINITIONS.length, 25 + 40 + 2 + 3);
+Deno.test("parity: registry total accounts for exactly batch A (25) + batch B (40) + Figma (2) + ApplyPatch (1) + exclusions (3)", () => {
+  assertEquals(TOOL_DEFINITIONS.length, 25 + 40 + 2 + 1 + 3);
 });
 
 // ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ import { loadSessionScope } from "./session_scope.ts";
 import { REVIEW_TOOLSETS } from "../../functions/routes/review_tools.ts";
 
 const ALWAYS_ON = [
-  "Read", "Write", "Edit", "SearchReplace", "Bash", "Grep", "Glob", "CodeSearch",
+  "Read", "Write", "Edit", "ApplyPatch", "SearchReplace", "Bash", "Grep", "Glob", "CodeSearch",
   "GitStatus", "GitDiff", "GitCommit",
   "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop",
   "Skill", "Agent", "AskUserQuestion", "TodoWrite", "ToolSearch",
@@ -218,7 +218,8 @@ const EXPECTED_REVIEW_TOOLS: Record<string, string[]> = {
     "GitDiff", "Glob", "Grep", "Read",
   ],
   "docs-update": [
-    "CodeSearch", "Edit", "GitDiff", "GitLog", "GitStatus", "Glob", "Grep", "Read", "SearchReplace", "Write",
+    "ApplyPatch", "CodeSearch", "Edit", "GitDiff", "GitLog", "GitStatus", "Glob", "Grep", "Read", "SearchReplace",
+    "Write",
   ],
 };
 

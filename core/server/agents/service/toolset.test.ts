@@ -1169,6 +1169,24 @@ Deno.test("a successful file tool records its path", async () => {
   assertEquals(recorded, [["src/a.ts"]]);
 });
 
+Deno.test("a successful ApplyPatch records every path it names", async () => {
+  const recorded: string[][] = [];
+  const ctx = gatedCtx({
+    unattended: true,
+    store: gateStore({ recordTouchedPaths: (_t: string, p: string[]) => { recorded.push(p); return Promise.resolve(); } }),
+  });
+  ctx.agent.tools.ApplyPatch = {
+    description: "ApplyPatch",
+    inputSchema: { type: "object", properties: { patch: { type: "string" } } },
+    needsApproval: true,
+    execute: () => Promise.resolve("Success. Updated the following files:"),
+  };
+  const tools = await buildSdkTools(ctx);
+  const patch = "*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n@@\n-x\n+y\n*** Add File: ./c.ts\n+z\n*** End Patch";
+  await run(tools, "ApplyPatch", { patch });
+  assertEquals(recorded, [["a.ts", "b.ts", "c.ts"]]);
+});
+
 Deno.test("a denied call records nothing", async () => {
   const recorded: string[][] = [];
   const tools = await buildSdkTools(gatedCtx({

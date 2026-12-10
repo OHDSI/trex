@@ -7,6 +7,7 @@ import { bashTool } from "./bash.ts";
 // File operations
 import { writeFileTool } from "./write_file.ts";
 import { editFileTool } from "./edit_file.ts";
+import { applyPatchTool } from "./apply_patch.ts";
 import { searchReplaceTool } from "./search_replace.ts";
 import { deleteFileTool } from "./delete_file.ts";
 import { copyFileTool } from "./copy_file.ts";
@@ -83,6 +84,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   // File operations
   writeFileTool,
   editFileTool,
+  applyPatchTool,
   searchReplaceTool,
   deleteFileTool,
   copyFileTool,

@@ -2077,15 +2077,17 @@ tools touched, without the caller re-reading the whole tree. Two pieces make
 it work:
 
 - **Recording** (`toolset.ts`'s `authoredTool`): after a call to `Write`,
-  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile` or `RenameFile`
-  (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`, reused by its new
+  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile`, `RenameFile` or
+  `ApplyPatch` (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`/`PATCH_TOOLS`, reused by its new
   `touchedPaths` helper so this can never drift from the escalate floor's own
   path/pair scope-key derivation) returns successfully — never for a call the
   approval gate denied, and never for a tool result shaped `{error}` (a tool
   that itself failed did not touch what it claims to) — the normalized
   path(s) are appended to `agents.turns.touched_paths` (migration `V12`, a
   `TEXT[]` column, default `{}`) via `store.recordTouchedPaths`. A copy/rename
-  records BOTH endpoints separately, not one JSON-joined pair.
+  records BOTH endpoints separately, not one JSON-joined pair; an `ApplyPatch`
+  records every file its patch adds, updates, deletes or moves (both ends of
+  a move).
 - **Serving** (`handler.ts`): the route first checks
   `store.turnBelongsToSession(turnId, sessionId)` — a turn from another
   session 404s exactly like an unknown one, never distinguishing the two

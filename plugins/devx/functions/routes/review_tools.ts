@@ -28,11 +28,11 @@ export const DESIGN_REVIEW_TOOLS: readonly string[] = [
 ];
 
 // The one agent here that WRITES: it adds/updates pages in the app's
-// documentation website (d2e: docs/website), so it needs Write/Edit/SearchReplace
-// on top of the explore set the code review uses.
+// documentation website (d2e: docs/website), so it needs Write/Edit/ApplyPatch/
+// SearchReplace on top of the explore set the code review uses.
 export const DOCS_UPDATE_TOOLS: readonly string[] = [
   "Read", "Glob", "Grep", "CodeSearch", "GitDiff", "GitLog", "GitStatus",
-  "Write", "Edit", "SearchReplace",
+  "Write", "Edit", "ApplyPatch", "SearchReplace",
 ];
 
 /** Every review type, keyed by its devx.agent_results.result_type. */
