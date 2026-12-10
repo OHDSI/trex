@@ -33,7 +33,7 @@ import type { ConnectionProviderOpts } from "../connections/provider.ts";
 import type { SpawnCapabilities } from "./spawn.ts";
 import type { EscalateList } from "./approval-policy.ts";
 import { makeSteer } from "./steer.ts";
-import { isUserCancel } from "./aborts.ts";
+import { isUserCancel, TURN_CANCEL_REASON, TURN_CANCELLED_ERROR } from "./aborts.ts";
 
 interface RunTurnOpts {
   agent: LoadedAgent;
@@ -102,6 +102,11 @@ interface RunTurnOpts {
   // per-worker registry agent_stop (children) and the cancel route (any
   // session) trigger — see aborts.ts.
   abortSignal?: AbortSignal;
+  // Aborts abortSignal's controller. A top-level turn calls it when steering
+  // (steer.ts) finds the turn's row no longer running — ended from another
+  // worker, whose abort cannot reach this one — so the turn stops at that
+  // step. Set by handler.ts's startTurn alongside abortSignal.
+  abortTurn?: (reason: unknown) => void;
   // Test seam for the model-call retry schedule (service/retry.ts): lets a
   // test assert the 5s/10s/20s/40s waits without spending 75 seconds in
   // them. Undefined in production, where retry.ts uses a real timer.
@@ -280,7 +285,13 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   const prep = opts.depth === 1
     ? makePrepareStep({ sessionId: opts.sessionId, store: opts.store })
     : opts.depth === 0
-    ? makeSteer({ sessionId: opts.sessionId, turnId, store: opts.store, emit, persist })
+    ? makeSteer({
+      sessionId: opts.sessionId, turnId, store: opts.store, emit, persist,
+      // A user cancel keeps its reason, so the error step says cancelled
+      // (errorPayload) exactly as it would had the cancel reached this worker.
+      onTurnStopped: (error) =>
+        opts.abortTurn?.(error === TURN_CANCELLED_ERROR ? TURN_CANCEL_REASON : `turn ended elsewhere: ${error ?? "no longer running"}`),
+    })
     : undefined;
 
   // Mid-turn compaction (context/midturn.ts), for every turn. Hoisted for the

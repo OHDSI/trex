@@ -1446,6 +1446,9 @@ Deno.test("a throwing tool persists a failed tool-result step and emits a failed
 
 // --- mid-turn compaction (context/midturn.ts) --------------------------------
 
+// What store.takeSteerableFollowUps returns for a turn that is still running.
+const drained = (messages: string[]) => ({ messages, turnRunning: true, turnError: null });
+
 // Every persisted step, payload parsed — enough to replay the turn through
 // history.ts afterwards.
 function stepCapturingStore() {
@@ -1604,6 +1607,76 @@ Deno.test("mid-turn compaction: replaying the session afterwards matches what th
   assert(!s.includes(`"c-1"`));
 });
 
+// A message steered in mid-turn and then kept by a mid-turn compaction lives
+// in the checkpoint's prefix; its own `user-message` step must not replay it a
+// second time.
+Deno.test("mid-turn compaction after a steer: the replay carries the steered message once, like the model saw", async () => {
+  const base = await loadAgent(TOY);
+  const agent: LoadedAgent = {
+    ...base,
+    config: { ...base.config, context: { ...DEFAULT_CONTEXT_CONFIG, compactAtTokens: 17_000 } },
+  };
+  const { store, steps } = stepCapturingStore();
+  let drains = 0;
+  const wrapped = { ...store, takeSteerableFollowUps: () => Promise.resolve(drained(++drains === 2 ? ["STEERED-MSG"] : [])) };
+  const { model, calls } = capturingModel(
+    toolCallChunks("echo", { text: BIG("A") }, "c-1"),
+    toolCallChunks("echo", { text: BIG("B") }, "c-2"),
+    toolCallChunks("echo", { text: BIG("C") }, "c-3"),
+    toolCallChunks("echo", { text: BIG("D") }, "c-4"),
+    textChunks("done"),
+  );
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-2", history: [],
+    message: "please echo four things", store: wrapped as never, emit: () => {},
+    model, depth: 0, summarizer: () => Promise.resolve("SUMMARY-X"),
+  });
+  const count = (x: unknown) => JSON.stringify(x).split("STEERED-MSG").length - 1;
+  assert(steps.some((s) => s.kind === "compaction"), "the turn must have compacted");
+  assertEquals(count(calls[4].prompt), 1, "the model saw it once");
+  const current: TurnRow = { seq: 2, message: "please echo four things", metadata: null, steps } as never;
+  const replay = ensureToolResultsPresent(assembleHistory([current], DEFAULT_CONTEXT_CONFIG));
+  assertEquals(count(replay), 1, `replayed ${count(replay)} times: ${JSON.stringify(replay).slice(0, 400)}`);
+  assertNoOrphanResults(replay);
+});
+
+// Text a summarized step produced (a preamble before its tool call) was
+// replaced by the summary live; the replay must not bring it back.
+Deno.test("mid-turn compaction: text from summarized steps does not replay, text from kept steps does", async () => {
+  const base = await loadAgent(TOY);
+  const agent: LoadedAgent = {
+    ...base,
+    config: { ...base.config, context: { ...DEFAULT_CONTEXT_CONFIG, compactAtTokens: 17_000 } },
+  };
+  const { store, steps } = stepCapturingStore();
+  const withText = (text: string, chunks: unknown[]) => [
+    { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: text },
+    { type: "text-end", id: "t" },
+    ...chunks,
+  ];
+  const { model, calls } = capturingModel(
+    withText("PRE-A ", toolCallChunks("echo", { text: BIG("A") }, "c-1")),
+    withText("PRE-B ", toolCallChunks("echo", { text: BIG("B") }, "c-2")),
+    withText("PRE-C ", toolCallChunks("echo", { text: BIG("C") }, "c-3")),
+    withText("PRE-D ", toolCallChunks("echo", { text: BIG("D") }, "c-4")),
+    textChunks("done"),
+  );
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-2", history: [],
+    message: "please echo four things", store, emit: () => {},
+    model, summarizer: () => Promise.resolve("SUMMARY-X"),
+  });
+  const live = JSON.stringify(calls[4].prompt);
+  assert(!live.includes("PRE-A"), "the model no longer saw the summarized preamble");
+  const current: TurnRow = { seq: 2, message: "please echo four things", metadata: null, steps } as never;
+  const replay = JSON.stringify(ensureToolResultsPresent(assembleHistory([current], DEFAULT_CONTEXT_CONFIG)));
+  for (const p of ["PRE-A", "PRE-B", "PRE-C", "PRE-D"]) {
+    assertEquals(replay.includes(p), live.includes(p), `${p}: replay must match what the model saw`);
+  }
+  assert(replay.includes("done"), "the final answer still replays");
+});
+
 // --- steering (steer.ts) and user cancel -------------------------------------
 
 Deno.test("steering: a message queued while a top-level multi-step turn runs reaches the model at the next step", async () => {
@@ -1614,7 +1687,7 @@ Deno.test("steering: a message queued while a top-level multi-step turn runs rea
   const wrapped = {
     ...store,
     // Nothing before step 0; the message lands while step 0's tool runs.
-    takeSteerableFollowUps: (_sid: string) => Promise.resolve(++drains === 2 ? ["use the staging db instead"] : []),
+    takeSteerableFollowUps: (_sid: string) => Promise.resolve(drained(++drains === 2 ? ["use the staging db instead"] : [])),
     addStep: (_t: string, _s: number, kind: string, _n: unknown, payload: unknown) => {
       steps.push({ kind, payload });
       return Promise.resolve();
@@ -1649,7 +1722,7 @@ Deno.test("steering is top-level only: no steering drain without depth 0", async
       ...store,
       takeSteerableFollowUps: () => {
         steerDrains++;
-        return Promise.resolve([]);
+        return Promise.resolve(drained([]));
       },
     };
     await runTurn({
@@ -1668,7 +1741,7 @@ Deno.test("a user-cancelled turn persists an error step marked cancelled", async
   const steps: Array<{ kind: string; payload: unknown }> = [];
   const recording = {
     ...store,
-    takeSteerableFollowUps: () => Promise.resolve([]),
+    takeSteerableFollowUps: () => Promise.resolve(drained([])),
     addStep: (_t: string, _s: number, kind: string, _n: unknown, payload: unknown) => {
       steps.push({ kind, payload });
       return Promise.resolve();

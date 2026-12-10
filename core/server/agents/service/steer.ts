@@ -7,7 +7,9 @@
 // module's prepareStep, which drains the queue (only rows with no child
 // origin — see store.takeSteerableFollowUps) and adds what it took to the
 // step's prompt as one user message, joined the same way startTurn joins
-// drained followups into a turn's message.
+// drained followups into a turn's message. The drain only takes anything
+// while the turn's row is still `running`; a turn ended from another worker
+// takes nothing and is stopped (onTurnStopped).
 //
 // Persisted as a `user-message` step on the running turn (V16) and announced
 // live as `message.steered`, so a replay is the conversation the model saw
@@ -34,6 +36,12 @@ export interface SteerDeps {
   emit: (e: AgentEvent) => void;
   // runner.ts's own persist(), so the step takes the turn's next seq.
   persist: (kind: string, name: string | null, payload: unknown) => Promise<unknown>;
+  // Called when the drain finds this turn's row no longer running — it was
+  // cancelled, stopped or reaped from another worker, whose abort cannot
+  // reach this one (aborts.ts). The runner aborts the turn here, so it stops
+  // at this step rather than running to the end with its result discarded.
+  // `error` is the row's error, e.g. TURN_CANCELLED_ERROR.
+  onTurnStopped?: (error: string | null) => void;
 }
 
 export function makeSteer(deps: SteerDeps) {
@@ -48,12 +56,23 @@ export function makeSteer(deps: SteerDeps) {
 
   const prepareStep = async ({ messages }: { messages: any[] }) => {
     let taken: string[] = [];
+    let stopped: { error: string | null } | undefined;
     try {
-      taken = await deps.store.takeSteerableFollowUps(deps.sessionId);
+      const drain = await deps.store.takeSteerableFollowUps(deps.sessionId, deps.turnId);
+      if (drain.turnRunning) taken = drain.messages;
+      else stopped = { error: drain.turnError };
     } catch (e) {
       // Nothing was taken, so nothing is lost: the rows stay queued for the
       // end-of-turn chain. A failed drain must not fail the step.
       console.error(`agents: steering drain failed for session ${deps.sessionId} (left queued):`, e);
+    }
+    if (stopped) {
+      // Nothing was taken: what is queued belongs to the next turn. Aborting
+      // stops the model call; the throw stops the step from starting at all,
+      // which an abort alone does not guarantee (the SDK only hands the
+      // signal to the provider).
+      deps.onTurnStopped?.(stopped.error);
+      throw new Error(`agents: turn ${deps.turnId} is no longer running (${stopped.error ?? "ended elsewhere"})`);
     }
     if (taken.length > 0) {
       const text = taken.join("\n\n");

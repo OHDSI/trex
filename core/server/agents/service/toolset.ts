@@ -234,30 +234,43 @@ function authoredTool(
       // gate above, which can wait minutes on a human and must not stall
       // every other call of the step meanwhile. A modifiesState tool runs
       // alone; any other authored tool shares the lock with its peers.
-      const result = await lock.run(def.modifiesState === true, () => def.execute!(effectiveInput, {
-        bearerToken: ctx.bearerToken,
-        sessionId: ctx.sessionId,
-        metadata: ctx.metadata,
-        userId: ctx.userId,
-        emit: ctx.toolEmit,
-        // Expose the same sql fn resolveModel/buildInstructions get via
-        // HookCtx.sql, so an authored (static, agent.tools) tool can query
-        // Postgres without its own ambient pool. hookCtx is optional on
-        // ToolBuildCtx (some callers never wire one), so this is undefined
-        // rather than a throw when absent — same "safe to omit" posture as
-        // emit/userId above. Provider-sourced (dynamic-tools.ts/MCP) tools
-        // NEVER get sql — they're less trusted (arbitrary MCP servers), so raw
-        // Postgres access is withheld; emit/userId/bearerToken stay available
-        // to them since those are lower-privilege by design.
-        sql: isAuthored ? ctx.hookCtx?.sql : undefined,
-        // Task 15: the narrow "activate a deferred tool" capability (see
-        // ToolContext.activateTools' own comment) -- bound to THIS session
-        // only, never the raw store. undefined when no store was wired,
-        // same "safe to omit" posture as sql above.
-        activateTools: ctx.store
-          ? (names: string[]) => ctx.store!.activateTools(ctx.sessionId, names)
-          : undefined,
-      }));
+      //
+      // A call can wait here for as long as the holder ahead of it runs. If
+      // its turn was cancelled meanwhile it must not start once the lock
+      // frees: the turn is over, and a state-changing tool would otherwise
+      // run after the user stopped it.
+      const signal = options?.abortSignal;
+      const result = await lock.run(def.modifiesState === true, () => {
+        if (signal?.aborted) {
+          throw new Error(`agents: ${name} not run — the turn was aborted (${String(signal.reason ?? "aborted")})`);
+        }
+        return def.execute!(effectiveInput, {
+          bearerToken: ctx.bearerToken,
+          sessionId: ctx.sessionId,
+          metadata: ctx.metadata,
+          userId: ctx.userId,
+          emit: ctx.toolEmit,
+          // Expose the same sql fn resolveModel/buildInstructions get via
+          // HookCtx.sql, so an authored (static, agent.tools) tool can query
+          // Postgres without its own ambient pool. hookCtx is optional on
+          // ToolBuildCtx (some callers never wire one), so this is undefined
+          // rather than a throw when absent — same "safe to omit" posture as
+          // emit/userId above. Provider-sourced (dynamic-tools.ts/MCP) tools
+          // NEVER get sql — they're less trusted (arbitrary MCP servers), so raw
+          // Postgres access is withheld; emit/userId/bearerToken stay available
+          // to them since those are lower-privilege by design.
+          sql: isAuthored ? ctx.hookCtx?.sql : undefined,
+          // Task 15: the narrow "activate a deferred tool" capability (see
+          // ToolContext.activateTools' own comment) -- bound to THIS session
+          // only, never the raw store. undefined when no store was wired,
+          // same "safe to omit" posture as sql above.
+          activateTools: ctx.store
+            ? (names: string[]) => ctx.store!.activateTools(ctx.sessionId, names)
+            : undefined,
+          // The turn's abort signal, so a long-running tool can stop with it.
+          signal,
+        });
+      });
 
       // Task 10: record which paths this call actually touched — AFTER
       // def.execute returned and only on success, never for a call the gate

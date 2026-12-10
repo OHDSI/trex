@@ -1,5 +1,5 @@
 // deno test --no-check --allow-all --node-modules-dir=none agents/service/steer.test.ts
-import { assert, assertEquals } from "jsr:@std/assert";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import { makeSteer } from "./steer.ts";
 import type { AgentEvent } from "./events.ts";
 
@@ -9,7 +9,10 @@ function harness(queue: string[][]) {
   const steer = makeSteer({
     sessionId: "s-1",
     turnId: "t-1",
-    store: { takeSteerableFollowUps: () => Promise.resolve(queue.shift() ?? []) },
+    store: {
+      takeSteerableFollowUps: () =>
+        Promise.resolve({ messages: queue.shift() ?? [], turnRunning: true, turnError: null }),
+    },
     emit: (e) => events.push(e),
     persist: (kind, _name, payload) => {
       persisted.push({ kind, payload });
@@ -80,4 +83,30 @@ Deno.test("a failed drain does not fail the step", async () => {
     console.error = orig;
   }
   assert(logged.some((l) => l.includes("db down")));
+});
+
+// Cancelled from another worker: the row is no longer running, so the drain
+// took nothing, and the turn stops at this step instead of stepping on.
+Deno.test("a turn that is no longer running takes nothing and is stopped", async () => {
+  const stopped: Array<string | null> = [];
+  const persisted: unknown[] = [];
+  const steer = makeSteer({
+    sessionId: "s-1",
+    turnId: "t-1",
+    store: {
+      takeSteerableFollowUps: (_s: string, turnId: string) => {
+        assertEquals(turnId, "t-1", "the drain is scoped to this turn");
+        return Promise.resolve({ messages: [], turnRunning: false, turnError: "turn cancelled by user" });
+      },
+    },
+    emit: () => {},
+    persist: (_k, _n, p) => {
+      persisted.push(p);
+      return Promise.resolve();
+    },
+    onTurnStopped: (error) => stopped.push(error),
+  });
+  await assertRejects(() => steer.prepareStep({ messages: [u("go")] }), Error, "no longer running");
+  assertEquals(stopped, ["turn cancelled by user"]);
+  assertEquals(persisted, []);
 });

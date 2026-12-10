@@ -404,13 +404,35 @@ Deno.test("queueFollowUp records the originating child, and takeFollowUps reads 
 // result keeps riding the end-of-turn chain, which is what charges the wake
 // budget for it.
 Deno.test("takeSteerableFollowUps drains only rows with no child origin", async () => {
-  const { fn, calls } = fakeQuery([{ rows: [{ message: "use release mode" }] }]);
+  const { fn, calls } = fakeQuery([{
+    rows: [{ status: "running", error: null, messages: ["use release mode"] }],
+  }]);
   const store = createStore(fn as never);
-  assertEquals(await store.takeSteerableFollowUps("s-1"), ["use release mode"]);
+  assertEquals(await store.takeSteerableFollowUps("s-1", "t-1"), {
+    messages: ["use release mode"], turnRunning: true, turnError: null,
+  });
   assert(calls[0].sql.includes("DELETE FROM agents.turn_followups"));
   assert(calls[0].sql.includes("origin_child_session_id IS NULL"), calls[0].sql);
   assertStringIncludes(calls[0].sql, "ORDER BY created_at");
-  assertEquals(calls[0].params, ["s-1"]);
+  assertEquals(calls[0].params, ["s-1", "t-1"]);
+});
+
+// A turn cancelled from another worker keeps stepping until it notices; its
+// drain must take nothing (those messages are the next turn's) and say so —
+// in the same statement as the delete, so a concurrent cancel cannot slip
+// between the check and the drain.
+Deno.test("takeSteerableFollowUps drains nothing for a turn that is no longer running, and reports why", async () => {
+  const { fn, calls } = fakeQuery([{
+    rows: [{ status: "failed", error: "turn cancelled by user", messages: [] }],
+  }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.takeSteerableFollowUps("s-1", "t-1"), {
+    messages: [], turnRunning: false, turnError: "turn cancelled by user",
+  });
+  assertEquals(calls.length, 1, "one statement");
+  assertStringIncludes(calls[0].sql, "status = 'running'");
+  assertStringIncludes(calls[0].sql, "WHERE id = $2");
+  assertStringIncludes(calls[0].sql, "EXISTS (SELECT 1 FROM turn");
 });
 
 Deno.test("getHistory reads each turn's status and error (for the turn_aborted note)", async () => {

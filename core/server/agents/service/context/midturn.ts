@@ -16,7 +16,12 @@
 // to rebuild exactly what the model saw: `prefix` (the kept user messages,
 // the summary, and any kept message that is NOT one of this turn's own steps)
 // and `summarizedToolCallIds` (this turn's steps that the summary replaced).
-// Everything else replays from the turn's own steps.
+// Two counts cover what ids cannot: `steeredInPrefix`, how many of the turn's
+// steered messages (steer.ts, persisted as `user-message` steps, in order) sit
+// before the split — kept in the prefix or summarized, either way not to be
+// replayed from their own steps again — and `summarizedTextChars`, how much of
+// the turn's text (persisted once, as one concatenated `text` step) belonged
+// to summarized steps. Everything else replays from the turn's own steps.
 // deno-lint-ignore-file no-explicit-any
 import { type ContextConfig, estimateTokens, shouldCompact } from "./budget.ts";
 import { buildSummarizationRequest, flattenForSummary, runOnCompact, SUMMARY_WINDOW_SHARE } from "./compact.ts";
@@ -50,6 +55,8 @@ export interface MidTurnCheckpoint {
   summary: string;
   prefix: unknown[];
   summarizedToolCallIds: string[];
+  steeredInPrefix: number;
+  summarizedTextChars: number;
   tokensBefore: number;
   tokensAfter: number;
 }
@@ -91,6 +98,14 @@ export function selectUserMessages(msgs: any[], budgetTokens = USER_MESSAGE_BUDG
     break;
   }
   return kept;
+}
+
+function textChars(m: any): number {
+  if (typeof m.content === "string") return m.content.length;
+  if (!Array.isArray(m.content)) return 0;
+  let n = 0;
+  for (const p of m.content) if (p?.type === "text" && typeof p.text === "string") n += p.text.length;
+  return n;
 }
 
 function toolCallIds(msgs: any[]): string[] {
@@ -173,7 +188,14 @@ export function makeMidTurnCompactor(deps: {
   onCompact?: AgentConfig["onCompact"];
   hookCtx?: HookCtx;
 }) {
-  let state: { prefix: any[]; coveredLen: number; nonStepCount: number; summarizedIds: string[] } | undefined;
+  let state: {
+    prefix: any[];
+    coveredLen: number;
+    nonStepCount: number;
+    summarizedIds: string[];
+    steeredInPrefix: number;
+    summarizedTextChars: number;
+  } | undefined;
   // Raw message count the previous step was built from, to size what arrived since.
   let lastRawLen: number | undefined;
   // One failed summarization per turn is enough: retrying a broken summarizer
@@ -232,11 +254,23 @@ export function makeMidTurnCompactor(deps: {
     const nonStepCount = state ? state.nonStepCount : deps.initialMessageCount;
     const tailNonStep = plan.tail.slice(0, Math.max(0, nonStepCount - plan.splitIndex));
     const summarizedIds = [...new Set([...(state?.summarizedIds ?? []), ...toolCallIds(plan.summarize)])];
+    // This turn's own steps that the split moved out of the verbatim part:
+    // everything before the split that is not a non-step message. A user
+    // message there is a steered one (the turn's own user message and
+    // history are non-step), and an assistant message there carried text
+    // the summary now stands for.
+    const stepHead = effective.slice(nonStepCount, plan.splitIndex);
+    const steeredInPrefix = (state?.steeredInPrefix ?? 0) +
+      stepHead.filter((m) => m.role === "user" && !isSummaryMessage(m)).length;
+    const summarizedTextChars = (state?.summarizedTextChars ?? 0) +
+      stepHead.filter((m) => m.role === "assistant").reduce((n, m) => n + textChars(m), 0);
     state = {
       prefix: next,
       coveredLen: raw.length,
       nonStepCount: plan.users.length + 1 + tailNonStep.length,
       summarizedIds,
+      steeredInPrefix,
+      summarizedTextChars,
     };
     try {
       await deps.persist({
@@ -244,6 +278,8 @@ export function makeMidTurnCompactor(deps: {
         summary,
         prefix: [...plan.users, summaryMsg, ...tailNonStep],
         summarizedToolCallIds: summarizedIds,
+        steeredInPrefix,
+        summarizedTextChars,
         tokensBefore: inputTokens,
         tokensAfter,
       });

@@ -196,3 +196,35 @@ Deno.test("compactor honours the provider's observed prefill when it exceeds the
   assert(out);
   assertEquals(persisted.length, 1);
 });
+
+// What replay needs to skip that has no id: steered user messages (counted,
+// in order) and the text of summarized steps (counted in chars). Both
+// accumulate across compactions — a steered message kept verbatim in one
+// checkpoint's tail is summarized by the next.
+Deno.test("compactor counts the steered messages and step text a checkpoint covers, across compactions", async () => {
+  const { c, persisted } = compactor();
+  const withText = (text: string, id: string) => ({
+    role: "assistant",
+    content: [{ type: "text", text }, { type: "tool-call", toolCallId: id, toolName: "Read", input: {} }],
+  });
+  const msgs: any[] = [user("do the thing")];
+  for (let i = 1; i <= 6; i++) {
+    if (i === 5) msgs.push(user("STEERED"));
+    msgs.push(i === 1 || i === 5 ? withText(`PRE${i}`, `c-${i}`) : call(`c-${i}`));
+    msgs.push(result(`c-${i}`, String(i).repeat(3000)));
+  }
+  const first = await c.prepare({ messages: msgs, steps: [] });
+  assert(first);
+  assertEquals(persisted.length, 1);
+  assertEquals(persisted[0].steeredInPrefix, 0, "the steered message is in the kept tail, a step of its own");
+  assertEquals(persisted[0].summarizedTextChars, "PRE1".length);
+
+  const more = [...msgs];
+  for (let i = 7; i <= 9; i++) more.push(call(`c-${i}`), result(`c-${i}`, String(i).repeat(3000)));
+  const second = await c.prepare({ messages: more, steps: [] });
+  assert(second);
+  assertEquals(persisted.length, 2);
+  assertEquals(persisted[1].steeredInPrefix, 1, "now before the split: covered by the prefix");
+  assertEquals(persisted[1].summarizedTextChars, "PRE1".length + "PRE5".length);
+  assertEquals(JSON.stringify(second).split("STEERED").length - 1, 1);
+});

@@ -88,9 +88,13 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
   // is exactly what the model saw for the rest of the turn. Filtering by id,
   // not by position, matters: a summarized step's tool-result can be persisted
   // AFTER the checkpoint (the stream consumer lags the SDK's step loop).
+  // Steered messages and text are skipped by count instead (`steeredInPrefix`
+  // user-message steps, `summarizedTextChars` of the turn's text): neither
+  // has an id, both are persisted in order, and the prefix already holds the
+  // steered messages it kept while the summary stands for the rest.
   let scopeStart = 0;
   let summary: string | null = null;
-  let midTurn: { prefix: ModelMessage[]; summarized: Set<string> } | null = null;
+  let midTurn: { prefix: ModelMessage[]; summarized: Set<string>; steered: number; textChars: number } | null = null;
   for (const [i, t] of turns.entries()) {
     for (const step of t.steps) {
       if (step.kind !== "compaction") continue;
@@ -99,9 +103,20 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
       // (see handler.ts's persist), but resumption here is by ARRAY POSITION —
       // the checkpoint step hangs off the last replaced turn, so `i + 1` is
       // the resume point.
-      const p = step.payload as { summary?: string; prefix?: ModelMessage[]; summarizedToolCallIds?: string[] };
+      const p = step.payload as {
+        summary?: string;
+        prefix?: ModelMessage[];
+        summarizedToolCallIds?: string[];
+        steeredInPrefix?: number;
+        summarizedTextChars?: number;
+      };
       if (isMidTurnCheckpoint(p)) {
-        midTurn = { prefix: p.prefix ?? [], summarized: new Set(p.summarizedToolCallIds ?? []) };
+        midTurn = {
+          prefix: p.prefix ?? [],
+          summarized: new Set(p.summarizedToolCallIds ?? []),
+          steered: p.steeredInPrefix ?? 0,
+          textChars: p.summarizedTextChars ?? 0,
+        };
         summary = null;
         scopeStart = i;
       } else {
@@ -125,6 +140,8 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
     // (or was deliberately truncated/dropped there), and its summarized steps
     // are in the summary.
     const summarized = midTurn && turnIndex === 0 ? midTurn.summarized : null;
+    let skipSteered = summarized ? midTurn!.steered : 0;
+    let skipText = summarized ? midTurn!.textChars : 0;
     if (!summarized) {
       msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
     }
@@ -142,15 +159,23 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
     for (const s of t.steps) {
       const p = (s.payload ?? {}) as Record<string, unknown>;
       if (s.kind === "user-message") {
-        if (typeof p.text === "string") steered.push(p.text);
+        if (skipSteered > 0) skipSteered--;
+        else if (typeof p.text === "string") steered.push(p.text);
         continue;
+      }
+      let text = typeof p.text === "string" ? p.text : undefined;
+      if (s.kind === "text" && text !== undefined && skipText > 0) {
+        const cut = Math.min(skipText, text.length);
+        skipText -= cut;
+        text = text.slice(cut);
+        if (!text) continue;
       }
       if (summarized && (s.kind === "tool-call" || s.kind === "tool-result") && summarized.has(String(p.toolCallId))) {
         continue;
       }
       if (s.kind === "text" || s.kind === "tool-call") flushSteered();
-      if (s.kind === "text" && typeof p.text === "string") {
-        msgs.push({ role: "assistant", content: [{ type: "text", text: p.text }] });
+      if (s.kind === "text" && text !== undefined) {
+        msgs.push({ role: "assistant", content: [{ type: "text", text }] });
       } else if (s.kind === "tool-call") {
         msgs.push({
           role: "assistant",

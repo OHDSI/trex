@@ -279,6 +279,11 @@ export interface ToolContext {
   // wired (e.g. /chat's stateless buildSdkTools call, or a test that never
   // sets ToolBuildCtx.store).
   activateTools?: (names: string[]) => Promise<void>;
+  // The turn's abort signal (ai's per-call abortSignal): aborted when the
+  // turn is cancelled (the cancel route) or stopped (agent_stop). A tool that
+  // runs for long can listen to it and stop. Optional, same posture as
+  // emit/sql: absent when the caller wired no signal.
+  signal?: AbortSignal;
 }
 
 // deno-lint-ignore no-explicit-any

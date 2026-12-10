@@ -18,6 +18,17 @@ export interface FollowUp {
   originChildSessionId: string | null;
 }
 
+/**
+ * What a steering drain (takeSteerableFollowUps) found: the messages it took,
+ * and whether the turn it drained for is still running. A turn that is not
+ * took nothing; `turnError` says why it ended (e.g. TURN_CANCELLED_ERROR).
+ */
+export interface SteerDrain {
+  messages: string[];
+  turnRunning: boolean;
+  turnError: string | null;
+}
+
 // ChildAgent.status is a DISPLAY value derived from the child's latest turn —
 // it is never a value written to a DB column (agents.turns' CHECK constraint
 // only permits running/completed/failed; there is no 'stopped'). A child with
@@ -567,17 +578,37 @@ export function createStore(query: QueryFn) {
     // child's result is left for the end-of-turn chain, which is what reads
     // its origin and charges the wake budget for it; steering it into the
     // running turn would skip both.
-    async takeSteerableFollowUps(sessionId: string): Promise<string[]> {
+    //
+    // Only while `turnId` is still running, in the same statement: a turn
+    // cancelled (or stopped, or reaped) from another worker keeps stepping
+    // here until it notices, and must not drain messages meant for the next
+    // turn. FOR SHARE makes the check and the delete agree with a concurrent
+    // cancel — whichever commits first wins, never half of each. The turn's
+    // status and error come back so the caller can stop it the right way.
+    async takeSteerableFollowUps(sessionId: string, turnId: string): Promise<SteerDrain> {
       const r = await query(
-        `WITH taken AS (
+        `WITH turn AS (
+           SELECT status, error FROM agents.turns WHERE id = $2 FOR SHARE
+         ), taken AS (
            DELETE FROM agents.turn_followups
             WHERE session_id = $1 AND origin_child_session_id IS NULL
+              AND EXISTS (SELECT 1 FROM turn WHERE status = 'running')
            RETURNING message, created_at
          )
-         SELECT message FROM taken ORDER BY created_at`,
-        [sessionId],
+         SELECT (SELECT status FROM turn) AS status,
+                (SELECT error FROM turn) AS error,
+                COALESCE((SELECT array_agg(message ORDER BY created_at) FROM taken), ARRAY[]::text[]) AS messages`,
+        [sessionId, turnId],
       );
-      return r.rows.map((row: { message: string }) => row.message);
+      const row = r.rows[0] as { status: string | null; error: string | null; messages: string[] | null } | undefined;
+      // Postgres always returns the one row; no row at all is a fake store
+      // that does not model this query, which has nothing queued.
+      if (!row) return { messages: [], turnRunning: true, turnError: null };
+      return {
+        messages: row.messages ?? [],
+        turnRunning: row.status === "running",
+        turnError: row.error ?? null,
+      };
     },
 
     // denyApprovalsForTurns over this store's query — the cancel route uses it

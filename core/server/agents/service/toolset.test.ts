@@ -1325,6 +1325,49 @@ Deno.test("buildSdkTools: two modifiesState tools of one turn run one at a time"
   assertEquals(log, ["EditA start", "EditA end", "EditB start", "EditB end"]);
 });
 
+// A call queued behind the lock when its turn is cancelled must not run once
+// the lock frees: the turn is over, and its state-changing work with it.
+Deno.test("buildSdkTools: a call still waiting for the lock when its turn is aborted never runs", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  b.resolve();
+  Object.assign(agent.tools, lockAgentTools(log, { EditA: a.promise, EditB: b.promise }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const controller = new AbortController();
+  // deno-lint-ignore no-explicit-any
+  const exec = (name: string) => (tools as Record<string, any>)[name].execute({}, {
+    toolCallId: name, messages: [], abortSignal: controller.signal,
+  });
+  const pa = exec("EditA");
+  const pb = exec("EditB");
+  await settle();
+  controller.abort("turn cancelled by user");
+  a.resolve();
+  await pa;
+  await assertRejects(() => pb, Error, "aborted");
+  assertEquals(log, ["EditA start", "EditA end"], "EditB must not start after the abort");
+});
+
+// The signal reaches the tool itself, so a long-running tool can stop too.
+Deno.test("buildSdkTools: an authored tool gets the turn's abort signal in its context", async () => {
+  const agent = await loadAgent(TOY);
+  let seen: AbortSignal | undefined;
+  agent.tools.Probe = {
+    description: "probe", inputSchema: { type: "object", properties: {} },
+    execute: (_i: unknown, ctx: { signal?: AbortSignal }) => {
+      seen = ctx.signal;
+      return Promise.resolve("ok");
+    },
+  } as never;
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const controller = new AbortController();
+  // deno-lint-ignore no-explicit-any
+  await (tools as Record<string, any>).Probe.execute({}, { toolCallId: "p", messages: [], abortSignal: controller.signal });
+  assertEquals(seen, controller.signal);
+});
+
 Deno.test("buildSdkTools: read-only tools of one turn run concurrently", async () => {
   const agent = await loadAgent(TOY);
   const log: string[] = [];

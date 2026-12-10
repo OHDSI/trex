@@ -37,7 +37,7 @@ import { estimatePrefixTokens, estimateTokens, type ContextConfig } from "./cont
 import { maybeCompact } from "./context/compact.ts";
 import { partitionTools } from "./context/toolsplit.ts";
 import { SUMMARY_PREFIX } from "./context/prompts.ts";
-import { createSpawnCapabilities, type SpawnCapabilities } from "./spawn.ts";
+import { createSpawnCapabilities, type SpawnCapabilities, stopChildSession } from "./spawn.ts";
 import { MAX_CONSECUTIVE_WAKES } from "./orchestration.ts";
 // Shared with service/sweep.ts's periodic reap path so a parent sees ONE
 // consistent message for "your child's worker stopped responding" whichever
@@ -580,11 +580,15 @@ function startTurn(
       // neither side able to move — the human is waiting on the queued reply to
       // be seen, and the running turn is waiting on a click that will never
       // come because the human already replied in words. Deny the pending gate
-      // so the parked awaitApproval returns immediately and the coder revises;
-      // the reply queued just below rides the very next turn as that revision's
-      // driving instruction, matching the skill's existing "Deny -> relay the
-      // team's changes, have the coder revise, gate again" semantics
-      // (facilitate-coding-task.md).
+      // so the parked awaitApproval returns immediately and the coder revises.
+      // The reply is queued FIRST, before the denial: the denied gate lets the
+      // running turn go on to its next step at once, and that step's steering
+      // drain (steer.ts) takes the reply straight into the same turn — the
+      // reply reaches the coder's revision at its next step rather than
+      // waiting for the turn to end. Denying first would race that drain and
+      // could let the step run without it. This matches the skill's existing
+      // "Deny -> relay the team's changes, have the coder revise, gate again"
+      // semantics (facilitate-coding-task.md).
       //
       // Deliberately narrow: only a gate the incoming text does NOT already
       // match is denied here. A caller that never pre-checks the gate (only
@@ -605,6 +609,23 @@ function startTurn(
       // they're answering the gate at all? Only deny when BOTH hold: the
       // composed text isn't a clean resolution (matchGateText -> null) AND
       // the underlying words plausibly are about the gate.
+      try {
+        // A wake that lost to a running turn puts its text back WITH its
+        // origin, so the turn that eventually drains it knows this particular
+        // row is a child's result and not somebody asking for something. The
+        // origin travels on the row itself (V10), so "if you can see the
+        // result, you can see why it is here" is true by construction rather
+        // than by getting two writes in the right order.
+        await deps.store.queueFollowUp(sessionId, asText(message), wokenByChildId);
+      } catch (e) {
+        // Distinct from the "turn crashed" catch below: no turn was ever
+        // created on this path, so that wording would misdescribe a queue
+        // write failure as a turn failure. The gate is left pending: denying
+        // it for a reply that was lost would leave the turn revising with no
+        // instruction, where a pending gate can still be answered.
+        console.error(`agents: follow-up queue write failed for session ${sessionId} (message dropped):`, e);
+        return;
+      }
       let deniedPendingGate = false;
       try {
         const pending = await deps.store.getSinglePendingApproval(sessionId);
@@ -622,39 +643,25 @@ function startTurn(
         }
       } catch (e) {
         // Never let a pending-gate check failure escape to the outer "turn
-        // crashed" catch (no turn was created/touched on this path) or block
-        // the queue write below — degrade to "queue without resolving",
-        // same posture as the reap-failure branch above.
-        console.error(`agents: pending-gate check failed for session ${sessionId} (queueing without resolving):`, e);
+        // crashed" catch (no turn was created/touched on this path) — degrade
+        // to "queued without resolving", same posture as the reap-failure
+        // branch above.
+        console.error(`agents: pending-gate check failed for session ${sessionId} (queued without resolving):`, e);
       }
-      try {
-        // A wake that lost to a running turn puts its text back WITH its
-        // origin, so the turn that eventually drains it knows this particular
-        // row is a child's result and not somebody asking for something. The
-        // origin travels on the row itself (V10), so "if you can see the
-        // result, you can see why it is here" is true by construction rather
-        // than by getting two writes in the right order.
-        await deps.store.queueFollowUp(sessionId, asText(message), wokenByChildId);
-        // Queued messages previously vanished with no acknowledgement until
-        // the next turn happened to fold them in. message.queued is a
-        // turn-agnostic trex extension to the event
-        // vocabulary (same pattern as session.waiting/session.failed in
-        // events.ts — live-only, not persisted/replayed) so it reaches
-        // whichever channel delivery subscription is already live for this
-        // session's running turn (delivery.ts passes through any event with
-        // no turnId to every active subscriber). The Discord adapter turns
-        // it into a one-line reply (see discord.ts's builtinEvents) rather
-        // than a message reaction, since the original Discord message id
-        // isn't threaded through session state to react to. `deniedPendingGate`
-        // lets that ack say what actually happened instead of always
-        // implying the ball is still in the running turn's court.
-        publish(sessionId, { type: "message.queued", data: { text: asText(message), deniedPendingGate } });
-      } catch (e) {
-        // Distinct from the "turn crashed" catch below: no turn was ever
-        // created on this path, so that wording would misdescribe a queue
-        // write failure as a turn failure.
-        console.error(`agents: follow-up queue write failed for session ${sessionId} (message dropped):`, e);
-      }
+      // Queued messages previously vanished with no acknowledgement until
+      // the next turn happened to fold them in. message.queued is a
+      // turn-agnostic trex extension to the event
+      // vocabulary (same pattern as session.waiting/session.failed in
+      // events.ts — live-only, not persisted/replayed) so it reaches
+      // whichever channel delivery subscription is already live for this
+      // session's running turn (delivery.ts passes through any event with
+      // no turnId to every active subscriber). The Discord adapter turns
+      // it into a one-line reply (see discord.ts's builtinEvents) rather
+      // than a message reaction, since the original Discord message id
+      // isn't threaded through session state to react to. `deniedPendingGate`
+      // lets that ack say what actually happened instead of always
+      // implying the ball is still in the running turn's court.
+      publish(sessionId, { type: "message.queued", data: { text: asText(message), deniedPendingGate } });
       return;
     }
 
@@ -1032,6 +1039,19 @@ function startTurn(
       }
       return;
     }
+    // What makes agent_stop (a child) and POST .../cancel (any session) an
+    // interrupt rather than only an abandonment, for a turn running on THIS
+    // worker: the controller is registered under the session id and its
+    // signal goes to streamText. Cleared in the `finally` below, which is
+    // also what keeps the registry from leaking. See aborts.ts for the
+    // per-worker limitation this deliberately does not paper over.
+    //
+    // Registered the moment the turn row exists — before turn.started and the
+    // several reads below. A cancel in that window used to find no controller,
+    // mark the row failed in the database and leave the turn running here
+    // anyway. Now it aborts this signal, and the turn ends as cancelled as
+    // soon as it reaches the model call.
+    const abort = registerTurnAbort(sessionId);
     // Surface the freshly-created turn id to the caller (the channel layer uses
     // it to scope its background delivery to THIS turn) BEFORE publishing any
     // event, so a subscriber registered here can't miss the turn's events.
@@ -1086,13 +1106,6 @@ function startTurn(
     // Built once, reused by both the success and failure delivery calls
     // below — see buildDeliverDeps' own comment.
     const deliverDeps = buildDeliverDeps(deps);
-    // What makes agent_stop (a child) and POST .../cancel (any session) an
-    // interrupt rather than only an abandonment, for a turn running on THIS
-    // worker: the controller is registered under the session id and its
-    // signal goes to streamText. Cleared in the `finally` below, which is
-    // also what keeps the registry from leaking. See aborts.ts for the
-    // per-worker limitation this deliberately does not paper over.
-    const abort = registerTurnAbort(sessionId);
     try {
       // The cut-over: an engine executes the whole turn on its own loop, so
       // none of runTurn's model/tool wiring applies to it (see delegate.ts).
@@ -1141,6 +1154,7 @@ function startTurn(
           escalate: resolveEscalate(deps),
           retrySleep: deps.retrySleep,
           abortSignal: abort.signal,
+          abortTurn: (reason) => abort.abort(reason),
         });
       }
       // Fix round 1 (2026-08-27-agent-orchestration, tasks 12-13 review):
@@ -1291,6 +1305,34 @@ function startTurn(
       clearTurnAbort(sessionId, abort);
     }
   })().catch((e) => console.error("agents: turn crashed:", e));
+}
+
+// The cancel route's half of stopping a session: every child still running
+// is stopped the way agent_stop stops one, and whatever gate its turn is
+// parked on is denied. Returns how many were stopped. Never throws — a child
+// that cannot be stopped is logged and the cancel of the session itself
+// still stands.
+async function stopLiveChildren(store: AgentStore, sessionId: string): Promise<number> {
+  let children;
+  try {
+    children = await store.listChildren(sessionId, { liveOnly: true });
+  } catch (e) {
+    console.error(`agents: cancel could not list session ${sessionId}'s children:`, e);
+    return 0;
+  }
+  let stopped = 0;
+  for (const child of children) {
+    if (child.status !== "running") continue;
+    try {
+      const turn = await store.getRunningTurn(child.agentId);
+      await stopChildSession(store, child.agentId);
+      if (turn) await store.denyTurnApprovals([turn.id]);
+      stopped++;
+    } catch (e) {
+      console.error(`agents: cancel could not stop child ${child.agentId} of session ${sessionId}:`, e);
+    }
+  }
+  return stopped;
 }
 
 // Reads back a just-finished turn's result the same way spawn.ts's
@@ -1789,6 +1831,11 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     // discarded (finishTurn only wins a `running` row). Either way any gate
     // the turn is parked on is denied, so a late click cannot answer it.
     // Queued messages stay queued: the next message drains them.
+    //
+    // The session's live children are stopped too, exactly as agent_stop
+    // stops one (spawn.ts's stopChildSession) plus their gates denied:
+    // otherwise they keep running, and their results wake the session the
+    // user just stopped.
     const cancelRoute = path.match(/^\/eve\/v1\/session\/([^/]+)\/cancel$/);
     if (cancelRoute && req.method === "POST") {
       const [, sessionId] = cancelRoute;
@@ -1804,8 +1851,9 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
           console.error(`agents: cancel could not deny turn ${running.id}'s approvals:`, e)
         );
       }
+      const stoppedChildren = await stopLiveChildren(store, sessionId);
       if (local) return json({ cancelled: true });
-      if (!running) return json({ cancelled: false });
+      if (!running) return json({ cancelled: stoppedChildren > 0 });
       const marked = await store.failTurnsForSession(sessionId, TURN_CANCELLED_ERROR);
       if (marked > 0) {
         publish(sessionId, {
