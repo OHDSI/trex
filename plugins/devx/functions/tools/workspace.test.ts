@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
-import { PROJECT_INSTRUCTIONS_BUDGET, readLayeredProjectInstructions } from "./workspace.ts";
+import { PROJECT_INSTRUCTIONS_BUDGET, readLayeredProjectInstructions, readProjectRules } from "./workspace.ts";
 
 async function tree(files: Record<string, string>): Promise<string> {
   const root = await Deno.makeTempDir({ prefix: "devx-layered-instructions-" });
@@ -61,4 +61,62 @@ Deno.test("layered instructions: total output stays within the 32 KiB budget and
   assert(new TextEncoder().encode(out).length <= PROJECT_INSTRUCTIONS_BUDGET, "output exceeds the budget");
   assertStringIncludes(out, "## sub/AGENTS.md");
   assert(!out.includes("never reached"));
+});
+
+// A workspace is user/agent-writable: an instruction file symlinked outside
+// it (e.g. AGENTS.md -> /proc/self/environ) must not pull server-side
+// content into the prompt.
+async function secretOutside(): Promise<string> {
+  const dir = await Deno.makeTempDir({ prefix: "devx-outside-" });
+  const secret = `${dir}/environ`;
+  await Deno.writeTextFile(secret, "ANTHROPIC_API_KEY=sk-leak");
+  return secret;
+}
+
+Deno.test("layered instructions: a symlink pointing outside the workspace is skipped", async () => {
+  const root = await tree({ "TREX.md": "trex rules" });
+  await Deno.symlink(await secretOutside(), `${root}/AGENTS.md`);
+  const out = await readLayeredProjectInstructions(root, root);
+  assert(out !== undefined);
+  assert(!out.includes("sk-leak"), "symlink target leaked into instructions");
+  assertStringIncludes(out, "trex rules");
+});
+
+Deno.test("layered instructions: a symlinked directory leading outside is not followed", async () => {
+  const root = await tree({ "AGENTS.md": "root rules" });
+  const outsideDir = (await secretOutside()).replace(/\/environ$/, "");
+  await Deno.writeTextFile(`${outsideDir}/AGENTS.md`, "outside sk-leak");
+  await Deno.symlink(outsideDir, `${root}/sub`);
+  const out = await readLayeredProjectInstructions(root, `${root}/sub`);
+  assert(out !== undefined && !out.includes("sk-leak"), "followed a directory symlink out of the workspace");
+  assertStringIncludes(out, "root rules");
+});
+
+Deno.test("layered instructions: /proc/self/environ via symlink is never read", async () => {
+  const root = await tree({});
+  await Deno.symlink("/proc/self/environ", `${root}/AGENTS.md`);
+  assertEquals(await readLayeredProjectInstructions(root, root), undefined);
+});
+
+Deno.test("layered instructions: a symlink to a file inside the workspace is still read", async () => {
+  const root = await tree({ "docs/rules.md": "shared rules" });
+  await Deno.symlink(`${root}/docs/rules.md`, `${root}/AGENTS.md`);
+  assertStringIncludes((await readLayeredProjectInstructions(root, root))!, "shared rules");
+});
+
+Deno.test("readProjectRules: skips a symlinked TREX.md and falls back to a real AI_RULES.md", async () => {
+  const root = await tree({ "AI_RULES.md": "legacy rules" });
+  await Deno.symlink(await secretOutside(), `${root}/TREX.md`);
+  assertEquals(await readProjectRules(root), "legacy rules");
+});
+
+Deno.test("readProjectRules: a symlink out of the workspace alone yields undefined", async () => {
+  const root = await tree({});
+  await Deno.symlink(await secretOutside(), `${root}/TREX.md`);
+  assertEquals(await readProjectRules(root), undefined);
+});
+
+Deno.test("readProjectRules: a regular file still reads", async () => {
+  const root = await tree({ "TREX.md": "trex rules" });
+  assertEquals(await readProjectRules(root), "trex rules");
 });

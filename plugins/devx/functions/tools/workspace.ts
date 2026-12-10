@@ -51,9 +51,8 @@ export const PROJECT_RULES_FILES = ["TREX.md", "AI_RULES.md"] as const;
  * back to the legacy AI_RULES.md. Returns undefined if neither exists. */
 export async function readProjectRules(workspacePath: string): Promise<string | undefined> {
   for (const name of PROJECT_RULES_FILES) {
-    try {
-      return await Deno.readTextFile(`${workspacePath}/${name}`);
-    } catch { /* try next candidate */ }
+    const content = await readIfFile(join(workspacePath, name), workspacePath);
+    if (content !== undefined) return content;
   }
   return undefined;
 }
@@ -83,10 +82,18 @@ function rootToCwd(root: string, cwd: string): string[] {
   return dirs;
 }
 
-async function readIfFile(path: string): Promise<string | undefined> {
+/** Read `path` only if it resolves to a regular file inside `root`. The
+ * workspace is writable by users and agents, so an instruction file (or a
+ * directory on the way to it) symlinked elsewhere — AGENTS.md ->
+ * /proc/self/environ — must not pull host content into the prompt. Symlinks
+ * that stay inside the workspace are fine. */
+async function readIfFile(path: string, root: string): Promise<string | undefined> {
   try {
-    if (!(await Deno.stat(path)).isFile) return undefined;
-    return await Deno.readTextFile(path);
+    const [real, realRoot] = await Promise.all([Deno.realPath(path), Deno.realPath(root)]);
+    const rel = relative(realRoot, real);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+    if (!(await Deno.stat(real)).isFile) return undefined;
+    return await Deno.readTextFile(real);
   } catch {
     return undefined;
   }
@@ -105,7 +112,7 @@ export async function readLayeredProjectInstructions(
   for (const dir of rootToCwd(root, cwd)) {
     for (const name of INSTRUCTION_FILES) {
       const path = join(dir, name);
-      const content = await readIfFile(path);
+      const content = await readIfFile(path, root);
       if (content !== undefined) sections.push(`## ${relative(root, path)}\n${content.trimEnd()}`);
     }
   }
