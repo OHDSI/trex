@@ -66,9 +66,14 @@ export const taskGetTool: ToolDefinition<{
   async execute(args, ctx) {
     const { task_id } = args;
 
+    // Scoped to the conversation like TaskStop: an id alone must not reach
+    // another chat's task; an empty chatId is an unverified chat.
+    if (!ctx.chatId) {
+      return `Task not found: ${task_id}`;
+    }
     const result = await ctx.sql(
-      `SELECT id, content, status, created_at, updated_at FROM devx.agent_todos WHERE id = $1`,
-      [task_id],
+      `SELECT id, content, status, created_at, updated_at FROM devx.agent_todos WHERE id = $1 AND chat_id = $2`,
+      [task_id, ctx.chatId],
     );
 
     if (result.rows.length === 0) {
@@ -142,23 +147,31 @@ export const taskUpdateTool: ToolDefinition<{
   async execute(args, ctx) {
     const { task_id, status, content } = args;
 
-    if (status && content) {
-      await ctx.sql(
-        `UPDATE devx.agent_todos SET status = $1, content = $2, updated_at = NOW() WHERE id = $3`,
-        [status, content, task_id],
-      );
-    } else if (status) {
-      await ctx.sql(
-        `UPDATE devx.agent_todos SET status = $1, updated_at = NOW() WHERE id = $2`,
-        [status, task_id],
-      );
-    } else if (content) {
-      await ctx.sql(
-        `UPDATE devx.agent_todos SET content = $1, updated_at = NOW() WHERE id = $2`,
-        [content, task_id],
-      );
-    } else {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (status) {
+      params.push(status);
+      sets.push(`status = $${params.length}`);
+    }
+    if (content) {
+      params.push(content);
+      sets.push(`content = $${params.length}`);
+    }
+    if (sets.length === 0) {
       return "No updates provided. Specify status or content to update.";
+    }
+    // Scoped to the conversation like TaskStop: an id alone must not reach
+    // another chat's task; an empty chatId is an unverified chat.
+    if (!ctx.chatId) {
+      return `Error: task ${task_id} not found in this conversation (no verified chat)`;
+    }
+    params.push(task_id, ctx.chatId);
+    const result = await ctx.sql(
+      `UPDATE devx.agent_todos SET ${sets.join(", ")}, updated_at = NOW() WHERE id = $${params.length - 1} AND chat_id = $${params.length} RETURNING id`,
+      params,
+    );
+    if (result.rows.length === 0) {
+      return `Error: task ${task_id} not found in this conversation`;
     }
 
     return "Task updated";
