@@ -74,6 +74,9 @@ const REPLAYABLE = new Set([
   "turn.completed",
   "turn.failed",
   "tool.event",
+  // user-message → message.steered: a message steered into the running turn
+  // (core's service/steer.ts) is a stored step like the others.
+  "message.steered",
 ]);
 
 // One tool call the coder has parked on, waiting for a human. Mirrors
@@ -351,6 +354,27 @@ export async function resolveCodeApproval(
   const detail = await res.json().catch(() => ({}));
   const message = (detail as { error?: unknown }).error;
   return { resolved: false, error: `${res.status}: ${typeof message === "string" ? message : "approval not resolved"}` };
+}
+
+// Interrupt the coder's running turn (handler.ts's additive
+// POST /eve/v1/session/:id/cancel). `cancelled: false` with no error means the
+// coder was idle — nothing to stop. A refusal (403/404) is reported, not
+// thrown, like resolveCodeApproval: only the caller knows what to tell the
+// channel.
+export async function cancelCodeTurn(
+  client: TokioClient,
+  args: { codeSessionId: string; userId?: string },
+): Promise<{ cancelled: boolean; error?: string }> {
+  const res = await client.req(`${CODE_BASE}/eve/v1/session/${args.codeSessionId}/cancel`, {
+    method: "POST",
+    headers: headers(args.userId),
+    body: "{}",
+  });
+  if (res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { cancelled?: unknown };
+    return { cancelled: body.cancelled === true };
+  }
+  return { cancelled: false, error: `${res.status}:${await serverDetail(res)}`.trim() };
 }
 
 // A stream that is already SUBSCRIBED but not yet consumed. The split exists so

@@ -1,7 +1,7 @@
 // plugins/claw/agent/lib/code-session.test.ts
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import { FakeTime } from "jsr:@std/testing/time";
-import { attachCodeStream, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
+import { attachCodeStream, cancelCodeTurn, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
 
 function ndjson(...events: unknown[]): Response {
   const body = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
@@ -514,6 +514,61 @@ Deno.test("a gate visible on the stream AND via the pending-approval query still
   assertEquals(res.reason, "input-requested");
   assertEquals(res.pending.length, 1);
   assertEquals(res.pending[0].requestId, "req-9");
+});
+
+// A message steered into the coder's running turn is a stored step on the
+// server (a `user-message` row), so it occupies a stream position like any
+// other replayable event — not counting it would leave the cursor one behind.
+Deno.test("a steered message counts toward the cursor", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson(
+    { type: "message.steered", data: { turnId: "t", text: "use staging" } },
+    { type: "message.completed", data: { message: "done" } },
+    { type: "session.waiting", data: { wait: "next-user-message" } },
+  );
+  const { client } = fakeClient([cont, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 5 });
+  assertEquals(res.nextCursor, 7);
+});
+
+// A turn the team cancelled ends the read like any failure (the coder stops).
+Deno.test("a cancelled coder turn ends the read as a failure", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson({ type: "turn.failed", data: { turnId: "t", message: "turn cancelled by user", cancelled: true } });
+  const { client } = fakeClient([cont, stream]);
+  await assertRejects(
+    () => runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 }),
+    Error,
+    "turn cancelled by user",
+  );
+});
+
+Deno.test("cancelCodeTurn posts the cancel route with the usual headers and reports what it stopped", async () => {
+  const { client, reqs } = fakeClient([new Response(JSON.stringify({ cancelled: true }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u1" }), { cancelled: true });
+  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-12/cancel`);
+  assertEquals(reqs[0].init.method, "POST");
+  assertEquals(reqs[0].init.headers["x-user-id"], "u1");
+  assertEquals(reqs[0].init.headers["content-type"], "application/json");
+});
+
+Deno.test("cancelCodeTurn reports an idle coder as not cancelled", async () => {
+  const { client } = fakeClient([new Response(JSON.stringify({ cancelled: false }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12" }), { cancelled: false });
+});
+
+Deno.test("cancelCodeTurn reports a refusal instead of throwing", async () => {
+  const { client } = fakeClient([
+    new Response(JSON.stringify({ error: "a turn can only be cancelled by the session owner" }), { status: 403 }),
+  ]);
+  const out = await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u2" });
+  assertEquals(out.cancelled, false);
+  assertStringIncludes(out.error ?? "", "403");
+  assertStringIncludes(out.error ?? "", "session owner");
 });
 
 Deno.test("resolveCodeApproval posts the decision to the approval route and reports success", async () => {

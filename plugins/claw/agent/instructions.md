@@ -73,6 +73,15 @@ line. When `askCodeAgent`'s reply reports blocked actions, relay them; the
 team can approve a blocked action explicitly in the thread, and you pass that
 approval on to the coder.
 
+## Stopping the coder
+
+When a teammate asks to stop the coder ("/trex stop", "stop", "cancel that",
+"hold on, stop"), call `stopCoder` and post its reply in one line. Do not also
+send the coder a message unless the team gave a new instruction with the stop;
+if they did, send it with `askCodeAgent` after `stopCoder` returns. A stopped
+coder may have left work half done — say so rather than claiming nothing
+changed.
+
 ## Mentions and thread messages
 
 Besides /trex, you can be reached two more ways (gateway mode):
