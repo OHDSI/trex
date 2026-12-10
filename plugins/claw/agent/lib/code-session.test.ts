@@ -1,7 +1,7 @@
 // plugins/claw/agent/lib/code-session.test.ts
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import { FakeTime } from "jsr:@std/testing/time";
-import { attachCodeStream, cancelCodeTurn, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
+import { attachCodeStream, cancelCodeTurn, listAutoReviews, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
 
 function ndjson(...events: unknown[]): Response {
   const body = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
@@ -899,6 +899,26 @@ Deno.test("runCodeTurn in auto mode reports what the reviewer decided during the
   assertEquals(res.autoReviews, reviews);
   const get = reqs.find((r) => r.url.includes("/auto-reviews"));
   assert(get && /\/eve\/v1\/session\/code-1\/auto-reviews\?since=\d{4}-/.test(get.url), get?.url);
+});
+
+Deno.test("runCodeTurn lists reviews from the caller's cursor when it has one", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: [] });
+  await runCodeTurn(client, {
+    codeSessionId: null,
+    message: "build",
+    startCursor: 0,
+    approvalMode: "auto",
+    autoReviewSince: "2026-12-01T10:00:00.123Z",
+  });
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get?.url.endsWith(`since=${encodeURIComponent("2026-12-01T10:00:00.123Z")}`), get?.url);
+});
+
+Deno.test("listAutoReviews is best effort", async () => {
+  const failing: TokioClient = { req: () => Promise.reject(new Error("down")) };
+  assertEquals(await listAutoReviews(failing, "code-1", "2026-12-01T10:00:00.000Z"), undefined);
 });
 
 Deno.test("runCodeTurn in ask mode does not ask for reviews", async () => {

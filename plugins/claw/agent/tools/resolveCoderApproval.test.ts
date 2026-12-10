@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import { resolveCore } from "./resolveCoderApproval.ts";
-import type { AttachedStream, PendingApproval, TokioClient, TurnResult } from "../lib/code-session.ts";
+import type { AttachedStream, AutoReview, PendingApproval, TokioClient, TurnResult } from "../lib/code-session.ts";
 
 function fakeSql(row?: Record<string, unknown>) {
   const store = new Map<string, Record<string, unknown>>();
@@ -9,6 +9,11 @@ function fakeSql(row?: Record<string, unknown>) {
     if (sql.startsWith("SELECT")) {
       const r = store.get(String(params[0]));
       return Promise.resolve({ rows: r ? [r] : [] });
+    }
+    // setAutoReviewSince writes only its own column.
+    if (sql.includes("auto_review_since")) {
+      store.set(String(params[0]), { ...(store.get(String(params[0])) ?? {}), auto_review_since: params[1] });
+      return Promise.resolve({ rows: [] });
     }
     store.set(String(params[0]), {
       session_id: params[0],
@@ -248,4 +253,76 @@ Deno.test("a decision whose events publish immediately is still collected — th
   assertEquals(out.parked, true);
   assertStringIncludes(String(out.reply), "req-2");
   assert(Number(sql.store.get("s1")?.event_cursor) > 7);
+});
+
+// The reviews the coder's reviewer made after the turn resumed are listed from
+// the thread's cursor and reported once, on both ends of the re-attach.
+function listing(reviews: AutoReview[] | undefined) {
+  const calls: Array<{ codeSessionId: string; since: string }> = [];
+  return {
+    calls,
+    listReviews: (codeSessionId: string, since: string) => {
+      calls.push({ codeSessionId, since });
+      return Promise.resolve(reviews);
+    },
+  };
+}
+
+Deno.test("resolveCore reports the reviews made after the turn resumed and advances the cursor", async () => {
+  const sql = fakeSql({ ...ROW, auto_review_since: "2026-12-01T10:00:00.000Z" });
+  const t = deps();
+  const l = listing([
+    { tool: "Bash", decision: "approve", rationale: null, createdAt: "2026-12-01T10:00:00.000Z" },
+    { tool: "Bash", decision: "approve", rationale: null, createdAt: "2026-12-01T10:00:05.000Z" },
+    { tool: "Write", decision: "deny", rationale: "outside the repo", createdAt: "2026-12-01T10:00:06.000Z" },
+  ]);
+  const out = await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, {
+    ...t.d,
+    listReviews: l.listReviews,
+  });
+  assertEquals(l.calls, [{ codeSessionId: "code-1", since: "2026-12-01T10:00:00.000Z" }]);
+  assertStringIncludes(String(out.reply), "did it");
+  // The one at the cursor itself was already reported.
+  assertStringIncludes(String(out.reply), "approved 1 action without asking");
+  assertStringIncludes(String(out.reply), "Blocked Write: outside the repo");
+  assertEquals(sql.store.get("s1")?.auto_review_since, "2026-12-01T10:00:06.000Z");
+});
+
+Deno.test("resolveCore reports reviews when the resumed turn parks again", async () => {
+  const sql = fakeSql({ ...ROW, auto_review_since: "2026-12-01T10:00:00.000Z" });
+  const next: PendingApproval = { requestId: "req-2", toolName: "writeFile", input: { path: "a" } };
+  const t = deps({ result: turn({ reason: "input-requested", nextCursor: 11, pending: [next] }) });
+  const l = listing([{ tool: "Bash", decision: "deny", rationale: "force push", createdAt: "2026-12-01T10:00:09.000Z" }]);
+  const out = await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, {
+    ...t.d,
+    listReviews: l.listReviews,
+  });
+  assertEquals(out.parked, true);
+  assertStringIncludes(String(out.reply), "req-2");
+  assertStringIncludes(String(out.reply), "Blocked Bash: force push");
+  assertEquals(sql.store.get("s1")?.auto_review_since, "2026-12-01T10:00:09.000Z");
+});
+
+Deno.test("resolveCore with no cursor lists from just before the decision was sent", async () => {
+  const sql = fakeSql(ROW);
+  const t = deps();
+  const l = listing([]);
+  const before = Date.now();
+  await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, {
+    ...t.d,
+    listReviews: l.listReviews,
+  });
+  const since = Date.parse(l.calls[0].since);
+  assert(since >= before && since <= Date.now(), l.calls[0].since);
+});
+
+Deno.test("resolveCore lists no reviews when the decision was refused", async () => {
+  const sql = fakeSql(ROW);
+  const t = deps({ resolved: { resolved: false, error: "expired" } });
+  const l = listing([]);
+  await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, {
+    ...t.d,
+    listReviews: l.listReviews,
+  });
+  assertEquals(l.calls.length, 0);
 });

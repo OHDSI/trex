@@ -4,6 +4,8 @@
 // parked Discord turns — the Code session id and the stream cursor. All the
 // conversational memory (the discussion, clarifications, decisions) lives in
 // claw's own replayed session history, not here.
+import { humanMessagesIn, turnMessageText, type HumanMessage } from "./human-message.ts";
+
 export type QueryFn = (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
 
 // A single settled decision, so a hand-off carries what the channel already
@@ -35,6 +37,10 @@ export interface Orchestration {
   // buildInstructions -> renderStateForPrompt) can see the ledger too, not just
   // the coder hand-off in askCore.
   decisions?: Decision[];
+  // The coder's auto-review cursor: the newest review this thread has already
+  // been told about (V7__auto_review_cursor.sql). Optional like devxChatId —
+  // setAutoReviewSince is the only writer.
+  autoReviewSince?: string | null;
 }
 
 interface Row {
@@ -44,11 +50,12 @@ interface Row {
   app_id: string | null;
   devx_chat_id?: string | null;
   decisions?: Decision[] | null;
+  auto_review_since?: string | Date | null;
 }
 
 export async function readOrchestration(sql: QueryFn, sessionId: string): Promise<Orchestration | null> {
   const { rows } = await sql(
-    `SELECT session_id, code_session_id, event_cursor, app_id, decisions, devx_chat_id
+    `SELECT session_id, code_session_id, event_cursor, app_id, decisions, devx_chat_id, auto_review_since
        FROM claw.orchestrations WHERE session_id = $1`,
     [sessionId],
   );
@@ -60,6 +67,7 @@ export async function readOrchestration(sql: QueryFn, sessionId: string): Promis
     eventCursor: Number(r.event_cursor) || 0,
     appId: r.app_id ?? null,
     devxChatId: r.devx_chat_id ?? null,
+    autoReviewSince: r.auto_review_since ? new Date(r.auto_review_since).toISOString() : null,
     decisions: Array.isArray(r.decisions) ? r.decisions : [],
   };
 }
@@ -164,25 +172,55 @@ export async function setAutoMode(sql: QueryFn, sessionId: string, on: boolean):
   );
 }
 
+// Same ON-CONFLICT-touches-only-this-column shape as setDevxChatId.
+export async function setAutoReviewSince(sql: QueryFn, sessionId: string, since: string): Promise<void> {
+  await sql(
+    `INSERT INTO claw.orchestrations (session_id, code_session_id, event_cursor, app_id, auto_review_since, updated_at)
+       VALUES ($1, NULL, 0, NULL, $2, now())
+     ON CONFLICT (session_id) DO UPDATE
+       SET auto_review_since = EXCLUDED.auto_review_since, updated_at = now()`,
+    [sessionId, since],
+  );
+}
+
 const TEAM_MESSAGES = 6;
+// Turns read to find them: wake turns and attachment-only posts carry none.
+const TEAM_TURNS = 12;
 const TEAM_MESSAGE_CHARS = 2_000;
 
-// The latest messages of this claw session as the channel delivered them —
-// the team's own words — for the coder's reviewer to take authorization from
-// (core's auto-review.ts reads them from the turn's metadata.senderMessages).
-// The Discord adapter puts the author in a <discord_context> block.
+// The latest things teammates wrote in this claw session — their own words
+// only (see human-message.ts) — for the coder's reviewer to take
+// authorization from (core's auto-review.ts reads them from the turn's
+// metadata.senderMessages and trusts them as the user's). History blocks,
+// relayed bot text and wake turns are never included.
 export async function recentTeamMessages(
   sql: QueryFn,
   sessionId: string,
 ): Promise<Array<{ author?: string; content: string }>> {
   const { rows } = await sql(
     `SELECT message FROM agents.turns WHERE session_id = $1 ORDER BY seq DESC LIMIT $2`,
-    [sessionId, TEAM_MESSAGES],
+    [sessionId, TEAM_TURNS],
   );
-  return (rows as Array<{ message: unknown }>).filter((r) => r.message != null).reverse().map((r) => {
-    const text = typeof r.message === "string" ? r.message : JSON.stringify(r.message);
-    const author = text.match(/<discord_context>[\s\S]*?username:\s*(\S+)[\s\S]*?<\/discord_context>/)?.[1];
-    const content = text.length > TEAM_MESSAGE_CHARS ? `${text.slice(0, TEAM_MESSAGE_CHARS)}…` : text;
-    return author ? { author, content } : { content };
-  });
+  const out: Array<{ author?: string; content: string }> = [];
+  for (const r of (rows as Array<{ message: unknown }>).reverse()) {
+    const text = turnMessageText(r.message);
+    if (text === null) continue;
+    for (const m of humanMessagesIn(text)) {
+      const content = m.content.length > TEAM_MESSAGE_CHARS ? `${m.content.slice(0, TEAM_MESSAGE_CHARS)}…` : m.content;
+      const last = out[out.length - 1];
+      if (last && last.author === m.author && last.content === content) continue;
+      out.push(m.author ? { author: m.author, content } : { content });
+    }
+  }
+  return out.slice(-TEAM_MESSAGES);
+}
+
+// What the humans wrote in this session's newest turn — the one running now.
+export async function latestHumanMessages(sql: QueryFn, sessionId: string): Promise<HumanMessage[]> {
+  const { rows } = await sql(
+    `SELECT message FROM agents.turns WHERE session_id = $1 ORDER BY seq DESC LIMIT 1`,
+    [sessionId],
+  );
+  const text = turnMessageText((rows[0] as { message?: unknown } | undefined)?.message);
+  return text === null ? [] : humanMessagesIn(text);
 }

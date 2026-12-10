@@ -292,6 +292,7 @@ export interface CodeTurnArgs {
   // mode and the team messages its reviewer takes authorization from.
   approvalMode?: "ask" | "auto";
   senderMessages?: Array<{ author?: string; content: string }>;
+  autoReviewSince?: string;
   // Invoked once per HEARTBEAT_MS while the turn is streaming, with a short
   // note derived from the latest activity — see streamTurn. Callers with no
   // channel to post to should pass nothing rather than a no-op (a no-op

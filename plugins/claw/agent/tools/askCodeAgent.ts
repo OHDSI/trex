@@ -25,6 +25,7 @@ import {
   readOrchestration,
   recentTeamMessages,
   renderDecisionLedger,
+  setAutoReviewSince,
   upsertOrchestration,
   type QueryFn,
 } from "../lib/state.ts";
@@ -150,6 +151,7 @@ export async function routeCodeTurn(
     attachments: args.attachments,
     approvalMode: args.approvalMode,
     senderMessages: args.senderMessages,
+    autoReviewSince: args.autoReviewSince,
     // eve's heartbeat carries no activity text (unlike streamTurn's chunk
     // accumulation), so this uses the same fallback summarizeActivity gives
     // before any prose has arrived.
@@ -207,6 +209,11 @@ export async function askCore(
   // answered.
   const ledger = renderDecisionLedger(await readDecisions(sql, ctx.sessionId));
   const message = ledger ? `${ledger}${input.message}` : input.message;
+  const auto = await readAutoMode(sql, ctx.sessionId);
+  // Reviews are listed from the thread's cursor, so the ones made after an
+  // earlier turn parked and resumed are reported here rather than lost. No
+  // cursor yet: this turn's start.
+  const reviewSince = prior?.autoReviewSince ?? new Date().toISOString();
   const turnArgs: CodeTurnArgs = {
     chatId: prior?.codeSessionId ?? null,
     message,
@@ -214,7 +221,8 @@ export async function askCore(
     appId,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     ...(onProgress ? { onProgress } : {}),
-    approvalMode: (await readAutoMode(sql, ctx.sessionId)) ? "auto" : "ask",
+    approvalMode: auto ? "auto" : "ask",
+    ...(auto ? { autoReviewSince: reviewSince } : {}),
     senderMessages: await recentTeamMessages(sql, ctx.sessionId),
   };
   const outcome = runTurn ? await runTurn(turnArgs) : await routeCodeTurn(turnArgs, prior?.eventCursor ?? 0);
@@ -257,6 +265,7 @@ export async function askCore(
       replyText: outcome.replyText,
     }, mirrorDeps);
   }
+  const reviews = await reportAutoReviews(sql, ctx.sessionId, outcome.autoReviews, reviewSince);
   // Parked on a human: the coder's turn is still open, so the channel gets the
   // gate and claw gets the requestIds — NOT a reply to relay. Sending the coder
   // another message here would start a second turn on top of the parked one.
@@ -267,15 +276,41 @@ export async function askCore(
       channelId: ctx.channelId,
       pending,
     });
-    return { reply: parkedReply(pending, posted), trailer: null };
+    return { reply: withAutoReviews(parkedReply(pending, posted), reviews), trailer: null };
   }
   // The coder ends its reply with a machine trailer (see prompts_channel.ts's
   // <reply_contract>); strip it from what the channel sees and hand the parsed
   // facts back alongside.
   const { trailer, body } = parseTrailer(outcome.replyText);
   if (!trailer && body.trim()) warnMissingTrailer(outcome.chatId);
-  const reviews = renderAutoReviews(outcome.autoReviews ?? []);
-  return { reply: reviews ? `${body}\n\n${reviews}` : body, trailer };
+  return { reply: withAutoReviews(body, reviews), trailer };
+}
+
+export function withAutoReviews(reply: string, rendered: string): string {
+  return rendered ? `${reply}\n\n${rendered}` : reply;
+}
+
+// The reviews listed since the thread's cursor that it has not been told
+// about yet, rendered, with the cursor advanced past them. `reviews` is
+// undefined when nothing was listed (ask mode, or the listing failed): the
+// cursor then stays where it is. The server filters `since` at microsecond
+// precision but reports createdAt in milliseconds, so the newest review
+// already reported can come back once more — dropped here.
+export async function reportAutoReviews(
+  sql: QueryFn,
+  sessionId: string,
+  reviews: AutoReview[] | undefined,
+  since: string,
+): Promise<string> {
+  if (!reviews) return "";
+  const after = Date.parse(since);
+  const fresh = reviews.filter((r) => !r.createdAt || !(Date.parse(r.createdAt) <= after));
+  let cursor = since;
+  for (const r of fresh) {
+    if (r.createdAt && Date.parse(r.createdAt) > Date.parse(cursor)) cursor = r.createdAt;
+  }
+  await setAutoReviewSince(sql, sessionId, cursor);
+  return renderAutoReviews(fresh);
 }
 
 // The thread hears about blocked actions and gets one line counting the

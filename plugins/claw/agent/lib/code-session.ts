@@ -37,6 +37,10 @@ export interface RunArgs {
   // The team's own recent messages, which the reviewer takes authorization
   // from; claw's relayed wording counts only as evidence.
   senderMessages?: Array<{ author?: string; content: string }>;
+  // Auto mode: list the reviews made after this instant (the thread's cursor,
+  // see state.ts's autoReviewSince) instead of after this turn's start, so
+  // reviews made after a parked turn resumed are not lost.
+  autoReviewSince?: string;
   // Invoked on a timer while the event stream is open, independent of events
   // arriving — a long silent tool run (build/test) must not read as dead. See
   // code-stream.ts's HEARTBEAT_MS for why this exists (#238).
@@ -117,6 +121,8 @@ export interface AutoReview {
   tool: string;
   decision: "approve" | "deny";
   rationale: string | null;
+  // ISO timestamp, millisecond precision (handler.ts's toISOString).
+  createdAt?: string;
 }
 
 interface StreamArgs {
@@ -301,7 +307,7 @@ export async function runCodeTurn(
     timeoutMs: args.timeoutMs,
   });
   const autoReviews = args.approvalMode === "auto"
-    ? await listAutoReviews(client, codeSessionId, turnStartedAt, args.userId)
+    ? await listAutoReviews(client, codeSessionId, args.autoReviewSince ?? turnStartedAt, args.userId)
     : undefined;
   return {
     ...result,
@@ -311,7 +317,7 @@ export async function runCodeTurn(
 }
 
 // Best effort: a failure here must not fail a turn that already ran.
-async function listAutoReviews(
+export async function listAutoReviews(
   client: TokioClient,
   codeSessionId: string,
   since: string,
