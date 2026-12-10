@@ -281,7 +281,13 @@ function skillTool(ctx: ToolBuildCtx): any {
       const skill = skills.find((s) => s.name === name);
       if (!skill) return { error: `unknown skill "${name}"`, available: skills.map((s) => s.name) };
       // EDN skills carry pre-extracted content; md skills read from disk.
-      return { name: skill.name, content: skill.content ?? await Deno.readTextFile(skill.path) };
+      const content = skill.content ?? await Deno.readTextFile(skill.path);
+      // A skills/<name>/SKILL.md skill can ship files next to it (scripts,
+      // reference docs) that its content refers to by relative path.
+      if (skill.path.endsWith("/SKILL.md")) {
+        return { name: skill.name, dir: skill.path.slice(0, -"/SKILL.md".length), content };
+      }
+      return { name: skill.name, content };
     },
   });
 }
