@@ -19,6 +19,7 @@ import { assertEncryptionMigrated, assertProviderConfigEncryptionMigrated, readP
 import { assertProviderSupported } from "../functions/provider_support.ts";
 import { classifyCoderError } from "../functions/error_codes.ts";
 import { buildCoderContext, DEFAULT_MAX_STEPS } from "../functions/coder_context.ts";
+import { resolveCoderProfile } from "../functions/coder_profile.ts";
 import { loadHooks, runContextHook, runPostToolHooks, runPreToolHooks, runStopHooks } from "../functions/skills/hooks.ts";
 import type { Hook } from "../functions/skills/types.ts";
 import { materializeAttachments, renderAttachmentBlock } from "../functions/attachments.ts";
@@ -324,6 +325,34 @@ export const AGENT_TOOLS = new Set([
   "agent_send",
 ]);
 
+// The caller's profile. claw sends `profile: "channel"` on every turn it drives
+// (plugins/claw/agent/lib/code-session.ts); the browser workbench sends none.
+export function readProfile(metadata: unknown): "channel" | undefined {
+  return (metadata as { profile?: unknown } | null | undefined)?.profile === "channel" ? "channel" : undefined;
+}
+
+function coderProfileFor(metadata: unknown) {
+  return resolveCoderProfile({ remoteChannel: readProfile(metadata) === "channel" });
+}
+
+const MAX_STEPS_CAP = 500;
+
+// The per-turn step budget (core's resolveMaxSteps hook): the user's
+// devx.settings.max_steps when set, the shared default otherwise, and never
+// below the caller profile's floor (a channel-driven coder runs a whole gated
+// step per turn).
+async function resolveMaxSteps(ctx: HookCtx): Promise<number> {
+  let steps = DEFAULT_MAX_STEPS;
+  if (ctx.userId) {
+    const row = (await ctx.sql(`SELECT max_steps FROM devx.settings WHERE user_id = $1`, [ctx.userId])).rows[0] as
+      | { max_steps?: unknown }
+      | undefined;
+    const setting = Number(row?.max_steps);
+    if (Number.isInteger(setting) && setting > 0) steps = Math.min(setting, MAX_STEPS_CAP);
+  }
+  return Math.max(steps, coderProfileFor(ctx.metadata).maxStepsFloor);
+}
+
 export function readMode(metadata: unknown): "ask" | "plan" | "build" | undefined {
   const mode = (metadata as { mode?: unknown } | null | undefined)?.mode;
   return mode === "ask" || mode === "plan" || mode === "build" ? mode : undefined;
@@ -348,6 +377,13 @@ function filterTools(name: string, def: ToolDef, ctx: HookCtx): boolean {
   }
   // An EMPTY allowlist declares "no tools"; only an ABSENT one is "no restriction".
   if (scope.allowedTools && !scope.allowedTools.includes(name)) return false;
+
+  // Tools that make no sense for the caller: the preview tools for a coder
+  // driven from a chat channel, and the blocking question tool when nobody is
+  // at the keyboard to answer it.
+  const profile = coderProfileFor(ctx.metadata);
+  if (profile.denyTools.includes(name)) return false;
+  if (!profile.blockingQuestions && name === "AskUserQuestion") return false;
 
   const mode = readMode(ctx.metadata);
 
@@ -432,12 +468,11 @@ function filterTools(name: string, def: ToolDef, ctx: HookCtx): boolean {
 // <asking-questions> block instructs the model to call. Passing `true` here
 // would tell the model to MUST call a tool that does not exist.
 //
-// remoteChannel: false — this loop is the browser workbench (the "ui"
-// coder profile), never a chat channel.
+// remoteChannel: true when claw drives the session (metadata.profile ===
+// "channel"); the browser workbench sends no profile and gets the "ui" prompt.
 //
-// settings.max_steps: undefined — this loop's step budget is set once at
-// definition time (defineAgent's maxSteps below), not per turn — see the
-// comment there for why the per-user setting cannot reach this loop.
+// settings.max_steps: undefined — the step budget is not part of the prompt
+// here; resolveMaxSteps applies the user's setting per turn.
 export async function buildInstructions(base: string, ctx: HookCtx): Promise<string> {
   const userId = ctx.userId;
 
@@ -497,7 +532,7 @@ export async function buildInstructions(base: string, ctx: HookCtx): Promise<str
     // on legacy the value is SERVER-derived (functions/index.ts:756-775
     // resolves the slash command / skill intent and loads the body), and
     // nothing in the eve request path resolves it server-side.
-    remoteChannel: false,
+    remoteChannel: readProfile(ctx.metadata) === "channel",
     askToolAvailable: false,
     settings: { max_steps: undefined },
     skills,
@@ -745,37 +780,11 @@ export async function onCompact(
 // that file's header comment for why a green run there is not evidence
 // either way for this path.
 export default defineAgent({
-  // Definition-time, not per-turn: eve's AgentConfig.maxSteps (eve-shim/
-  // types.ts) is read once here and consumed by every streamText call that
-  // reads agent.config.maxSteps for this agent — runner.ts (top-level
-  // session turns), handler.ts's /chat endpoint, AND a self-delegated OR
-  // named subagent's own turn, which is an ordinary child-session turn and
-  // so reads the child LoadedAgent's config.maxSteps — the same defineAgent
-  // config below when the child is a copy of this agent — not per turn. There is no
-  // runtime hook that can override it, so the per-user settings.max_steps
-  // and the channel profile's maxStepsFloor (both applied inside
-  // buildCoderContext for the other three engines) CANNOT reach this loop
-  // — buildInstructions above deliberately passes
-  // `settings: { max_steps: undefined }` because there is nowhere for a
-  // resolved value to go. Reaching per-turn control here would require the
-  // agents runner (runner.ts) to accept a maxSteps override from a hook
-  // result (e.g. buildInstructions or a new hook) instead of only reading
-  // the static config value — out of scope for this change. Using the
-  // shared DEFAULT_MAX_STEPS at least keeps this single hardcoded number in
-  // sync with the other engines' fallback instead of drifting silently.
-  //
-  // Silent effect on a user's own setting: this went 25 -> 100 (DEFAULT_MAX_
-  // STEPS), a 4x jump, for BOTH this loop's top-level turns and every nested
-  // self-delegated/named subagent run (a child turn reads the same
-  // agent.config.maxSteps). A user who deliberately set settings.max_steps
-  // to something lower (e.g. 25) to cap spend gets 100 here with no signal
-  // that their setting was ignored — devx.settings.max_steps is read and
-  // applied for the other three engines but, per the paragraph above, has
-  // nowhere to go on this loop. Do not flip a user to loop='agents' as a
-  // silent default until either (a) the agents runner accepts a per-turn
-  // maxSteps override sourced from settings/buildInstructions, or (b) the UI
-  // tells the user their max_steps setting does not apply on this loop.
+  // maxSteps is the fallback budget (/chat and child turns read it directly);
+  // top-level session turns use resolveMaxSteps above, which applies the
+  // user's settings.max_steps and the caller profile's floor.
   maxSteps: DEFAULT_MAX_STEPS,
+  resolveMaxSteps,
   resolveModel,
   resolveEngine,
   escalate: AUTHORED_ESCALATE,

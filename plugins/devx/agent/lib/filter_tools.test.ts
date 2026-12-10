@@ -164,3 +164,16 @@ Deno.test("filterTools: a session whose scope was never loaded fails loudly, it 
     "scope",
   );
 });
+
+Deno.test("filterTools: profile=channel withholds the channel-denied tools and the blocking question tool", () => {
+  const channel = fakeHookCtx({ profile: "channel" });
+  for (const name of ["RestartApp", "RefreshPreview", "GenerateImage", "AskUserQuestion"]) {
+    assert(!filterTools(name, READ_ONLY_DEF, channel), `${name} must not reach a channel-driven coder`);
+  }
+  assertEquals(filterTools("Read", READ_ONLY_DEF, channel), true);
+  assertEquals(filterTools("Write", WRITE_DEF, channel), true);
+  const browser = fakeHookCtx();
+  for (const name of ["RestartApp", "RefreshPreview", "GenerateImage", "AskUserQuestion"]) {
+    assertEquals(filterTools(name, READ_ONLY_DEF, browser), true);
+  }
+});

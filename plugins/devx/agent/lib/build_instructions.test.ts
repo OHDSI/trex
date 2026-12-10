@@ -226,3 +226,11 @@ Deno.test("the legacy listing still carries the same non-builtin skill (delibera
   const eve = await loadSkillsForPrompt("u-skills", sqlFn, { builtinOnly: true });
   assertEquals(eve.map((s) => s.name), ["brainstorming"]);
 });
+
+Deno.test("buildInstructions: profile=channel uses the channel coder prompt with the handoff reply contract", async () => {
+  const channel = await buildInstructions("BASE PROMPT", fakeHookCtx({ metadata: { profile: "channel" } }));
+  assertStringIncludes(channel, "<reply_contract>");
+  assertStringIncludes(channel, "<remote_channel_context>");
+  const browser = await buildInstructions("BASE PROMPT", fakeHookCtx());
+  assert(!browser.includes("<reply_contract>"), "the browser workbench prompt must not carry the channel reply contract");
+});

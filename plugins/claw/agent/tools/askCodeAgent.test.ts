@@ -677,3 +677,19 @@ Deno.test("a restart with no channel to post to still returns the turn", async (
   }
   assertEquals(cap.posts, []);
 });
+
+Deno.test("warnMissingTrailer logs once per coder session", async () => {
+  const { warnMissingTrailer } = await import("./askCodeAgent.ts");
+  const original = console.warn;
+  const seen: string[] = [];
+  console.warn = (msg: string) => { seen.push(msg); };
+  try {
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-b");
+  } finally {
+    console.warn = original;
+  }
+  assertEquals(seen.length, 2);
+  assert(seen[0].includes("code-a") && seen[1].includes("code-b"));
+});

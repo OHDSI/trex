@@ -100,7 +100,9 @@ Deno.test("runCodeTurn creates a session then streams the reply (no mode = full 
   assertEquals(body.message, "build X");
   // No devx mode is sent — an unset mode means the Code agent gets its full
   // toolset (the only mode its superpowers skills/subagents are available in).
-  assertEquals(body.metadata, undefined);
+  // profile "channel" selects devx's channel coder profile (reply contract,
+  // no preview tools, no blocking question tool).
+  assertEquals(body.metadata, { profile: "channel" });
   assertEquals(reqs[0].init.headers["x-user-id"], "u1");
   // stream GET from startIndex 0
   assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0&streamVersion=26`);
@@ -117,7 +119,7 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client, reqs } = fakeClient([create, stream1]);
   await runCodeTurn(client, { codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7" });
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -126,7 +128,7 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client: client2, reqs: reqs2 } = fakeClient([cont, stream2]);
   await runCodeTurn(client2, { codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7" });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 });
 
 Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's expected shape, on create AND continue", async () => {
@@ -144,7 +146,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
     codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7", attachments,
   });
   // appId must still ride the turn alongside attachments, not be displaced by it.
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -155,7 +157,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
   await runCodeTurn(client2, {
     codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7", attachments,
   });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 });
 
 Deno.test("runCodeTurn sends no attachments key at all when there are none", async () => {

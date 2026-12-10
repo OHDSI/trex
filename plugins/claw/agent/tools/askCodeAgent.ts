@@ -257,7 +257,19 @@ export async function askCore(
   // <reply_contract>); strip it from what the channel sees and hand the parsed
   // facts back alongside.
   const { trailer, body } = parseTrailer(outcome.replyText);
+  if (!trailer && body.trim()) warnMissingTrailer(outcome.chatId);
   return { reply: body, trailer };
+}
+
+// A finished coder reply without the <handoff> line means the coder did not
+// run with the channel profile's reply contract; claw then falls back to the
+// prose. Logged once per coder session so the regression is visible without
+// flooding the log.
+const warnedMissingTrailer = new Set<string>();
+export function warnMissingTrailer(codeSessionId: string): void {
+  if (warnedMissingTrailer.has(codeSessionId)) return;
+  warnedMissingTrailer.add(codeSessionId);
+  console.warn(`claw: coder session ${codeSessionId} replied without a <handoff> trailer; falling back to the prose`);
 }
 
 export default defineTool({

@@ -215,13 +215,17 @@ export async function runCodeTurn(
   //
   // attachments key omitted entirely (not sent as []) when there are none —
   // matches code-stream.ts's `...(attachments?.length ? { attachments } : {})`.
+  // profile "channel" selects devx's channel coder profile: the gated-step
+  // prompt with the <handoff> reply contract claw parses (handoff-trailer.ts),
+  // no preview tools, and no blocking question tool (nobody is at the keyboard).
   const metadata = {
+    profile: "channel",
     ...(args.appId ? { appId: args.appId } : {}),
     ...(args.attachments?.length ? { attachments: args.attachments } : {}),
   };
   const turnBody = {
     message: args.message,
-    ...(Object.keys(metadata).length ? { metadata } : {}),
+    metadata,
   };
   const body = JSON.stringify(turnBody);
   // Session-create only (handler.ts reads it once, at createSession, and never
