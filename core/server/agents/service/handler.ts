@@ -2,7 +2,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { convertToModelMessages, generateText, streamText, stepCountIs, createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { LoadedAgent } from "../loader.ts";
-import { packOfSkillName } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
 import { runTurn } from "./runner.ts";
 import { resolveEngineForTurn, runDelegatedTurn } from "./engine/delegate.ts";
@@ -15,6 +14,8 @@ import {
   withModelRetry,
 } from "./retry.ts";
 import { publish, subscribe, ndjsonEncode } from "./stream.ts";
+import { streamV27, wantsV26 } from "./stream-v27.ts";
+import { agentInfo } from "./agent-info.ts";
 
 // One newline, sent as a stream's first chunk so the response headers reach
 // the consumer immediately (see the stream route for why that matters).
@@ -1178,7 +1179,7 @@ function startTurn(
             // outright — no read, no failure mode, no bookkeeping round trip.
             const wokenBy = followUps.find((f) => f.originChildSessionId)?.originChildSessionId ?? null;
             startTurn(deps, sessionId, followUps.map((f) => f.message).join("\n\n"), {
-              metadata,
+              metadata: withoutDeliveryId(metadata),
               bearerToken,
               userId,
               onTurnCreated,
@@ -1535,7 +1536,7 @@ function buildSpawnCapabilities(
         {
           // The parent's request identity, in full — see this function's
           // own `parent` comment for why each of the three matters.
-          metadata: parent.metadata,
+          metadata: withoutDeliveryId(parent.metadata),
           bearerToken: parent.bearerToken,
           userId: parent.userId,
           seedHistory: o.history,
@@ -1559,6 +1560,27 @@ async function notifyReapedForSession(
     channels: deps.agent.channels ?? {},
     channelForSession: (id) => channelStore.channelForSession(id),
   });
+}
+
+// eve 1.x clients wait on the stream for the delivery a POST returns, so the
+// id is recorded on the turn (metadata.eveDeliveryId) and stream-v27.ts
+// reports that turn's delivery under the same id.
+function newDeliveryId(): string {
+  return `delivery_${crypto.randomUUID()}`;
+}
+
+// A delivery id belongs to the one turn its POST started; turns that carry
+// metadata forward (drained follow-ups, delegated children) must not reuse it.
+function withoutDeliveryId(metadata: unknown): unknown {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata) || !("eveDeliveryId" in metadata)) return metadata;
+  const { eveDeliveryId: _dropped, ...rest } = metadata as Record<string, unknown>;
+  return rest;
+}
+
+function withDeliveryId(metadata: unknown, deliveryId: string | undefined): unknown {
+  if (deliveryId === undefined) return metadata;
+  const base = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {};
+  return { ...base, eveDeliveryId: deliveryId };
 }
 
 export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
@@ -1609,89 +1631,12 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     }
 
     if (req.method === "GET" && path === "/eve/v1/health") {
-      return json({ status: "ok" });
+      // eve 1.x clients validate this exact shape (HealthResultSchema, strict).
+      return json({ ok: true, status: "ready", workflowId: deps.agentName });
     }
 
     if (req.method === "GET" && path === "/eve/v1/info") {
-      // Matches eve's real `AgentInfoResultSchema` (extracted from
-      // node_modules/eve/dist/src/client/agent-info-schema.js — the prose in
-      // docs/concepts/sessions-runs-and-streaming.md undersells how strict
-      // and deep this shape is; `eve eval`'s client validates the response
-      // against this schema with zod and refuses to proceed on a mismatch).
-      // Fields for slots we don't implement (channels/connections/hooks/
-      // sandbox/schedules/workflow) are present but empty — see COMPAT.md.
-      const toolInfo = (name: string, def: unknown) => {
-        const d = def as { description?: string; clientOnly?: boolean; needsApproval?: boolean; execute?: unknown; inputSchema?: unknown };
-        return {
-          name, logicalPath: `tools/${name}.ts`, sourceKind: "module",
-          description: d.description ?? "",
-          // z.unknown() in eve's schema is still a required (non-optional)
-          // key — a JSON-serialized `undefined` (an absent key) fails
-          // validation, so this must always be present, even if the
-          // underlying tool's inputSchema is a zod object we can't
-          // JSON-serialize faithfully (fall back to `{}`).
-          inputSchema: (d.inputSchema && typeof d.inputSchema === "object" && !("safeParse" in (d.inputSchema as object)))
-            ? d.inputSchema
-            : {},
-          hasAuth: false, hasExecute: !!d.execute, hasModelOutputProjection: false,
-          hasOutputSchema: false, origin: "authored" as const,
-          replacesFrameworkTool: false, requiresApproval: !!d.needsApproval,
-          // trex extension (additive, not in eve's AgentInfoResultSchema):
-          // lets a frontend tell a client-rendered tool from a
-          // server-executed one via /info, matching the clientOnly flag
-          // carried on actions.requested (COMPAT.md divergence 8).
-          clientOnly: !!d.clientOnly,
-        };
-      };
-      const tools = Object.entries(agent.tools).map(([name, def]) => toolInfo(name, def));
-      return json({
-        kind: "eve-agent-info",
-        version: 1,
-        mode: "development",
-        agent: {
-          agentRoot: agent.dir,
-          appRoot: agent.dir,
-          name: deps.agentName,
-          model: { id: agent.config.model ?? "unknown" },
-        },
-        capabilities: { devRoutes: false },
-        channels: { authored: [], available: [], disabledFramework: [], framework: [] },
-        connections: [],
-        diagnostics: { discoveryErrors: 0, discoveryWarnings: 0 },
-        hooks: [],
-        instructions: {
-          dynamic: [],
-          static: { name: "instructions", logicalPath: "instructions.md", sourceKind: "static-file", markdown: agent.instructions },
-        },
-        sandbox: null,
-        schedules: [],
-        skills: {
-          dynamic: [],
-          static: agent.skills.map((s) => ({
-            name: s.name, logicalPath: s.path, sourceKind: "module",
-            description: s.description, markdown: s.content ?? "",
-            // Provenance: which skills-plugin pack injected this skill
-            // (null = hand-authored in the agent dir).
-            pack: packOfSkillName(s.name),
-          })),
-        },
-        subagents: {
-          local: Object.entries(agent.subagents).map(([name, sub]) => ({
-            name, logicalPath: sub.dir, sourceKind: "module",
-            description: sub.instructions.slice(0, 200),
-            entryPath: sub.dir, nodeId: name, rootPath: sub.dir,
-            summary: {
-              channels: 0, connections: 0, hooks: 0,
-              instructions: true, schedules: 0,
-              skills: sub.skills.length, tools: Object.keys(sub.tools).length,
-            },
-          })),
-          total: Object.keys(agent.subagents).length,
-        },
-        tools: { authored: tools, available: tools, disabledFramework: [], dynamic: [], framework: [], reserved: [] },
-        workflow: { enabled: false, toolName: "" },
-        workspace: { resourceRoot: null, rootEntries: [] },
-      });
+      return json(agentInfo(agent, deps.agentName));
     }
 
     if (req.method === "POST" && path === "/eve/v1/session") {
@@ -1705,13 +1650,14 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         body.unattended === true,
         body.approverReachable === true,
       );
+      const deliveryId = body.message != null ? newDeliveryId() : undefined;
       if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: body.metadata, bearerToken, userId: createdBy });
+        startTurn(deps, sessionId, body.message, { metadata: withDeliveryId(body.metadata, deliveryId), bearerToken, userId: createdBy });
       }
       // eve returns separate sessionId/continuationToken handles (one owned by
       // the channel, one by the runtime — see COMPAT.md). We have no channel
       // layer, so continuationToken is the sessionId.
-      return json({ sessionId, continuationToken: sessionId }, 200, { "x-eve-session-id": sessionId });
+      return json({ sessionId, continuationToken: sessionId, ...(deliveryId && { deliveryId }) }, 200, { "x-eve-session-id": sessionId });
     }
 
     // Follow-up: POST /eve/v1/session/:id (eve's bare-id route, not our old
@@ -1760,11 +1706,12 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
           if (resolved.refused && resolved.error) return json({ error: resolved.error }, 400);
         }
       }
+      const deliveryId = body.message != null ? newDeliveryId() : undefined;
       if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: body.metadata, bearerToken, userId: createdBy });
+        startTurn(deps, sessionId, body.message, { metadata: withDeliveryId(body.metadata, deliveryId), bearerToken, userId: createdBy });
       }
       else if (!Array.isArray(body.inputResponses)) return json({ error: "message or inputResponses required" }, 400);
-      return json({ accepted: true }, 202);
+      return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }) }, 202);
     }
 
     // Additive convenience route (not part of eve's documented HTTP surface
@@ -1827,6 +1774,9 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const [, sessionId] = stream;
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
+      // Stream version 27 unless the caller asks for the v26 vocabulary this
+      // route served before (see stream-v27.ts).
+      if (!wantsV26(req)) return streamV27(req, sessionId, store);
       // eve reconnects with ?startIndex=<count> (event-count cursor); we also
       // keep our own ?replayOnly=1 (skip the live tail — useful for tests and
       // the eval-runner fallback) as an additive extension. See COMPAT.md.

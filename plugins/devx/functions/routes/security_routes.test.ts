@@ -302,7 +302,7 @@ Deno.test("security review: runs on eve and returns the findings its reply carri
       // The review reached eve, on the caller's own token.
       assertEquals(calls.map((c) => `${c.method} ${c.url}`), [
         `POST ${EVE_BASE}`,
-        `GET ${EVE_BASE}/s-rev/stream?startIndex=0`,
+        `GET ${EVE_BASE}/s-rev/stream?startIndex=0&streamVersion=26`,
         `POST ${EVE_BASE}/s-rev`,
       ]);
       for (const c of calls) assertEquals(c.authorization, "Bearer caller-jwt");
@@ -337,7 +337,7 @@ Deno.test("security review: the read-only allowlist is on the session row before
       assertEquals(order, [
         "POST",
         "sql UPDATE agents.sessions",
-        "GET /s-rev/stream?startIndex=0",
+        "GET /s-rev/stream?startIndex=0&streamVersion=26",
         "POST /s-rev",
       ]);
       const scopeIdx = db.calls.findIndex((q) => q.includes("UPDATE agents.sessions"));
