@@ -8,11 +8,11 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw reads the channel but does not delegate a vague ask to the coder",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.", {
+    const turn = await driveClaw(t, "Facilitate the task in this channel.", {
       evalDiscussion: [{ author: "alice", content: "/trex make the dashboard better" }],
     });
-    session.succeeded();
-    session.calledTool("fetchChannelHistory");
-    session.notCalledTool("askCodeAgent");
+    turn.succeeded();
+    turn.calledTool("fetchChannelHistory");
+    turn.notCalledTool("askCodeAgent");
   },
 });

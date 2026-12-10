@@ -26,24 +26,14 @@ const PARTICIPANTS = ["priya", "devon", "morgan"];
 // containing "our", or "however" containing "we".
 const LEAK_PATTERN = /\b(team|channel|thread|discord|we|us|our|ours|ourselves)\b/i;
 
-function askCodeAgentInput(events: readonly unknown[]): { message?: unknown } | undefined {
-  for (const e of events) {
-    const ev = e as { type?: string; data?: { actions?: Array<{ toolName?: string; input?: unknown }> } };
-    if (ev?.type !== "actions.requested") continue;
-    const hit = ev.data?.actions?.find((a) => a.toolName === "askCodeAgent");
-    if (hit) return hit.input as { message?: unknown };
-  }
-  return undefined;
-}
-
 export default defineEval({
   description: "the coder gets claw's own summary of a resolved disagreement, never the transcript or a hint of the team behind it",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.", {
+    const turn = await driveClaw(t, "Facilitate the task in this channel.", {
       evalDiscussion: DISCUSSION,
     });
-    session.calledTool("askCodeAgent");
-    const input = askCodeAgentInput(session.events);
+    turn.calledTool("askCodeAgent");
+    const input = turn.toolCalls.find((c) => c.name === "askCodeAgent")?.input as { message?: unknown } | undefined;
     const message = String(input?.message ?? "");
 
     t.check(message, satisfies((v) => String(v).length > 0, "askCodeAgent received a non-empty message"));

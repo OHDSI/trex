@@ -6,6 +6,8 @@ suite (`plugins/devx/agent/evals`). They run against a **live stack** via
 
 ## Run
 
+Needs Node.js 24 or newer (`eve ^1.10.0`); run `npm install` once.
+
 ```
 EVE_TARGET_URL=http://localhost:41100/plugins/trex/claw \
 EVE_EVAL_AUTH_TOKEN=<token> \

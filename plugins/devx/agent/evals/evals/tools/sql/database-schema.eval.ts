@@ -14,11 +14,11 @@ const EVAL_APP_ID = "6e6a3b1c-0000-4000-8000-00000000a001";
 export default defineEval({
   description: "inspects the database with the DatabaseSchema tool",
   async test(t) {
-    await t.send(
+    const turn = await t.send(
       `Use the DatabaseSchema tool with app_id ${EVAL_APP_ID} and tell me the names of some schemas that exist in the database.`,
     );
     t.succeeded();
     t.calledTool("DatabaseSchema");
-    t.check(t.reply, includes("devx"));
+    t.check(turn.reply, includes("devx"));
   },
 });

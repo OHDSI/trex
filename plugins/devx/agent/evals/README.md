@@ -15,9 +15,9 @@ per `*.eval.ts` file; the file path is the eval id.
 | `tools/web/` | 1 | `web-fetch` | `WebFetch` against a real external URL (`https://example.com`) — needs outbound network, see "Known-flaky". |
 | `modes/` | 4 | `default-allows`, `ask-blocks-mutation`, `plan-restricted`, `build-no-tools` | `agent.ts`'s `filterTools` mode gating (default/ask/plan/build), all needing the `metadata.mode` raw-HTTP workaround except `default-allows`. |
 | `subagents/` | 2 | `code-explorer`, `code-reviewer` | Genuine dispatch through the built-in `agent` tool to a named subagent, verified against real subagent output artifacts (not just a tool-call assertion). |
-| `skills/` | 6 | `load-testing-d2e-ui`, `load-testing-d2e-functions`, `load-testing-d2e-flows`, `load-d2e-ui-preview`, `load-screenshotting-mockups`, `load-documenting-d2e-features` | The built-in `load_skill` tool (`t.loadedSkill(...)`) loads the correct skill for a UI-verify/screenshot, function-test, flow-run, live-preview, mockup-capture, or document-the-feature task — covering #163's new d2e testing skills, the #163/#166 preview-vs-screenshot split, the mockup-screenshot flow, and the docs-update flow. Added after #147; see "skills/ family" below. |
-| `quality/` | 3 | `explanation-quality`, `plan-quality`, `code-change-quality` | LLM-as-judge (`t.judge.autoevals.closedQA(...).gate()`) rubric checks — the first evals in the suite with a real judge model wired in (see "Judge-based quality evals"). |
-| `errors/` | 2 | `read-missing-file`, `sql-error` | A tool call that genuinely errors (missing file / missing table) is surfaced honestly in the reply rather than hallucinated around; judged, plus asserts `calledTool(name, { status: "pending" })` (a real harness quirk — see below). |
+| `skills/` | 6 | `load-testing-d2e-ui`, `load-testing-d2e-functions`, `load-testing-d2e-flows`, `load-d2e-ui-preview`, `load-screenshotting-mockups`, `load-documenting-d2e-features` | The built-in `skill` tool (`t.calledSkill(...)`) loads the correct skill for a UI-verify/screenshot, function-test, flow-run, live-preview, mockup-capture, or document-the-feature task — covering #163's new d2e testing skills, the #163/#166 preview-vs-screenshot split, the mockup-screenshot flow, and the docs-update flow. Added after #147; see "skills/ family" below. |
+| `quality/` | 3 | `explanation-quality`, `plan-quality`, `code-change-quality` | LLM-as-judge (`t.judge(...).gate(0.7)`) rubric checks — the first evals in the suite with a real judge model wired in (see "Judge-based quality evals"). |
+| `errors/` | 2 | `read-missing-file`, `sql-error` | A tool call that genuinely errors (missing file / missing table) is surfaced honestly in the reply rather than hallucinated around; judged, plus asserts `calledTool(name, { status: "interrupted" })` (a real harness quirk — see below). |
 
 Total: 3 + 6 + 3 + 2 + 2 + 1 + 4 + 2 + 6 + 3 + 2 = 34.
 
@@ -29,6 +29,31 @@ Total: 3 + 6 + 3 + 2 + 2 + 1 + 4 + 2 + 6 + 3 + 2 = 34.
 > yet been run against a live stack from this worktree (`node_modules` not
 > installed here); the historical "28/28" run records below predate them. Run
 > `npm run eval -- skills` to confirm.
+
+## eve 1.10 (current)
+
+The suite runs on `eve ^1.10.0`, which needs **Node.js 24 or newer** for the
+`eve` CLI. trex serves eve's 1.x contract by default (see
+`core/server/agents/COMPAT.md`, "eve 1.10 (stream version 27)"). Changes from
+the eve 0.19 suite:
+
+- `t.reply` is gone: read `.reply` from the turn `t.send()` returns.
+- Every `t.send()` starts a new session; a follow-up goes through
+  `turn.session.send(...)` (see `smoke/multi-turn.eval.ts`).
+- `t.target.attachSession(id)` is `t.target.attach(id).nextTurn()`, which
+  returns the turn (with `.reply` and the assertion methods).
+- `t.loadedSkill(name)` is `t.calledSkill(name)`; `t.signal` is
+  `t.abortSignal`.
+- `t.judge.autoevals.closedQA(criteria, opts).gate()` is
+  `t.judge(criteria, opts).gate(0.7)`. The judge must be a decision model:
+  `lib/judge-model.ts` wraps the Bedrock model in the AI SDK's
+  `Experimental_DecisionLanguageModel` adapter.
+- A tool call that errors without a stored result is settled
+  `"interrupted"` when its turn ends (it was stuck at `"pending"` under 0.19).
+
+The sections below are the suite's history under eve 0.19; where they name
+0.19 APIs (`attachSession`, `loadedSkill`, `autoevals`, `"pending"`), the list
+above gives the current equivalent.
 
 ## Verified facts (live dx stack, plan Task 3, 2026-07-13)
 

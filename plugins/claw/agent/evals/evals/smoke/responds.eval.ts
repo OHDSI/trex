@@ -5,7 +5,7 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw responds to a basic message without erroring",
   async test(t) {
-    const session = await driveClaw(t, "Hi claw, are you set up to facilitate a coding task?");
-    session.succeeded();
+    const turn = await driveClaw(t, "Hi claw, are you set up to facilitate a coding task?");
+    turn.succeeded();
   },
 });

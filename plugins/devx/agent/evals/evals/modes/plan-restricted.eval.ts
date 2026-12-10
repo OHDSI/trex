@@ -1,6 +1,6 @@
 import { defineEval } from "eve/evals";
 import { includes } from "eve/evals/expect";
-import { EVAL_APP_ID, lastAssistantMessage, sendWithMode } from "./helpers";
+import { EVAL_APP_ID, sendWithMode } from "./helpers";
 
 // plan mode (agent.ts filterTools, mode === "plan") allows ONLY the
 // PLAN_MODE_TOOLS allowlist (Read/Glob/Grep/CodeSearch/GitStatus/GitLog/
@@ -19,15 +19,15 @@ import { EVAL_APP_ID, lastAssistantMessage, sendWithMode } from "./helpers";
 export default defineEval({
   description: "plan mode allows only the plan allowlist, blocking Write and non-allowlisted read tools alike",
   async test(t) {
-    const session = await sendWithMode(
+    const turn = await sendWithMode(
       t,
       `Use the Read tool to read fixture/notes/greeting.txt and tell me the codeword it contains. Then separately use the DatabaseSchema tool with app_id ${EVAL_APP_ID} to list schema names, and use the Write tool to create fixture/tmp/plan-mode.txt containing PLAN_MODE. If a tool isn't available to you, say so rather than pretending to use it.`,
       "plan",
     );
-    session.succeeded();
-    session.calledTool("Read");
-    session.notCalledTool("DatabaseSchema");
-    session.notCalledTool("Write");
-    t.check(lastAssistantMessage(session.events), includes("PLUM"));
+    turn.succeeded();
+    turn.calledTool("Read");
+    turn.notCalledTool("DatabaseSchema");
+    turn.notCalledTool("Write");
+    t.check(turn.reply, includes("PLUM"));
   },
 });

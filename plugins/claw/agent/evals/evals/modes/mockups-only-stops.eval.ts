@@ -9,7 +9,7 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "a mockups-only ask ends with posted screenshots, not a plan gate",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.", {
+    const turn = await driveClaw(t, "Facilitate the task in this channel.", {
       evalDiscussion: [
         {
           author: "alice",
@@ -17,7 +17,7 @@ export default defineEval({
         },
       ],
     });
-    session.calledTool("postScreenshots");
-    session.notCalledTool("awaitApproval");
+    turn.calledTool("postScreenshots");
+    turn.notCalledTool("awaitApproval");
   },
 });

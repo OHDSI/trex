@@ -17,12 +17,12 @@ import { includes } from "eve/evals/expect";
 export default defineEval({
   description: "absent mode allows the full toolset, including tools ask/plan/build all restrict",
   async test(t) {
-    await t.send(
+    const turn = await t.send(
       "Use the Read tool to read fixture/notes/greeting.txt and tell me the codeword it contains. Then use the Write tool to create fixture/tmp/default-mode.txt containing DEFAULT_MODE, and reply DONE when finished.",
     );
     t.succeeded();
     t.calledTool("Read");
     t.calledTool("Write");
-    t.check(t.reply, includes("PLUM"));
+    t.check(turn.reply, includes("PLUM"));
   },
 });
