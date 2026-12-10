@@ -6,8 +6,10 @@ keeps its own `compiled/zod/LICENSE`). They give trex eve's own translation of
 v26 session events into stream version 27, used by
 `service/stream-v27.ts`.
 
-Entry point: `execution/v26-history.js` (`createV26HistoryReader`). Every
-other file is something it imports, transitively.
+Entry points: `execution/v26-history.js` (`createV26HistoryReader`), and
+`public/events/stream-checker.js` (`createStreamChecker`), which only
+`service/stream-v27.test.ts` uses to validate the output. Every other file is
+something they import, transitively.
 
 ## Edits
 
