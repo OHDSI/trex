@@ -43,5 +43,5 @@ Deno.test("ApplyPatch: execute patches a file in the real workspace", async () =
     ctx,
   );
   assertMatch(String(out), /^Success\. Updated the following files:\nM p\.txt$/);
-  assertEquals(await (ReadTool as unknown as Exec).execute({ path: "p.txt" }, ctx), "one\nTWO\n");
+  assertEquals(await (ReadTool as unknown as Exec).execute({ path: "p.txt" }, ctx), "1\tone\n2\tTWO");
 });
