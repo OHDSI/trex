@@ -191,6 +191,7 @@ function authoredTool(
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
           approvalMode: ctx.approvalMode,
+          toolDescription: typeof def.description === "string" ? def.description : undefined,
           // Always offered: the gate reads the session's mode when it runs,
           // so switching auto on mid-turn reaches this turn. The model is
           // resolved only when a review actually happens.

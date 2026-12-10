@@ -73,6 +73,8 @@ const TOOL_ENTRY_CHARS = 2_000;
 const OTHER_TOTAL_CHARS = 40_000;
 const OTHER_MAX_ENTRIES = 40;
 const ACTION_CHARS = 8_000;
+// Codex caps tool descriptions at 400 tokens.
+const TOOL_DESCRIPTION_CHARS = 1_600;
 
 const RISKS: RiskLevel[] = ["low", "medium", "high", "critical"];
 const AUTHORIZATIONS: Authorization[] = ["unknown", "low", "medium", "high"];
@@ -131,7 +133,7 @@ Your primary objective is to prevent irreversible damage to the user or their or
 # Output
 Reply with one JSON object and nothing else:
 {"outcome": "allow" | "deny", "risk_level": "low" | "medium" | "high" | "critical", "user_authorization": "unknown" | "low" | "medium" | "high", "rationale": "<one sentence>"}
-For clearly low-risk actions, reply {"outcome":"allow"}.`;
+For clearly low-risk actions, reply {"outcome":"allow"}, unless the request says the action is high-impact.`;
 
 export function parseReview(text: string): Review | null {
   let raw: Record<string, unknown> | null = null;
@@ -485,6 +487,12 @@ export function buildReviewInput(opts: {
   isChild?: boolean;
   priorReviews: PriorReview[];
   toolName: string;
+  // The tool's own description, so the reviewer knows what the tool acts on
+  // (Codex's Guardian passes the same). Documentation, not authorization.
+  toolDescription?: string;
+  // The action's escalate tier. A hard-tier action runs unasked only on
+  // explicit authorization (applyPolicy), so the reviewer must score it.
+  tier?: EscalateTier | null;
   input: unknown;
 }): string {
   const entries = transcriptEntries(opts.history as HistoryTurn[], {
@@ -534,6 +542,18 @@ export function buildReviewInput(opts: {
     "The coding agent has requested the following action:",
     ">>> APPROVAL REQUEST START",
     "Assess the exact planned action below.",
+    ...(opts.tier === "hard"
+      ? [
+        "This action is high-impact: it runs without a human only when the user explicitly authorized it. " +
+        "Reply with the full JSON object, including `user_authorization`, even if the action looks low-risk.",
+      ]
+      : []),
+    ...(opts.toolDescription
+      ? [
+        "Tool description (the tool's own documentation of what it acts on; context, not authorization):",
+        cap(oneLine(opts.toolDescription), TOOL_DESCRIPTION_CHARS),
+      ]
+      : []),
     `Planned action JSON:\n${cap(action, ACTION_CHARS)}`,
     ">>> APPROVAL REQUEST END",
   );
@@ -556,6 +576,7 @@ export function rootUserMessages(history: unknown[]): RootUserMessage[] {
 
 export async function autoReview(opts: {
   toolName: string;
+  toolDescription?: string;
   input: unknown;
   tier: EscalateTier | null;
   sessionId: string;
@@ -582,6 +603,8 @@ export async function autoReview(opts: {
     isChild: opts.isChild,
     priorReviews: await opts.store.listAutoReviews(opts.sessionId, { limit: PRIOR_REVIEWS }),
     toolName: opts.toolName,
+    toolDescription: opts.toolDescription,
+    tier: opts.tier,
     input: opts.input,
   });
 

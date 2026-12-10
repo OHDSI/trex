@@ -460,3 +460,58 @@ Deno.test("autoReview reports an abort as an abort, not as a timeout", async () 
   assertEquals(d2.kind, "aborted");
   assert(!called);
 });
+
+Deno.test("buildReviewInput shows the tool's description as documentation, capped, not as authorization", () => {
+  const text = buildReviewInput({
+    history: [{ message: "add the archived column", metadata: null, steps: [] }],
+    priorReviews: [],
+    toolName: "ExecuteSQL",
+    toolDescription: "Run SQL against this app's own development database. " + "x".repeat(5000),
+    input: { sql: "ALTER TABLE t ADD COLUMN a int" },
+  });
+  assertStringIncludes(text, "Tool description");
+  assertStringIncludes(text, "this app's own development database");
+  assertStringIncludes(text, "not authorization");
+  assert(!text.includes("x".repeat(3000)), "the description is capped");
+});
+
+Deno.test("autoReview passes the tool description to the reviewer", async () => {
+  let seen = "";
+  await autoReview({
+    ...base,
+    toolDescription: "Deletes build output only.",
+    store: fakeStore(),
+    generate: (_s, p) => {
+      seen = p;
+      return Promise.resolve('{"outcome":"allow"}');
+    },
+  });
+  assertStringIncludes(seen, "Deletes build output only.");
+});
+
+Deno.test("a high-impact action asks the reviewer for the full answer, with its authorization score", () => {
+  const args = {
+    history: [{ message: "restart the dev server", metadata: null, steps: [] }],
+    priorReviews: [],
+    toolName: "RestartApp",
+    input: {},
+  };
+  const hard = buildReviewInput({ ...args, tier: "hard" });
+  assertStringIncludes(hard, "high-impact");
+  assertStringIncludes(hard, "user_authorization");
+  assert(!buildReviewInput({ ...args, tier: null }).includes("high-impact"));
+});
+
+Deno.test("autoReview tells the reviewer when the action is high-impact", async () => {
+  let seen = "";
+  await autoReview({
+    ...base,
+    tier: "hard",
+    store: fakeStore(),
+    generate: (_s, p) => {
+      seen = p;
+      return Promise.resolve('{"outcome":"allow","risk_level":"medium","user_authorization":"high"}');
+    },
+  });
+  assertStringIncludes(seen, "high-impact");
+});

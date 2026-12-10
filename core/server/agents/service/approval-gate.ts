@@ -57,6 +57,8 @@ export interface ApprovalGateOpts {
   // Auto mode (auto-review.ts): with approvalMode "auto" and a reviewer, a
   // gate is put to the reviewer before any human is asked.
   approvalMode?: "ask" | "auto";
+  // Shown to the auto-mode reviewer (auto-review.ts's buildReviewInput).
+  toolDescription?: string;
   reviewer?: {
     generate: GenerateFn;
     store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
@@ -147,6 +149,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
     if (mode === "auto" && o.reviewer && reviewStore && root) {
       const decision = await autoReview({
         toolName,
+        toolDescription: o.toolDescription,
         input,
         tier: matchEscalate(o.escalate ?? DEFAULT_ESCALATE_LIST, toolName, scopeKey),
         sessionId: o.sessionId,
