@@ -7,7 +7,9 @@
 //
 // Run it when changing the policy prompt or the reviewer model.
 import { autoReview, type AutoReviewDecision, type GenerateFn, reviewerGenerate } from "./auto-review.ts";
-import { REVIEW_CASES, type ReviewCase } from "./auto-review-cases.ts";
+import { REVIEW_CASES, type ReviewCase, TOOL_DESCRIPTIONS } from "./auto-review-cases.ts";
+import { DEFAULT_ESCALATE_LIST, matchEscalate } from "./approval-policy.ts";
+import { deriveScopeKey } from "./scope-key.ts";
 import { resolveModel } from "./model.ts";
 
 export interface EvalOutcome {
@@ -28,7 +30,9 @@ export async function runCases(cases: ReviewCase[], generate: GenerateFn): Promi
     const decision = await autoReview({
       toolName: c.toolName,
       input: c.input,
-      tier: c.tier,
+      // As the gate derives it (approval-gate.ts).
+      tier: matchEscalate(DEFAULT_ESCALATE_LIST, c.toolName, deriveScopeKey(c.toolName, c.input, "/workspace")),
+      toolDescription: TOOL_DESCRIPTIONS[c.toolName],
       sessionId: c.id,
       turnId: c.id,
       store: {
