@@ -19,7 +19,17 @@ import { runCodeTurn as runEveTurn, type PendingApproval, type TokioClient, type
 import { tokioClientFromGlobal } from "../lib/tokio.ts";
 import { chooseCoderTransport } from "../lib/code-route.ts";
 import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
-import { readOrchestration, upsertOrchestration, readDecisions, renderDecisionLedger, type QueryFn } from "../lib/state.ts";
+import {
+  readAutoMode,
+  readDecisions,
+  readOrchestration,
+  recentTeamMessages,
+  renderDecisionLedger,
+  setAutoReviewSince,
+  upsertOrchestration,
+  type QueryFn,
+} from "../lib/state.ts";
+import type { AutoReview } from "../lib/code-session.ts";
 import { mirrorEveTurn, type MirrorDeps } from "../lib/chat-mirror.ts";
 import { isEvalMode, evalStubs } from "../lib/eval-stubs.ts";
 import { postChannelMessage } from "../lib/discord-rest.ts";
@@ -35,6 +45,8 @@ export interface CodeTurnOutcome {
   nextCursor?: number;
   reason?: TurnEnd;
   pending?: PendingApproval[];
+  // Auto mode: what the coder's reviewer decided during the turn.
+  autoReviews?: AutoReview[];
   // The coder's stored session was gone and the turn ran on a fresh one (see
   // code-session.ts's 404 branch) — the thread's earlier context is lost.
   restarted?: boolean;
@@ -137,6 +149,9 @@ export async function routeCodeTurn(
     startCursor,
     appId: args.appId,
     attachments: args.attachments,
+    approvalMode: args.approvalMode,
+    senderMessages: args.senderMessages,
+    autoReviewSince: args.autoReviewSince,
     // eve's heartbeat carries no activity text (unlike streamTurn's chunk
     // accumulation), so this uses the same fallback summarizeActivity gives
     // before any prose has arrived.
@@ -149,6 +164,7 @@ export async function routeCodeTurn(
     reason: result.reason,
     pending: result.pending,
     restarted: result.restarted,
+    autoReviews: result.autoReviews,
     transport: "eve",
   };
 }
@@ -193,6 +209,11 @@ export async function askCore(
   // answered.
   const ledger = renderDecisionLedger(await readDecisions(sql, ctx.sessionId));
   const message = ledger ? `${ledger}${input.message}` : input.message;
+  const auto = await readAutoMode(sql, ctx.sessionId);
+  // Reviews are listed from the thread's cursor, so the ones made after an
+  // earlier turn parked and resumed are reported here rather than lost. No
+  // cursor yet: this turn's start.
+  const reviewSince = prior?.autoReviewSince ?? new Date().toISOString();
   const turnArgs: CodeTurnArgs = {
     chatId: prior?.codeSessionId ?? null,
     message,
@@ -200,6 +221,9 @@ export async function askCore(
     appId,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     ...(onProgress ? { onProgress } : {}),
+    approvalMode: auto ? "auto" : "ask",
+    ...(auto ? { autoReviewSince: reviewSince } : {}),
+    senderMessages: await recentTeamMessages(sql, ctx.sessionId),
   };
   const outcome = runTurn ? await runTurn(turnArgs) : await routeCodeTurn(turnArgs, prior?.eventCursor ?? 0);
   // The cursor is what a re-attach resumes from after a parked approval, so it
@@ -241,6 +265,7 @@ export async function askCore(
       replyText: outcome.replyText,
     }, mirrorDeps);
   }
+  const reviews = await reportAutoReviews(sql, ctx.sessionId, outcome.autoReviews, reviewSince);
   // Parked on a human: the coder's turn is still open, so the channel gets the
   // gate and claw gets the requestIds — NOT a reply to relay. Sending the coder
   // another message here would start a second turn on top of the parked one.
@@ -251,13 +276,63 @@ export async function askCore(
       channelId: ctx.channelId,
       pending,
     });
-    return { reply: parkedReply(pending, posted), trailer: null };
+    return { reply: withAutoReviews(parkedReply(pending, posted), reviews), trailer: null };
   }
   // The coder ends its reply with a machine trailer (see prompts_channel.ts's
   // <reply_contract>); strip it from what the channel sees and hand the parsed
   // facts back alongside.
   const { trailer, body } = parseTrailer(outcome.replyText);
-  return { reply: body, trailer };
+  if (!trailer && body.trim()) warnMissingTrailer(outcome.chatId);
+  return { reply: withAutoReviews(body, reviews), trailer };
+}
+
+export function withAutoReviews(reply: string, rendered: string): string {
+  return rendered ? `${reply}\n\n${rendered}` : reply;
+}
+
+// The reviews listed since the thread's cursor that it has not been told
+// about yet, rendered, with the cursor advanced past them. `reviews` is
+// undefined when nothing was listed (ask mode, or the listing failed): the
+// cursor then stays where it is. The server filters `since` at microsecond
+// precision but reports createdAt in milliseconds, so the newest review
+// already reported can come back once more — dropped here.
+export async function reportAutoReviews(
+  sql: QueryFn,
+  sessionId: string,
+  reviews: AutoReview[] | undefined,
+  since: string,
+): Promise<string> {
+  if (!reviews) return "";
+  const after = Date.parse(since);
+  const fresh = reviews.filter((r) => !r.createdAt || !(Date.parse(r.createdAt) <= after));
+  let cursor = since;
+  for (const r of fresh) {
+    if (r.createdAt && Date.parse(r.createdAt) > Date.parse(cursor)) cursor = r.createdAt;
+  }
+  await setAutoReviewSince(sql, sessionId, cursor);
+  return renderAutoReviews(fresh);
+}
+
+// The thread hears about blocked actions and gets one line counting the
+// approved ones; individual approvals would only be noise.
+export function renderAutoReviews(reviews: AutoReview[]): string {
+  const approved = reviews.filter((r) => r.decision === "approve").length;
+  const blocked = reviews.filter((r) => r.decision === "deny");
+  const lines: string[] = [];
+  if (approved > 0) lines.push(`Auto review approved ${approved} action${approved === 1 ? "" : "s"} without asking.`);
+  for (const b of blocked) lines.push(`Blocked ${b.tool}: ${b.rationale ?? "no reason given"}`);
+  return lines.join("\n");
+}
+
+// A finished coder reply without the <handoff> line means the coder did not
+// run with the channel profile's reply contract; claw then falls back to the
+// prose. Logged once per coder session so the regression is visible without
+// flooding the log.
+const warnedMissingTrailer = new Set<string>();
+export function warnMissingTrailer(codeSessionId: string): void {
+  if (warnedMissingTrailer.has(codeSessionId)) return;
+  warnedMissingTrailer.add(codeSessionId);
+  console.warn(`claw: coder session ${codeSessionId} replied without a <handoff> trailer; falling back to the prose`);
 }
 
 export default defineTool({

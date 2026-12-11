@@ -48,6 +48,20 @@ function userMessage(message: unknown): Record<string, unknown> {
   return { message: "" };
 }
 
+// The v26 action.result body for a stored tool-result row (minus turnId). A
+// row flagged isError is a tool that threw (runner.ts's tool-error case);
+// eve's translator settles its call as `failed` with this error.
+export function toolResultData(toolName: string | null, p: Record<string, unknown>): Record<string, unknown> {
+  const result = { kind: "tool-result", callId: p.toolCallId, toolName, output: p.output };
+  if (p.isError !== true) return { result, status: "completed" };
+  const message = typeof p.output === "string" ? p.output : (p.output as { error?: unknown } | null)?.error;
+  return {
+    result,
+    status: "failed",
+    error: { code: "tool_failed", message: typeof message === "string" ? message : "tool failed" },
+  };
+}
+
 // The v26 lines for a session, in a fixed order that only ever grows by
 // appending as the store records more steps. A model step starts at its first
 // model output (text or tool call) and ends when the next step starts or the
@@ -74,9 +88,29 @@ export function historyToV26Lines(turns: HistoryTurn[]): V26Line[] {
       stepOpen = false;
       lines.push({ type: "step.completed", data: { turnId, stepIndex, finishReason, usage } });
     };
+    // Messages steered into this running turn (steer.ts). Each becomes a
+    // message.received the turn consumes — eve's shape for a delivery taken
+    // by a running turn — emitted where the model saw it: after the step it
+    // arrived during, before the next one. Held rather than emitted at its own
+    // seq, which can sit between a tool call and its result. Released only by
+    // a LATER row (never at the end of what is stored so far), so a position,
+    // once read, never moves.
+    let steered: Record<string, unknown>[] = [];
+    const releaseSteered = () => {
+      for (const s of steered) lines.push({ type: "message.received", data: { turnId, ...userMessage(s.text) } });
+      steered = [];
+    };
     for (const step of turn.steps) {
       const p = (step.payload ?? {}) as Record<string, unknown>;
+      if (step.kind === "user-message") {
+        steered.push(p);
+        continue;
+      }
       const modelOutput = step.kind === "text" || step.kind === "tool-call" || step.kind === "client-tool-call";
+      if (modelOutput && steered.length > 0) {
+        endStep("tool-calls");
+        releaseSteered();
+      }
       if (modelOutput && (afterToolResult || !stepOpen)) {
         endStep("tool-calls");
         startStep();
@@ -99,19 +133,24 @@ export function historyToV26Lines(turns: HistoryTurn[]): V26Line[] {
           break;
         }
         case "tool-result":
-          lines.push({
-            type: "action.result",
-            data: { turnId, result: { kind: "tool-result", callId: p.toolCallId, toolName: step.name, output: p.output }, status: "completed" },
-          });
+          lines.push({ type: "action.result", data: { turnId, ...toolResultData(step.name, p) } });
           afterToolResult = true;
           break;
         case "finish":
           endStep(p.finishReason, p.usage);
+          releaseSteered();
           lines.push({ type: "turn.completed", data: { turnId } });
           break;
         case "error":
           endStep("error");
-          lines.push({ type: "turn.failed", data: { turnId, message: p.message } });
+          releaseSteered();
+          // A turn the user cancelled (runner.ts marks its error step) ends
+          // in eve's `cancelled` outcome rather than `failed`.
+          lines.push(
+            p.cancelled === true
+              ? { type: "turn.cancelled", data: { turnId } }
+              : { type: "turn.failed", data: { turnId, message: p.message } },
+          );
           break;
         default:
           // Steps with no v27 meaning (custom tool events, ...) still occupy a

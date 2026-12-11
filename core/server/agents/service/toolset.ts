@@ -17,6 +17,7 @@ import { subscribe } from "./stream.ts";
 import { deriveScopeKey, touchedPaths } from "./scope-key.ts";
 import { type EscalateList } from "./approval-policy.ts";
 import { runApprovalGate } from "./approval-gate.ts";
+import { resolveReviewerModel, reviewerGenerate } from "./auto-review.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
@@ -103,6 +104,8 @@ export interface ToolBuildCtx {
   // See approval-policy.ts's ApprovalPolicyInput.approverReachable — the
   // model loop's half of the same signal the delegated path reads directly.
   approverReachable?: boolean;
+  // See runner.ts's RunTurnOpts.approvalMode.
+  approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
 }
 
@@ -148,7 +151,14 @@ export async function resolveUserMessage(
   return await agent.config.buildUserMessage(base, hookCtx);
 }
 
-function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boolean, workspace: string | undefined): any {
+function authoredTool(
+  name: string,
+  def: any,
+  ctx: ToolBuildCtx,
+  isAuthored: boolean,
+  workspace: string | undefined,
+  lock: ToolLock,
+): any {
   const schema = isZodSchema(def.inputSchema) ? def.inputSchema : jsonSchema(def.inputSchema);
   if (def.clientOnly) {
     // No execute: the AI SDK surfaces the call and the turn ends with
@@ -158,7 +168,10 @@ function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boo
   return tool({
     description: def.description,
     inputSchema: schema,
-    execute: async (input: unknown) => {
+    // ai hands every execute the turn's abortSignal; the gate below honours it
+    // so a cancelled turn stops waiting for a decision that can no longer
+    // drive anything (the cancel route also denies the request outright).
+    execute: async (input: unknown, options?: { abortSignal?: AbortSignal }) => {
       if (def.needsApproval) {
         // `workspace` (resolved once per buildSdkTools call, below) keys the
         // STORED consent row — a grant for one app must not silently cover
@@ -177,9 +190,22 @@ function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boo
           unattended: ctx.unattended,
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
+          approvalMode: ctx.approvalMode,
+          toolDescription: typeof def.description === "string" ? def.description : undefined,
+          // Always offered: the gate reads the session's mode when it runs,
+          // so switching auto on mid-turn reaches this turn. The model is
+          // resolved only when a review actually happens.
+          reviewer: ctx.store && ctx.model
+            ? {
+              generate: (system, prompt, signal) =>
+                reviewerGenerate(resolveReviewerModel(ctx.model, (k) => Deno.env.get(k)))(system, prompt, signal),
+              store: ctx.store,
+            }
+            : undefined,
           escalate: ctx.escalate,
           approvalPollMs: ctx.approvalPollMs,
           approvalTimeoutMs: ctx.approvalTimeoutMs,
+          signal: options?.abortSignal,
         });
         if (refusal) return refusal;
       }
@@ -205,29 +231,46 @@ function authoredTool(name: string, def: any, ctx: ToolBuildCtx, isAuthored: boo
         if (decision.input !== undefined) effectiveInput = decision.input;
       }
 
-      const result = await def.execute!(effectiveInput, {
-        bearerToken: ctx.bearerToken,
-        sessionId: ctx.sessionId,
-        metadata: ctx.metadata,
-        userId: ctx.userId,
-        emit: ctx.toolEmit,
-        // Expose the same sql fn resolveModel/buildInstructions get via
-        // HookCtx.sql, so an authored (static, agent.tools) tool can query
-        // Postgres without its own ambient pool. hookCtx is optional on
-        // ToolBuildCtx (some callers never wire one), so this is undefined
-        // rather than a throw when absent — same "safe to omit" posture as
-        // emit/userId above. Provider-sourced (dynamic-tools.ts/MCP) tools
-        // NEVER get sql — they're less trusted (arbitrary MCP servers), so raw
-        // Postgres access is withheld; emit/userId/bearerToken stay available
-        // to them since those are lower-privilege by design.
-        sql: isAuthored ? ctx.hookCtx?.sql : undefined,
-        // Task 15: the narrow "activate a deferred tool" capability (see
-        // ToolContext.activateTools' own comment) -- bound to THIS session
-        // only, never the raw store. undefined when no store was wired,
-        // same "safe to omit" posture as sql above.
-        activateTools: ctx.store
-          ? (names: string[]) => ctx.store!.activateTools(ctx.sessionId, names)
-          : undefined,
+      // Only the tool's own work holds the turn's lock — not the approval
+      // gate above, which can wait minutes on a human and must not stall
+      // every other call of the step meanwhile. A modifiesState tool runs
+      // alone; any other authored tool shares the lock with its peers.
+      //
+      // A call can wait here for as long as the holder ahead of it runs. If
+      // its turn was cancelled meanwhile it must not start once the lock
+      // frees: the turn is over, and a state-changing tool would otherwise
+      // run after the user stopped it.
+      const signal = options?.abortSignal;
+      const result = await lock.run(def.modifiesState === true, () => {
+        if (signal?.aborted) {
+          throw new Error(`agents: ${name} not run — the turn was aborted (${String(signal.reason ?? "aborted")})`);
+        }
+        return def.execute!(effectiveInput, {
+          bearerToken: ctx.bearerToken,
+          sessionId: ctx.sessionId,
+          metadata: ctx.metadata,
+          userId: ctx.userId,
+          emit: ctx.toolEmit,
+          // Expose the same sql fn resolveModel/buildInstructions get via
+          // HookCtx.sql, so an authored (static, agent.tools) tool can query
+          // Postgres without its own ambient pool. hookCtx is optional on
+          // ToolBuildCtx (some callers never wire one), so this is undefined
+          // rather than a throw when absent — same "safe to omit" posture as
+          // emit/userId above. Provider-sourced (dynamic-tools.ts/MCP) tools
+          // NEVER get sql — they're less trusted (arbitrary MCP servers), so raw
+          // Postgres access is withheld; emit/userId/bearerToken stay available
+          // to them since those are lower-privilege by design.
+          sql: isAuthored ? ctx.hookCtx?.sql : undefined,
+          // Task 15: the narrow "activate a deferred tool" capability (see
+          // ToolContext.activateTools' own comment) -- bound to THIS session
+          // only, never the raw store. undefined when no store was wired,
+          // same "safe to omit" posture as sql above.
+          activateTools: ctx.store
+            ? (names: string[]) => ctx.store!.activateTools(ctx.sessionId, names)
+            : undefined,
+          // The turn's abort signal, so a long-running tool can stop with it.
+          signal,
+        });
       });
 
       // Task 10: record which paths this call actually touched — AFTER
@@ -536,6 +579,52 @@ const BUILTIN_AGENT_RESULT_DEF: ToolDef = { description: "Read a finished subage
 const BUILTIN_AGENT_STOP_DEF: ToolDef = { description: "Stop a subagent you started (built-in).", inputSchema: { type: "object" } };
 const BUILTIN_AGENT_SEND_DEF: ToolDef = { description: "Send a message to a running subagent (built-in).", inputSchema: { type: "object" } };
 
+// A read/write lock over one turn's tool executions. The AI SDK runs every
+// tool call of a step at once, so two Edit/Write calls on the same file in
+// one step would race. An exclusive holder (a state-changing tool) runs alone;
+// shared holders (read-only tools) run alongside each other but never while
+// an exclusive one runs. Waiters are served in arrival order, so a writer
+// queued behind running readers is not starved by readers arriving after it.
+// Created per buildSdkTools call, i.e. per turn — never shared across turns.
+export interface ToolLock {
+  run<T>(exclusive: boolean, fn: () => Promise<T> | T): Promise<T>;
+}
+
+export function createToolLock(): ToolLock {
+  let readers = 0;
+  let writer = false;
+  const queue: Array<{ exclusive: boolean; grant: () => void }> = [];
+  const pump = () => {
+    while (queue.length > 0) {
+      const next = queue[0];
+      if (next.exclusive) {
+        if (writer || readers > 0) return;
+        writer = true;
+      } else {
+        if (writer) return;
+        readers += 1;
+      }
+      queue.shift();
+      next.grant();
+    }
+  };
+  return {
+    async run<T>(exclusive: boolean, fn: () => Promise<T> | T): Promise<T> {
+      await new Promise<void>((grant) => {
+        queue.push({ exclusive, grant });
+        pump();
+      });
+      try {
+        return await fn();
+      } finally {
+        if (exclusive) writer = false;
+        else readers -= 1;
+        pump();
+      }
+    },
+  };
+}
+
 // Caps a tool's output so no single call can push an unbounded blob into
 // agents.steps or the model's context. Applied in buildSdkTools (core
 // boundary), covering every agent — a plugin's own tool can no longer opt
@@ -705,8 +794,13 @@ export async function buildSdkTools(ctx: ToolBuildCtx): Promise<Record<string, a
 
   const out: Record<string, any> = {};
   const filterDefs: Record<string, ToolDef> = { ...defs };
+  // One lock per buildSdkTools call, i.e. per turn (see createToolLock).
+  // Built-in tools (skill, agent, agent_* and connection_search) stay outside
+  // it: they change no workspace state, and a long agent/agent_wait call
+  // holding even a shared slot would stall every edit of the turn.
+  const lock = createToolLock();
   for (const [name, def] of Object.entries(defs)) {
-    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace);
+    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock);
   }
 
   // Step 3: built-ins at top level only; authored/dynamic tools of the same

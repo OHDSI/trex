@@ -6,7 +6,7 @@
 // it separately and had already drifted apart — the channel profile reached
 // only one of them, and even the component-selection sentence was worded
 // two ways.
-import { constructSystemPrompt } from "./prompts.ts";
+import { constructSystemPrompt, type CoderEngine } from "./prompts.ts";
 import { resolveCoderProfile } from "./coder_profile.ts";
 
 export const DEFAULT_MAX_STEPS = 100;
@@ -30,7 +30,7 @@ export function buildAskQuestionRule(profile: { blockingQuestions: boolean }): s
   return `<asking-questions>\nWhenever you need to ask the user ANYTHING — a clarifying question, a choice between options, or a confirmation — you MUST use the \`mcp__ask__ask_question\` tool. Pass \`options\` for a single choice, add \`multiSelect: true\` for multiple, or omit \`options\` for free text. This applies everywhere, not only during brainstorming. NEVER write a question as plain text in your reply: plain-text questions do NOT render as an interactive prompt and the user may not answer them.\n</asking-questions>`;
 }
 
-const SKILL_USAGE_RULE = `<skill-usage>\nThe skills above are real and invocable via the Skill tool. When the user asks you to build a feature, component, app, or mockups, FIRST invoke the appropriate skill (e.g. the brainstorming skill to explore the idea and present design options) BEFORE writing app code. Do not jump straight to implementation, and do not write throwaway mockups into the user's app.\n</skill-usage>`;
+const SKILL_USAGE_RULE = `<skill-usage>\nThe skills above are real; load one with your skill tool. When the user asks you to build a feature, component, app, or mockups, FIRST invoke the appropriate skill (e.g. the brainstorming skill to explore the idea and present design options) BEFORE writing app code. Do not jump straight to implementation, and do not write throwaway mockups into the user's app.\n</skill-usage>`;
 
 // Belt-and-braces with the sidecar's includeCoAuthoredBy=false (server.js
 // disableCoderAttribution): that suppresses the SDK's automatic trailer/
@@ -89,6 +89,11 @@ export interface CoderContextInput {
   // explicitly rather than derived. Defaults to false (safe: no engine is
   // assumed to have the tool unless it says so).
   askToolAvailable?: boolean;
+  // Which loop runs the turn. The claude-code sidecar runs the Claude Agent
+  // SDK's own tools (different names, Edit's `old_string`, Bash timeout in
+  // ms), so the prompt's tool blocks must describe those, not the ai-sdk
+  // registry's. Defaults to "ai-sdk".
+  engine?: CoderEngine;
 }
 
 export interface CoderContext {
@@ -99,7 +104,7 @@ export interface CoderContext {
 export async function buildCoderContext(input: CoderContextInput): Promise<CoderContext> {
   const profile = resolveCoderProfile({ remoteChannel: input.remoteChannel === true });
 
-  let systemPrompt = constructSystemPrompt(input.mode, input.aiRules, input.skillContext, profile);
+  let systemPrompt = constructSystemPrompt(input.mode, input.aiRules, input.skillContext, profile, input.engine ?? "ai-sdk");
 
   const skillsPreamble = await loadSkillsPreamble();
   if (skillsPreamble) {

@@ -2,6 +2,9 @@
 import type { ToolDefinition } from "./types.ts";
 import { duckdb, escapeSql } from "../duckdb.ts";
 
+/** npm install stuck on a registry or a prompt must not hang the turn. */
+export const ADD_DEPENDENCY_TIMEOUT_MS = 300_000;
+
 export const addDependencyTool: ToolDefinition<{
   packages: string[];
   dev?: boolean;
@@ -40,17 +43,24 @@ export const addDependencyTool: ToolDefinition<{
       }
     }
 
-    const packagesJson = JSON.stringify(args.packages);
-    const dev = args.dev ? "true" : "false";
+    // Names are validated above (no whitespace), so the whitespace-split
+    // run_command sees exactly one argument per package.
+    const flag = args.dev ? " --save-dev" : "";
+    const command = `npm install${flag} ${args.packages.join(" ")}`;
     const json = await duckdb(
-      `SELECT * FROM trex_devx_npm_install('${escapeSql(ctx.workspacePath)}', '${escapeSql(packagesJson)}', '${dev}')`
+      `SELECT * FROM trex_devx_run_command_timeout('${escapeSql(ctx.workspacePath)}', '${escapeSql(command)}', '${ADD_DEPENDENCY_TIMEOUT_MS}')`
     );
     const result = JSON.parse(json);
 
+    if (result.timed_out) {
+      throw new Error(`npm install timed out after ${ADD_DEPENDENCY_TIMEOUT_MS / 1000}s`);
+    }
     if (!result.ok) {
-      throw new Error(`npm install failed: ${result.message}`);
+      const detail = String(result.stderr || result.output || "").trim();
+      throw new Error(`npm install failed: ${detail}`);
     }
 
-    return `Installed: ${args.packages.join(", ")}\n${result.message}`.trim();
+    const message = String(result.stdout ?? result.output ?? "").trim();
+    return `Installed: ${args.packages.join(", ")}\n${message}`.trim();
   },
 };

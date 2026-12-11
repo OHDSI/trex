@@ -47,7 +47,8 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       const result = JSON.parse(await duckdb(
         `SELECT * FROM trex_devx_run_command('${escapeSql(wsPath)}', 'npm audit --json')`
       ));
-      const output = result.output || "";
+      // `output` now carries stderr too (npm warnings); the JSON is on stdout.
+      const output = result.stdout ?? result.output ?? "";
       try {
         const audit = JSON.parse(output);
         if (audit.vulnerabilities) {

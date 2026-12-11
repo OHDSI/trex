@@ -7,6 +7,7 @@ import { bashTool } from "./bash.ts";
 // File operations
 import { writeFileTool } from "./write_file.ts";
 import { editFileTool } from "./edit_file.ts";
+import { applyPatchTool } from "./apply_patch.ts";
 import { searchReplaceTool } from "./search_replace.ts";
 import { deleteFileTool } from "./delete_file.ts";
 import { copyFileTool } from "./copy_file.ts";
@@ -69,8 +70,6 @@ import { enterPlanModeTool } from "./enter_plan_mode.ts";
 import { enterWorktreeTool, exitWorktreeTool } from "./worktree.ts";
 // Cron
 import { cronCreateTool, cronDeleteTool, cronListTool } from "./cron.ts";
-// Messaging
-import { sendMessageTool } from "./send_message.ts";
 // Skills
 import { skillTool } from "./skill_tool.ts";
 // Tool search
@@ -85,6 +84,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   // File operations
   writeFileTool,
   editFileTool,
+  applyPatchTool,
   searchReplaceTool,
   deleteFileTool,
   copyFileTool,
@@ -167,8 +167,6 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   cronCreateTool,
   cronDeleteTool,
   cronListTool,
-  // Messaging
-  sendMessageTool,
   // Skills
   skillTool,
   // Tool search

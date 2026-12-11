@@ -382,6 +382,20 @@ session-API-level extension (a `decision` value plus the `agents.tool_consents` 
 automatic real-eve equivalent — porting an agent that relies on it to real eve means re-expressing
 the policy as an eve approval-policy function instead.
 
+**Auto mode** — a session created with `"approvalMode": "auto"` (or switched by its owner with
+`{"approvalMode": "auto" | "ask"}` on a follow-up POST) puts every gate that would wait for a human
+to a reviewer model first (`service/auto-review.ts`, modelled on Codex's Guardian). The reviewer sees
+the user messages and the agent's tool calls and output, never its reasoning, and answers
+allow or deny under a written risk policy. An allow runs the call, and a deny returns the reason to the agent, which is told
+not to work around it. The gate still goes to the human when the review fails or times out, when
+it is a hard-tier action without explicit authorization, when it pushes to a default branch, or
+after 3 consecutive (or 10 total) denials in a turn. Decisions are kept in `agents.approvals` with
+`decided_by = 'auto-review'` and listed by `GET /eve/v1/session/<id>/auto-reviews?since=<iso>`.
+The reviewer uses `TREX_AUTO_REVIEW_MODEL` (`provider/model-id`) when set, else the agent's own
+model; use a capable model, not a small one. A relay can attach the people's own messages to a
+turn as `metadata.senderMessages: [{author, content}]`; the reviewer then takes authorization
+from those and treats the relayed message itself as untrusted.
+
 ## HTTP surface
 
 Routes are mounted under the plugin's scoped path, e.g. `/plugins/<scope>/<agent-name>/`. Auth

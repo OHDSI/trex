@@ -1,7 +1,7 @@
 // plugins/claw/agent/lib/code-session.test.ts
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import { FakeTime } from "jsr:@std/testing/time";
-import { attachCodeStream, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
+import { attachCodeStream, cancelCodeTurn, listAutoReviews, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
 
 function ndjson(...events: unknown[]): Response {
   const body = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
@@ -49,11 +49,21 @@ function openStream() {
 // code-session.ts — and the vast majority of existing tests here have nothing
 // to do with that query. Defaults to "nothing pending"; pass `pendingApproval`
 // to simulate a gate the query itself discovers.
-function fakeClient(responses: Response[], opts: { pendingApproval?: { requestId: string; tool: string } } = {}) {
+function fakeClient(
+  responses: Response[],
+  opts: { pendingApproval?: { requestId: string; tool: string }; autoReviews?: unknown[] } = {},
+) {
   const reqs: { url: string; init: any }[] = [];
   const client: TokioClient = {
     req(url, init) {
       reqs.push({ url, init });
+      if (url.includes("/auto-reviews")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ reviews: opts.autoReviews ?? [] }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
       if (url.includes("/pending-approval")) {
         return Promise.resolve(
           new Response(JSON.stringify({ pending: opts.pendingApproval ?? null }), {
@@ -100,7 +110,9 @@ Deno.test("runCodeTurn creates a session then streams the reply (no mode = full 
   assertEquals(body.message, "build X");
   // No devx mode is sent — an unset mode means the Code agent gets its full
   // toolset (the only mode its superpowers skills/subagents are available in).
-  assertEquals(body.metadata, undefined);
+  // profile "channel" selects devx's channel coder profile (reply contract,
+  // no preview tools, no blocking question tool).
+  assertEquals(body.metadata, { profile: "channel" });
   assertEquals(reqs[0].init.headers["x-user-id"], "u1");
   // stream GET from startIndex 0
   assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0&streamVersion=26`);
@@ -117,7 +129,7 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client, reqs } = fakeClient([create, stream1]);
   await runCodeTurn(client, { codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7" });
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -126,7 +138,7 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client: client2, reqs: reqs2 } = fakeClient([cont, stream2]);
   await runCodeTurn(client2, { codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7" });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 });
 
 Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's expected shape, on create AND continue", async () => {
@@ -144,7 +156,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
     codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7", attachments,
   });
   // appId must still ride the turn alongside attachments, not be displaced by it.
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -155,7 +167,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
   await runCodeTurn(client2, {
     codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7", attachments,
   });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 });
 
 Deno.test("runCodeTurn sends no attachments key at all when there are none", async () => {
@@ -504,6 +516,61 @@ Deno.test("a gate visible on the stream AND via the pending-approval query still
   assertEquals(res.pending[0].requestId, "req-9");
 });
 
+// A message steered into the coder's running turn is a stored step on the
+// server (a `user-message` row), so it occupies a stream position like any
+// other replayable event — not counting it would leave the cursor one behind.
+Deno.test("a steered message counts toward the cursor", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson(
+    { type: "message.steered", data: { turnId: "t", text: "use staging" } },
+    { type: "message.completed", data: { message: "done" } },
+    { type: "session.waiting", data: { wait: "next-user-message" } },
+  );
+  const { client } = fakeClient([cont, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 5 });
+  assertEquals(res.nextCursor, 7);
+});
+
+// A turn the team cancelled ends the read like any failure (the coder stops).
+Deno.test("a cancelled coder turn ends the read as a failure", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson({ type: "turn.failed", data: { turnId: "t", message: "turn cancelled by user", cancelled: true } });
+  const { client } = fakeClient([cont, stream]);
+  await assertRejects(
+    () => runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 }),
+    Error,
+    "turn cancelled by user",
+  );
+});
+
+Deno.test("cancelCodeTurn posts the cancel route with the usual headers and reports what it stopped", async () => {
+  const { client, reqs } = fakeClient([new Response(JSON.stringify({ cancelled: true }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u1" }), { cancelled: true });
+  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-12/cancel`);
+  assertEquals(reqs[0].init.method, "POST");
+  assertEquals(reqs[0].init.headers["x-user-id"], "u1");
+  assertEquals(reqs[0].init.headers["content-type"], "application/json");
+});
+
+Deno.test("cancelCodeTurn reports an idle coder as not cancelled", async () => {
+  const { client } = fakeClient([new Response(JSON.stringify({ cancelled: false }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12" }), { cancelled: false });
+});
+
+Deno.test("cancelCodeTurn reports a refusal instead of throwing", async () => {
+  const { client } = fakeClient([
+    new Response(JSON.stringify({ error: "a turn can only be cancelled by the session owner" }), { status: 403 }),
+  ]);
+  const out = await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u2" });
+  assertEquals(out.cancelled, false);
+  assertStringIncludes(out.error ?? "", "403");
+  assertStringIncludes(out.error ?? "", "session owner");
+});
+
 Deno.test("resolveCodeApproval posts the decision to the approval route and reports success", async () => {
   const { client, reqs } = fakeClient([new Response(JSON.stringify({ resolved: true }), { status: 200 })]);
   const out = await resolveCodeApproval(client, {
@@ -801,4 +868,64 @@ Deno.test("openEventStream mints nothing when there is no user id", async () => 
   assertEquals(minted, 0, "no user id means there is nothing to mint for");
   // The mount's rejection is reported by the caller rather than masked here.
   assertEquals(res.status, 401);
+});
+
+Deno.test("runCodeTurn sends the approval mode on create and on continue, and team messages as metadata", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const senderMessages = [{ author: "alice", content: "go with B" }];
+  const { client, reqs } = fakeClient([created, stream]);
+  await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto", senderMessages });
+  const createBody = JSON.parse(reqs[0].init.body);
+  assertEquals(createBody.approvalMode, "auto");
+  assertEquals(createBody.metadata.senderMessages, senderMessages);
+
+  const accepted = new Response(JSON.stringify({ accepted: true }), { status: 202, headers: { "content-type": "application/json" } });
+  const stream2 = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client: c2, reqs: reqs2 } = fakeClient([accepted, stream2]);
+  await runCodeTurn(c2, { codeSessionId: "code-1", message: "next", startCursor: 1, approvalMode: "ask" });
+  assertEquals(JSON.parse(reqs2[0].init.body).approvalMode, "ask");
+});
+
+Deno.test("runCodeTurn in auto mode reports what the reviewer decided during the turn", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const reviews = [
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "deny", rationale: "would delete the shared database" },
+  ];
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: reviews });
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto" });
+  assertEquals(res.autoReviews, reviews);
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get && /\/eve\/v1\/session\/code-1\/auto-reviews\?since=\d{4}-/.test(get.url), get?.url);
+});
+
+Deno.test("runCodeTurn lists reviews from the caller's cursor when it has one", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: [] });
+  await runCodeTurn(client, {
+    codeSessionId: null,
+    message: "build",
+    startCursor: 0,
+    approvalMode: "auto",
+    autoReviewSince: "2026-12-01T10:00:00.123Z",
+  });
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get?.url.endsWith(`since=${encodeURIComponent("2026-12-01T10:00:00.123Z")}`), get?.url);
+});
+
+Deno.test("listAutoReviews is best effort", async () => {
+  const failing: TokioClient = { req: () => Promise.reject(new Error("down")) };
+  assertEquals(await listAutoReviews(failing, "code-1", "2026-12-01T10:00:00.000Z"), undefined);
+});
+
+Deno.test("runCodeTurn in ask mode does not ask for reviews", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0 });
+  assertEquals(res.autoReviews, undefined);
+  assert(!reqs.some((r) => r.url.includes("/auto-reviews")));
 });

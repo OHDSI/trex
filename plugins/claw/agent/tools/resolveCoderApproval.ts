@@ -11,12 +11,18 @@
 // No eval stub (same as awaitApproval): the eval harness stubs askCodeAgent, so
 // no coder turn ever parks there and this is never reached.
 import { defineTool } from "eve/tools";
-import { attachCodeStream, resolveCodeApproval, type TokioClient } from "../lib/code-session.ts";
+import {
+  attachCodeStream,
+  type AutoReview,
+  listAutoReviews,
+  resolveCodeApproval,
+  type TokioClient,
+} from "../lib/code-session.ts";
 import { tokioClientFromGlobal } from "../lib/tokio.ts";
 import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
 import { readOrchestration, upsertOrchestration, type QueryFn } from "../lib/state.ts";
 import { parseTrailer, type HandoffTrailer } from "../lib/handoff-trailer.ts";
-import { effectiveUserId } from "./askCodeAgent.ts";
+import { effectiveUserId, reportAutoReviews, withAutoReviews } from "./askCodeAgent.ts";
 
 interface Input {
   requestId: string;
@@ -27,6 +33,8 @@ export interface ResolveDeps {
   resolve?: typeof resolveCodeApproval;
   attach?: typeof attachCodeStream;
   postGates?: typeof postApprovalGates;
+  // Lists the coder's auto-reviews after `since`; undefined when it could not.
+  listReviews?: (codeSessionId: string, since: string) => Promise<AutoReview[] | undefined>;
   botToken?: string;
 }
 
@@ -59,6 +67,8 @@ export async function resolveCore(
   const resolve = deps.resolve ?? resolveCodeApproval;
   const attach = deps.attach ?? attachCodeStream;
   const postGates = deps.postGates ?? postApprovalGates;
+  const listReviews = deps.listReviews ??
+    ((codeSessionId: string, since: string) => listAutoReviews(client, codeSessionId, since, ctx.userId));
 
   const prior = await readOrchestration(sql, ctx.sessionId);
   const codeSessionId = prior?.codeSessionId;
@@ -78,6 +88,10 @@ export async function resolveCore(
   const startCursor = prior.eventCursor;
   const stream = await attach(client, { codeSessionId, startCursor, userId: ctx.userId });
 
+  // The auto-reviews the resumed turn makes are listed from the thread's
+  // cursor; with none yet, nothing the reviewer does after this instant can
+  // have been reported, so it is a safe lower bound.
+  const reviewSince = prior.autoReviewSince ?? new Date().toISOString();
   let outcome: { resolved: boolean; error?: string };
   try {
     outcome = await resolve(client, {
@@ -104,6 +118,7 @@ export async function resolveCore(
     eventCursor: turn.nextCursor,
     appId: prior.appId,
   });
+  const reviews = await reportAutoReviews(sql, ctx.sessionId, await listReviews(codeSessionId, reviewSince), reviewSince);
 
   if (turn.reason === "input-requested") {
     // A pending set that still names the request just resolved means the
@@ -118,11 +133,15 @@ export async function resolveCore(
       channelId: ctx.channelId,
       pending: fresh,
     });
-    return { resolved: true, parked: true, reply: parkedReply(fresh.length ? fresh : turn.pending, posted) };
+    return {
+      resolved: true,
+      parked: true,
+      reply: withAutoReviews(parkedReply(fresh.length ? fresh : turn.pending, posted), reviews),
+    };
   }
 
   const { trailer, body } = parseTrailer(turn.replyText);
-  return { resolved: true, parked: false, reply: body, trailer };
+  return { resolved: true, parked: false, reply: withAutoReviews(body, reviews), trailer };
 }
 
 export default defineTool({

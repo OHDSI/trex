@@ -43,8 +43,10 @@ Deno.test("toDevxToolInput maps Bash's command through unchanged, non-empty acti
 });
 
 Deno.test("toDevxToolInput maps Read's file_path to devx's path (action legitimately empty)", () => {
+  // devx Read pages by offset (1-based start line) + limit (line count),
+  // the same semantics as the SDK's, so both carry over unrenamed.
   const mapped = toDevxToolInput("Read", { file_path: "src/a.ts", offset: 10, limit: 5 });
-  assertEquals(mapped, { tool: "Read", input: { path: "src/a.ts" } });
+  assertEquals(mapped, { tool: "Read", input: { path: "src/a.ts", offset: 10, limit: 5 } });
   // Same key a native devx Read call at this path produces: Read isn't a
   // PATH_TOOL, so both key identically regardless of the path argument.
   assertEquals(

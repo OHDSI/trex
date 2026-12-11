@@ -134,6 +134,10 @@ export interface AgentConfig {
   // own credentials.
   resolveEngine?: (ctx: HookCtx) => Promise<AgentEngine | undefined>;
   buildInstructions?: (base: string, ctx: HookCtx) => Promise<string>;
+  // Per-turn step budget. A number replaces `maxSteps` for this turn;
+  // undefined keeps it. Lets one agent serve callers that need different
+  // budgets (e.g. a headless channel caller vs an interactive one).
+  resolveMaxSteps?: (ctx: HookCtx) => Promise<number | undefined> | number | undefined;
   // Applied to the MERGED tool set (authored + dynamic-tools.ts provider
   // output + built-in `skill`/`agent`) by toolset.ts's buildSdkTools —
   // returning false drops the tool. Synchronous by design (a per-tool
@@ -275,6 +279,11 @@ export interface ToolContext {
   // wired (e.g. /chat's stateless buildSdkTools call, or a test that never
   // sets ToolBuildCtx.store).
   activateTools?: (names: string[]) => Promise<void>;
+  // The turn's abort signal (ai's per-call abortSignal): aborted when the
+  // turn is cancelled (the cancel route) or stopped (agent_stop). A tool that
+  // runs for long can listen to it and stop. Optional, same posture as
+  // emit/sql: absent when the caller wired no signal.
+  signal?: AbortSignal;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -295,6 +304,10 @@ export interface ToolDef {
   // "nothing happened" after a turn that already told the channel something,
   // and to avoid claiming "nothing was changed" when it can't know that.
   postsToChannel?: boolean;
+  // This tool changes state (files, the database, ...). toolset.ts runs such
+  // tools one at a time within a turn, and never alongside a read-only tool,
+  // since the AI SDK otherwise runs all of a step's calls at once.
+  modifiesState?: boolean;
 }
 
 // zod v3/v4 schemas expose safeParse; JSON Schema objects don't.

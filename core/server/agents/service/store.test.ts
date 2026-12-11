@@ -37,7 +37,7 @@ Deno.test("createSession inserts and returns id", async () => {
   const id = await store.createSession("toy-agent", "toy", "user-1");
   assertEquals(id, "s-1");
   assert(calls[0].sql.includes("INSERT INTO agents.sessions"));
-  assertEquals(calls[0].params, ["toy-agent", "toy", "user-1", false, false]);
+  assertEquals(calls[0].params, ["toy-agent", "toy", "user-1", false, false, "ask"]);
 });
 
 Deno.test("addTurn computes next seq atomically in SQL", async () => {
@@ -400,6 +400,57 @@ Deno.test("queueFollowUp records the originating child, and takeFollowUps reads 
   assert(calls[1].sql.includes("origin_child_session_id"), "the drain must return the origin, not just the text");
 });
 
+// Steering (steer.ts) drains only what a human or channel sent: a child's
+// result keeps riding the end-of-turn chain, which is what charges the wake
+// budget for it.
+Deno.test("takeSteerableFollowUps drains only rows with no child origin", async () => {
+  const { fn, calls } = fakeQuery([{
+    rows: [{ status: "running", error: null, messages: ["use release mode"] }],
+  }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.takeSteerableFollowUps("s-1", "t-1"), {
+    messages: ["use release mode"], turnRunning: true, turnError: null,
+  });
+  assert(calls[0].sql.includes("DELETE FROM agents.turn_followups"));
+  assert(calls[0].sql.includes("origin_child_session_id IS NULL"), calls[0].sql);
+  assertStringIncludes(calls[0].sql, "ORDER BY created_at");
+  assertEquals(calls[0].params, ["s-1", "t-1"]);
+});
+
+// A turn cancelled from another worker keeps stepping until it notices; its
+// drain must take nothing (those messages are the next turn's) and say so —
+// in the same statement as the delete, so a concurrent cancel cannot slip
+// between the check and the drain.
+Deno.test("takeSteerableFollowUps drains nothing for a turn that is no longer running, and reports why", async () => {
+  const { fn, calls } = fakeQuery([{
+    rows: [{ status: "failed", error: "turn cancelled by user", messages: [] }],
+  }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.takeSteerableFollowUps("s-1", "t-1"), {
+    messages: [], turnRunning: false, turnError: "turn cancelled by user",
+  });
+  assertEquals(calls.length, 1, "one statement");
+  assertStringIncludes(calls[0].sql, "status = 'running'");
+  assertStringIncludes(calls[0].sql, "WHERE id = $2");
+  assertStringIncludes(calls[0].sql, "EXISTS (SELECT 1 FROM turn");
+});
+
+Deno.test("getHistory reads each turn's status and error (for the turn_aborted note)", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [] }]);
+  const store = createStore(fn as never);
+  await store.getHistory("s-1");
+  assertStringIncludes(calls[0].sql, "t.status");
+  assertStringIncludes(calls[0].sql, "t.error");
+});
+
+Deno.test("denyTurnApprovals denies the still-pending approvals of the given turns", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r-1" }] }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.denyTurnApprovals(["t-1"]), 1);
+  assertStringIncludes(calls[0].sql, "decision = 'deny'");
+  assertEquals(calls[0].params, [["t-1"]]);
+});
+
 // The stamp V10 replaces is gone from the store entirely — a superseded
 // approximation left beside its own fix only invites the two to drift.
 Deno.test("resetConsecutiveWakes zeroes the counter and no longer touches the retired session stamp", async () => {
@@ -752,7 +803,7 @@ Deno.test("createChildSession persists unattended, defaulting false", async () =
     detached: true,
   });
   assert(calls[0].sql.includes("unattended"));
-  assertEquals(calls[0].params?.at(-1), false);
+  assertEquals(calls[0].params?.at(8), false);
 
   await store.createChildSession({
     plugin: "devx",
@@ -764,7 +815,7 @@ Deno.test("createChildSession persists unattended, defaulting false", async () =
     detached: true,
     unattended: true,
   });
-  assertEquals(calls[1].params?.at(-1), true);
+  assertEquals(calls[1].params?.at(8), true);
 });
 
 Deno.test("countChildren returns live and total separately", async () => {
@@ -970,4 +1021,59 @@ Deno.test("getTouchedPaths returns the stored set, empty for an unknown turn", a
     ["a"],
   );
   assertEquals(await createStore(() => Promise.resolve({ rows: [] })).getTouchedPaths("t1"), []);
+});
+
+Deno.test("createSession persists approval_mode, defaulting to 'ask'", async () => {
+  let sql = "";
+  let params: unknown[] = [];
+  const store = createStore((s, p) => { sql = s; params = p ?? []; return Promise.resolve({ rows: [{ id: "s1" }] }); });
+  await store.createSession("p", "a", "u");
+  assertStringIncludes(sql, "approval_mode");
+  assertEquals(params[5], "ask");
+  await store.createSession("p", "a", "u", false, true, "auto");
+  assertEquals(params[5], "auto");
+});
+
+Deno.test("getApprovalMode reads 'auto' only when stored as such; a missing session reads 'ask'", async () => {
+  assertEquals(await createStore(() => Promise.resolve({ rows: [{ approval_mode: "auto" }] })).getApprovalMode("s1"), "auto");
+  assertEquals(await createStore(() => Promise.resolve({ rows: [{ approval_mode: "ask" }] })).getApprovalMode("s1"), "ask");
+  assertEquals(await createStore(() => Promise.resolve({ rows: [] })).getApprovalMode("s1"), "ask");
+});
+
+Deno.test("setApprovalMode updates the session row", async () => {
+  const { fn, calls } = fakeQuery([]);
+  await createStore(fn).setApprovalMode("s1", "auto");
+  assertStringIncludes(calls[0].sql, "UPDATE agents.sessions SET approval_mode");
+  assertEquals(paramsOf(calls), ["s1", "auto"]);
+});
+
+Deno.test("recordAutoReview writes an already-decided approval attributed to the reviewer", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r1" }] }]);
+  const id = await createStore(fn).recordAutoReview("s1", "t1", "Bash", { command: "ls" }, "Bash:ls", "deny", {
+    risk: "high",
+    authorization: "low",
+    reason: "r",
+  });
+  assertEquals(id, "r1");
+  assertStringIncludes(calls[0].sql, "'auto-review'");
+  const p = paramsOf(calls);
+  assertEquals(p[5], "deny");
+  assertEquals(JSON.parse(p[6] as string).risk, "high");
+});
+
+Deno.test("autoReviewDenials counts the reviewer's denials within one turn", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ consecutive: "2", total: "7" }] }]);
+  assertEquals(await createStore(fn).autoReviewDenials("s1", "t1"), { consecutive: 2, total: 7 });
+  assertEquals(paramsOf(calls), ["s1", "t1"]);
+  assertEquals(await createStore(() => Promise.resolve({ rows: [] })).autoReviewDenials("s1", "t1"), { consecutive: 0, total: 0 });
+});
+
+Deno.test("listAutoReviews filters on the reviewer and an optional since", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ request_id: "r1" }] }, { rows: [] }]);
+  const store = createStore(fn);
+  assertEquals((await store.listAutoReviews("s1", { limit: 8 })).length, 1);
+  assertStringIncludes(calls[0].sql, "decided_by = 'auto-review'");
+  assertEquals(paramsOf(calls), ["s1", null, 8]);
+  await store.listAutoReviews("s1", { since: "2026-12-10T00:00:00Z" });
+  assertEquals(paramsOf(calls, 1), ["s1", "2026-12-10T00:00:00Z", 100]);
 });

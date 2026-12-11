@@ -10,6 +10,7 @@ import type { AgentStore } from "../store.ts";
 import type { AgentEvent } from "../events.ts";
 import { resolveUserMessage } from "../toolset.ts";
 import { createSdkTranslator } from "./events.ts";
+import { isUserCancel } from "../aborts.ts";
 
 // No `history`, unlike RunTurnOpts: the engine keeps its own transcript across
 // turns (the sidecar resumes its session), so replaying eve's assembled
@@ -81,10 +82,12 @@ export async function runDelegatedTurn(opts: DelegatedTurnOpts): Promise<{ text:
   // part does: the throw is what makes handler.ts's catch fail the turn, so a
   // failing engine can never leave one `running`. No turn.failed emit — that
   // catch owns the event, and emitting here would duplicate it on the wire.
+  // A turn the user cancelled is flagged `cancelled`, as runner.ts's
+  // errorPayload does: that is what v27 replays as turn.cancelled.
   const failTurn = async (message: string): Promise<never> => {
     if (!errorPersisted) {
       errorPersisted = true;
-      await persist("error", null, { message });
+      await persist("error", null, isUserCancel(opts.abortSignal) ? { message, cancelled: true } : { message });
     }
     throw new Error(message);
   };
@@ -127,7 +130,13 @@ export async function runDelegatedTurn(opts: DelegatedTurnOpts): Promise<{ text:
           case "action.result": {
             const result = event.data.result;
             emit({ type: "action.result", data: { turnId, result, status: event.data.status } });
-            await persist("tool-result", result.toolName, { toolCallId: result.callId, output: result.output });
+            // A failed result is flagged the way runner.ts flags a thrown
+            // tool, so a replay reports it as a failure too.
+            await persist("tool-result", result.toolName, {
+              toolCallId: result.callId,
+              output: result.output,
+              ...(event.data.status === "failed" && { isError: true }),
+            });
             break;
           }
           // `return` rather than a break after it: failTurn's Promise<never>

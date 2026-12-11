@@ -254,6 +254,7 @@ const COMMITTING_PART_TYPES: ReadonlySet<string> = new Set([
   "text-delta",
   "tool-call",
   "tool-result",
+  "tool-error",
   "finish-step",
   "finish",
   "abort",

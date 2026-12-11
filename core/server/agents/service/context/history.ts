@@ -6,6 +6,7 @@
 import type { ContextConfig } from "./budget.ts";
 import { truncateMiddle } from "./truncate.ts";
 import { SUMMARY_PREFIX } from "./prompts.ts";
+import { TURN_CANCELLED_ERROR } from "../aborts.ts";
 
 export interface StepRow {
   kind: string;
@@ -23,6 +24,23 @@ export interface TurnRow {
   message: unknown;
   metadata: unknown;
   steps: StepRow[];
+  // agents.turns.status / .error, read so a turn the user cancelled can be
+  // told apart (status `failed`, error TURN_CANCELLED_ERROR — see aborts.ts).
+  // Optional: fixtures and older callers that never read them get no note.
+  status?: string;
+  error?: string | null;
+}
+
+// Codex's interrupt note, injected after a turn the user cancelled. Without it
+// the next turn's model sees its own last tool call (with a synthetic
+// "interrupted" result, or a real one) and reasonably assumes the work it was
+// doing finished — when the human actually stopped it mid-flight.
+export const TURN_ABORTED_NOTE = `<turn_aborted>
+The user interrupted the previous turn on purpose. Whatever it was doing was stopped before it finished; any tool calls it made may have partially executed. Do not assume its last action completed — verify the current state before continuing or retrying.
+</turn_aborted>`;
+
+function wasCancelled(t: TurnRow): boolean {
+  return t.status === "failed" && t.error === TURN_CANCELLED_ERROR;
 }
 
 export type AssistantPart =
@@ -32,39 +50,85 @@ export type AssistantPart =
 // union, not a bare value: standardizePrompt rejects anything else with
 // AI_InvalidPromptError BEFORE the provider is reached, so every turn that
 // followed a turn containing a tool call died. Only the two shapes a replay
-// can produce are modelled here — `error-text`/`execution-denied` belong to
-// the SDK's own live path, which builds its messages itself.
-export type ToolResultOutput = { type: "text"; value: string } | { type: "json"; value: unknown };
+// can produce are modelled here: `text`/`json` for a result, `error-text` for
+// a tool that threw (runner.ts persists those flagged isError).
+// `execution-denied` belongs to the SDK's own live path, which builds its
+// messages itself.
+export type ToolResultOutput =
+  | { type: "text"; value: string }
+  | { type: "json"; value: unknown }
+  | { type: "error-text"; value: string };
 export type ToolResultPart = { type: "tool-result"; toolCallId: string; toolName: string; output: ToolResultOutput };
 export type ModelMessage =
   | { role: "user"; content: string }
   | { role: "assistant"; content: AssistantPart[] }
   | { role: "tool"; content: ToolResultPart[] };
 
+/** A "compaction" step written by midturn.ts while its turn was still running. */
+export function isMidTurnCheckpoint(payload: unknown): boolean {
+  return (payload as { midTurn?: unknown } | null)?.midTurn === true;
+}
+
 export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelMessage[] {
   const msgs: ModelMessage[] = [];
 
-  // Resume from the newest compaction checkpoint, if one exists: everything
-  // up to and including the turn that carries the "compaction" step was
-  // folded into that step's summary by compact.ts's maybeCompact and is
-  // never replayed again. Only the LATEST checkpoint matters — an earlier
-  // one is itself inside the range this one already replaced.
+  // Resume from the newest compaction checkpoint, if one exists. Only the
+  // LATEST checkpoint matters — an earlier one is itself inside the range
+  // this one already replaced. Steps are in seq order, so a turn carrying
+  // both kinds resolves to whichever was written last.
+  //
+  // Pre-turn (compact.ts's maybeCompact): everything up to and including the
+  // turn that carries the step was folded into its summary and is never
+  // replayed again.
+  //
+  // Mid-turn (midturn.ts): the checkpoint's turn is still replayed, but from
+  // the checkpoint's `prefix` — the kept user messages, the summary, and any
+  // kept message that came from before the turn — followed by the turn's own
+  // steps minus the ones the summary replaced (`summarizedToolCallIds`). That
+  // is exactly what the model saw for the rest of the turn. Filtering by id,
+  // not by position, matters: a summarized step's tool-result can be persisted
+  // AFTER the checkpoint (the stream consumer lags the SDK's step loop).
+  // Steered messages and text are skipped by count instead (`steeredInPrefix`
+  // user-message steps, `summarizedTextChars` of the turn's text): neither
+  // has an id, both are persisted in order, and the prefix already holds the
+  // steered messages it kept while the summary stands for the rest.
   let scopeStart = 0;
   let summary: string | null = null;
+  let midTurn: { prefix: ModelMessage[]; summarized: Set<string>; steered: number; textChars: number } | null = null;
   for (const [i, t] of turns.entries()) {
-    const step = t.steps.find((s) => s.kind === "compaction");
-    if (!step) continue;
-    // Only `summary` is read. The payload also carries replacedTurnSeqTo /
-    // replacedTurnSeqFrom / tokensBefore / tokensAfter (see handler.ts's
-    // persist), but resumption here is by ARRAY POSITION — the checkpoint
-    // step hangs off the last replaced turn, so `i + 1` is the resume point —
-    // and naming a field this function never consults implied otherwise.
-    const p = step.payload as { summary?: string };
-    summary = p.summary ?? null;
-    scopeStart = i + 1;
+    for (const step of t.steps) {
+      if (step.kind !== "compaction") continue;
+      // Pre-turn: only `summary` is read. The payload also carries
+      // replacedTurnSeqTo / replacedTurnSeqFrom / tokensBefore / tokensAfter
+      // (see handler.ts's persist), but resumption here is by ARRAY POSITION —
+      // the checkpoint step hangs off the last replaced turn, so `i + 1` is
+      // the resume point.
+      const p = step.payload as {
+        summary?: string;
+        prefix?: ModelMessage[];
+        summarizedToolCallIds?: string[];
+        steeredInPrefix?: number;
+        summarizedTextChars?: number;
+      };
+      if (isMidTurnCheckpoint(p)) {
+        midTurn = {
+          prefix: p.prefix ?? [],
+          summarized: new Set(p.summarizedToolCallIds ?? []),
+          steered: p.steeredInPrefix ?? 0,
+          textChars: p.summarizedTextChars ?? 0,
+        };
+        summary = null;
+        scopeStart = i;
+      } else {
+        midTurn = null;
+        summary = p.summary ?? null;
+        scopeStart = i + 1;
+      }
+    }
   }
   const scoped = turns.slice(scopeStart);
-  if (summary) msgs.push({ role: "user", content: SUMMARY_PREFIX + summary });
+  if (midTurn) msgs.push(...midTurn.prefix);
+  else if (summary) msgs.push({ role: "user", content: SUMMARY_PREFIX + summary });
 
   // Last `freshTurns` turns (inclusive, counting back from the most recent)
   // keep near-full tool output; everything older is squeezed hard — recent
@@ -72,11 +136,46 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
   // within the post-checkpoint scope, not the raw turn list.
   const freshFrom = Math.max(0, scoped.length - config.freshTurns);
   for (const [turnIndex, t] of scoped.entries()) {
-    msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
+    // The mid-turn checkpoint's own turn: its user message is in the prefix
+    // (or was deliberately truncated/dropped there), and its summarized steps
+    // are in the summary.
+    const summarized = midTurn && turnIndex === 0 ? midTurn.summarized : null;
+    let skipSteered = summarized ? midTurn!.steered : 0;
+    let skipText = summarized ? midTurn!.textChars : 0;
+    if (!summarized) {
+      msgs.push({ role: "user", content: typeof t.message === "string" ? t.message : JSON.stringify(t.message) });
+    }
+    // A message steered into this turn between steps (service/steer.ts). The
+    // model saw it right before its NEXT output, so that is where it replays —
+    // held until then rather than placed at its own seq, which can land
+    // between a tool call and its result (the steer is persisted from
+    // prepareStep, which can run ahead of the loop persisting the previous
+    // step's results). A provider rejects a user message inside that pair.
+    let steered: string[] = [];
+    const flushSteered = () => {
+      for (const text of steered) msgs.push({ role: "user", content: text });
+      steered = [];
+    };
     for (const s of t.steps) {
       const p = (s.payload ?? {}) as Record<string, unknown>;
-      if (s.kind === "text" && typeof p.text === "string") {
-        msgs.push({ role: "assistant", content: [{ type: "text", text: p.text }] });
+      if (s.kind === "user-message") {
+        if (skipSteered > 0) skipSteered--;
+        else if (typeof p.text === "string") steered.push(p.text);
+        continue;
+      }
+      let text = typeof p.text === "string" ? p.text : undefined;
+      if (s.kind === "text" && text !== undefined && skipText > 0) {
+        const cut = Math.min(skipText, text.length);
+        skipText -= cut;
+        text = text.slice(cut);
+        if (!text) continue;
+      }
+      if (summarized && (s.kind === "tool-call" || s.kind === "tool-result") && summarized.has(String(p.toolCallId))) {
+        continue;
+      }
+      if (s.kind === "text" || s.kind === "tool-call") flushSteered();
+      if (s.kind === "text" && text !== undefined) {
+        msgs.push({ role: "assistant", content: [{ type: "text", text }] });
       } else if (s.kind === "tool-call") {
         msgs.push({
           role: "assistant",
@@ -88,11 +187,16 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
           role: "tool",
           content: [{
             type: "tool-result", toolCallId: String(p.toolCallId),
-            toolName: s.name ?? "", output: toResultOutput(p.output, cap),
+            toolName: s.name ?? "",
+            output: p.isError === true ? toErrorOutput(p.output, cap) : toResultOutput(p.output, cap),
           }],
         });
       }
     }
+    // Steered in after the turn's last output (it was cancelled, or failed,
+    // before the model answered it): still part of what the user said.
+    flushSteered();
+    if (wasCancelled(t)) msgs.push({ role: "user", content: TURN_ABORTED_NOTE });
   }
   return msgs;
 }
@@ -130,6 +234,15 @@ function toResultOutput(output: unknown, cap: number): ToolResultOutput {
   // function or symbol) — nothing to send, same as no result.
   if (text === undefined) return { type: "json", value: null };
   return text.length <= cap ? { type: "json", value: output } : { type: "text", value: truncateMiddle(text, cap) };
+}
+
+// A tool that threw: runner.ts stores `{error: message}` as the output. The
+// model gets the message as an error result, the same shape the SDK gave it
+// live within the turn.
+function toErrorOutput(output: unknown, cap: number): ToolResultOutput {
+  const message = (output as { error?: unknown } | null)?.error;
+  const text = typeof message === "string" ? message : typeof output === "string" ? output : JSON.stringify(output ?? "tool failed");
+  return { type: "error-text", value: truncateMiddle(text, cap) };
 }
 
 export const SYNTHETIC_RESULT_TEXT = "[no result recorded — turn was interrupted]";

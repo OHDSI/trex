@@ -1,6 +1,6 @@
 // Batch B tests (task-v2-brief.md / task-v2b): imports every batch-B
 // wrapper tools/<Name>.ts (db/web/planning/tasks/app-control/kb/playwright/
-// cron/messaging/tool-search families, 41 registry entries — see
+// cron/tool-search families, 40 registry entries since the SendMessage stub was removed — see
 // task-v2b-report.md for the full list) and verifies, against each
 // wrapper's OWN legacy source-of-truth def (the same functions/tools/*.ts
 // object the wrapper imports and wraps — not a re-typed copy):
@@ -75,7 +75,6 @@ import BrowserEvaluateTool from "../tools/BrowserEvaluate.ts";
 import CronCreateTool from "../tools/CronCreate.ts";
 import CronDeleteTool from "../tools/CronDelete.ts";
 import CronListTool from "../tools/CronList.ts";
-import SendMessageTool from "../tools/SendMessage.ts";
 import ToolSearchTool from "../tools/ToolSearch.ts";
 
 // Legacy defs — the exact same objects each wrapper above imports and wraps.
@@ -120,7 +119,6 @@ import {
   browserScreenshotTool,
 } from "../../functions/tools/playwright.ts";
 import { cronCreateTool, cronDeleteTool, cronListTool } from "../../functions/tools/cron.ts";
-import { sendMessageTool } from "../../functions/tools/send_message.ts";
 
 // Redirect workspace.ts's DEFAULT_WORKSPACE_DIR to a scratch dir, same as
 // lib/context.test.ts and tools_batch_a.test.ts, so this file never touches
@@ -193,12 +191,11 @@ const ENTRIES: Array<{ name: string; wrapped: unknown; legacy: LegacyLike }> = [
   { name: "CronCreate", wrapped: CronCreateTool, legacy: cronCreateTool },
   { name: "CronDelete", wrapped: CronDeleteTool, legacy: cronDeleteTool },
   { name: "CronList", wrapped: CronListTool, legacy: cronListTool },
-  { name: "SendMessage", wrapped: SendMessageTool, legacy: sendMessageTool },
   // ToolSearch deliberately excluded — see this file's header comment.
 ];
 
-Deno.test("batch B: exactly 40 registry entries in generic legacy-parity comparison (41 wrapper files exist; ToolSearch opts out — see header comment)", () => {
-  assertEquals(ENTRIES.length, 40);
+Deno.test("batch B: exactly 39 registry entries in generic legacy-parity comparison (40 wrapper files exist; ToolSearch opts out — see header comment; SendMessage was removed)", () => {
+  assertEquals(ENTRIES.length, 39);
 });
 
 for (const { name, wrapped, legacy } of ENTRIES) {
@@ -330,13 +327,6 @@ Deno.test("smoke [cron family]: CronList.execute reaches ctx.sql and reports no 
   const result = await (CronListTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
     .execute({}, ctx);
   assertEquals(result, "No scheduled tasks found.");
-});
-
-Deno.test("smoke [messaging family]: SendMessage.execute is a deterministic no-op stub", async () => {
-  const ctx = fakeToolContext();
-  const result = await (SendMessageTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
-    .execute({ to: "teammate", message: "hi" }, ctx);
-  assertEquals(result, "Message sent to teammate: hi");
 });
 
 Deno.test("smoke [tool-search family]: ToolSearch.execute matches only DEFERRED_TOOLS, not the full registry", async () => {

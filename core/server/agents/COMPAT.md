@@ -72,6 +72,19 @@ An eve-layout agent directory (`instructions.md`, `agent.ts`, `tools/*.ts`,
   a pending human-input request (`inputResponses`).
 - `GET /eve/v1/session/:id/stream` — NDJSON (one JSON object per line) event
   stream, replayable from `?startIndex=<n>`.
+- `POST /eve/v1/session/:id/cancel` — trex addition: interrupt the running
+  turn (owner-only; `{cancelled: false}` when nothing runs). The turn ends as
+  `turn.failed` with `cancelled: true` (stored as `failed` + error
+  `turn cancelled by user`), the session goes to `session.waiting`, its
+  pending approval is denied, and queued messages stay queued for the next
+  message. The v27 stream reports it as eve's `turn.cancelled`. The next
+  turn's model input carries a `<turn_aborted>` note
+  (`service/context/history.ts`). Per worker: a turn running on another
+  worker is only marked cancelled in the database (`service/aborts.ts`).
+  A message sent while a top-level turn runs is still queued (and
+  acknowledged with `message.queued`), but is now steered into that turn at
+  its next step boundary (`service/steer.ts`), persisted as a
+  `user-message` step and announced/replayed as `message.steered`.
 - `GET /eve/v1/health`, `GET /eve/v1/info` — target verification routes (the
   ones eve's own `eve eval --url` / `eve dev <url>` poll before treating a URL
   as a live target).
@@ -2077,15 +2090,17 @@ tools touched, without the caller re-reading the whole tree. Two pieces make
 it work:
 
 - **Recording** (`toolset.ts`'s `authoredTool`): after a call to `Write`,
-  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile` or `RenameFile`
-  (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`, reused by its new
+  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile`, `RenameFile` or
+  `ApplyPatch` (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`/`PATCH_TOOLS`, reused by its new
   `touchedPaths` helper so this can never drift from the escalate floor's own
   path/pair scope-key derivation) returns successfully — never for a call the
   approval gate denied, and never for a tool result shaped `{error}` (a tool
   that itself failed did not touch what it claims to) — the normalized
   path(s) are appended to `agents.turns.touched_paths` (migration `V12`, a
   `TEXT[]` column, default `{}`) via `store.recordTouchedPaths`. A copy/rename
-  records BOTH endpoints separately, not one JSON-joined pair.
+  records BOTH endpoints separately, not one JSON-joined pair; an `ApplyPatch`
+  records every file its patch adds, updates, deletes or moves (both ends of
+  a move).
 - **Serving** (`handler.ts`): the route first checks
   `store.turnBelongsToSession(turnId, sessionId)` — a turn from another
   session 404s exactly like an unknown one, never distinguishing the two

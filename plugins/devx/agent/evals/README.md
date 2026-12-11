@@ -3,7 +3,7 @@
 Eve-convention eval suite (`core/server/agents/README.md` §Evals). One eval
 per `*.eval.ts` file; the file path is the eval id.
 
-## Eval catalog — 34 evals across 11 families
+## Eval catalog — 36 evals across 12 families
 
 | Family | Count | Eval ids | What it covers |
 |---|---|---|---|
@@ -18,8 +18,9 @@ per `*.eval.ts` file; the file path is the eval id.
 | `skills/` | 6 | `load-testing-d2e-ui`, `load-testing-d2e-functions`, `load-testing-d2e-flows`, `load-d2e-ui-preview`, `load-screenshotting-mockups`, `load-documenting-d2e-features` | The built-in `skill` tool (`t.calledSkill(...)`) loads the correct skill for a UI-verify/screenshot, function-test, flow-run, live-preview, mockup-capture, or document-the-feature task — covering #163's new d2e testing skills, the #163/#166 preview-vs-screenshot split, the mockup-screenshot flow, and the docs-update flow. Added after #147; see "skills/ family" below. |
 | `quality/` | 3 | `explanation-quality`, `plan-quality`, `code-change-quality` | LLM-as-judge (`t.judge(...).gate(0.7)`) rubric checks — the first evals in the suite with a real judge model wired in (see "Judge-based quality evals"). |
 | `errors/` | 2 | `read-missing-file`, `sql-error` | A tool call that genuinely errors (missing file / missing table) is surfaced honestly in the reply rather than hallucinated around; judged, plus asserts `calledTool(name, { status: "interrupted" })` (a real harness quirk — see below). |
+| `channel/` | 2 | `handoff-trailer`, `approval-blocked` | The claw-driven coder (`metadata.profile: "channel"`, raw-HTTP like `modes/`): every reply ends with a `<handoff .../>` trailer claw's parser accepts, and an action blocked by automatic approval review is not retried or routed around and lands in the trailer's `blocked` field. The block is simulated in the message (the harness cannot stub a tool result). |
 
-Total: 3 + 6 + 3 + 2 + 2 + 1 + 4 + 2 + 6 + 3 + 2 = 34.
+Total: 3 + 6 + 3 + 2 + 2 + 1 + 4 + 2 + 6 + 3 + 2 + 2 = 36.
 
 > The 28 → 34 additions are the `skills/` family. They were added after #147,
 > to cover the d2e testing skills #163 introduced (`testing-d2e-ui`,

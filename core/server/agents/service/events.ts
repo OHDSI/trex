@@ -68,7 +68,17 @@ export type AgentEvent =
   | { type: "message.appended"; data: { turnId: string; messageDelta: string; messageSoFar: string } }
   | { type: "message.completed"; data: { turnId: string; message: string; finishReason: string } }
   | { type: "actions.requested"; data: { turnId: string; actions: ActionRequestItem[] } }
-  | { type: "action.result"; data: { turnId: string; result: ActionResultData; status: "completed" | "failed" } }
+  // `error` accompanies a `failed` result from a tool that threw (runner.ts's
+  // tool-error case); eve's translator carries it onto call.settled.
+  | {
+    type: "action.result";
+    data: {
+      turnId: string;
+      result: ActionResultData;
+      status: "completed" | "failed";
+      error?: { code: string; message: string };
+    };
+  }
   // `reminder` marks a RE-announcement of a request already asked (see
   // approval-gate.ts): same requestId, so a relay can re-post the card
   // without a consumer mistaking it for a second, distinct request.
@@ -76,7 +86,16 @@ export type AgentEvent =
   // usage/finishReason are additive here (eve puts them on step.completed,
   // which we don't implement — see COMPAT.md) rather than turn.completed.
   | { type: "turn.completed"; data: { turnId: string; usage?: { inputTokens?: number; outputTokens?: number }; finishReason?: string } }
-  | { type: "turn.failed"; data: { turnId: string; message: string } }
+  // `cancelled` marks a turn the user interrupted (POST .../cancel). Kept on
+  // turn.failed rather than a new terminal type so every existing reader of
+  // turn ends (channel delivery, claw's code-session cursor) still sees one;
+  // the v27 stream translates it to eve's `turn.cancelled` (stream-v27.ts).
+  | { type: "turn.failed"; data: { turnId: string; message: string; cancelled?: boolean } }
+  // Trex extension: a message sent while this turn was running was delivered
+  // to it at a step boundary (service/steer.ts) instead of waiting for the
+  // turn to end. Persisted as a `user-message` step and replayed as this same
+  // event, so it counts toward a replay cursor like any other stored step.
+  | { type: "message.steered"; data: { turnId: string; text: string } }
   | { type: "session.waiting"; data: { wait: "next-user-message" } }
   | { type: "session.failed"; data: { sessionId: string; message: string } }
   // Trex extension (not part of eve's documented vocabulary — see
@@ -137,7 +156,10 @@ export type AgentEvent =
   // message.queued/turn.reaped above.
   | {
     type: "context.compacted";
-    data: { via: "summary" | "drop"; replacedTurnSeqTo: number; warning?: string };
+    // `midTurn` marks a compaction INSIDE a running turn (context/midturn.ts):
+    // it carries that turn's id, and replacedTurnSeqTo is -1 because no whole
+    // turn was replaced.
+    data: { via: "summary" | "drop"; replacedTurnSeqTo: number; warning?: string; midTurn?: boolean; turnId?: string };
   }
   // Trex extension (not part of eve's documented vocabulary): a model call
   // was refused with a 429/5xx/connection error and will be retried after

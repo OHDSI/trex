@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertNotEquals } from "jsr:@std/assert";
-import { bashExecutable, coarseScopeKey, deriveScopeKey, normalizePath } from "./scope-key.ts";
+import { bashExecutable, coarseScopeKey, deriveScopeKey, normalizePath, touchedPaths } from "./scope-key.ts";
 import { matchEscalate, parseEscalateList } from "./approval-policy.ts";
 
 Deno.test("bashExecutable strips the directory and lowercases", () => {
@@ -74,6 +74,46 @@ Deno.test("deriveScopeKey keys path tools on the normalized path", () => {
   for (const tool of ["Write", "Edit", "DeleteFile", "SearchReplace"]) {
     assertEquals(deriveScopeKey(tool, { path: "./src/a.ts" }, WS), `${WS}+src/a.ts`);
   }
+});
+
+const PATCH = [
+  "*** Begin Patch",
+  "*** Add File: ./src/new.ts",
+  "+*** Delete File: not-a-header.ts",
+  "*** Update File: src/old.ts",
+  "*** Move to: lib/moved.ts",
+  "@@",
+  " *** Add File: also-not-a-header.ts",
+  "-a",
+  "+b",
+  "*** Update File: src/new.ts",
+  "@@",
+  "-x",
+  "+y",
+  "*** Delete File: gone.ts",
+  "*** End Patch",
+].join("\n");
+
+Deno.test("deriveScopeKey keys ApplyPatch on the sorted set of paths the patch names", () => {
+  assertEquals(
+    deriveScopeKey("ApplyPatch", { patch: PATCH }, WS),
+    `${WS}+${JSON.stringify(["gone.ts", "lib/moved.ts", "src/new.ts", "src/old.ts"])}`,
+  );
+});
+
+Deno.test("touchedPaths lists every file an ApplyPatch adds, updates, deletes or moves", () => {
+  assertEquals(touchedPaths("ApplyPatch", { patch: PATCH }), ["gone.ts", "lib/moved.ts", "src/new.ts", "src/old.ts"]);
+});
+
+Deno.test("ApplyPatch tolerates padded markers and a heredoc wrapper", () => {
+  const patch = "<<'EOF'\n *** Begin Patch\n  *** Add File: a.ts\n+x\n*** End Patch\nEOF";
+  assertEquals(touchedPaths("ApplyPatch", { patch }), ["a.ts"]);
+});
+
+Deno.test("ApplyPatch with no paths or a malformed patch keys on the empty action", () => {
+  assertEquals(deriveScopeKey("ApplyPatch", { patch: "nonsense" }, WS), `${WS}+`);
+  assertEquals(deriveScopeKey("ApplyPatch", { patch: 42 }, WS), `${WS}+`);
+  assertEquals(touchedPaths("ApplyPatch", {}), []);
 });
 
 Deno.test("deriveScopeKey keys pair tools on both endpoints", () => {

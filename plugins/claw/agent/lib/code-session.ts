@@ -31,6 +31,16 @@ export interface RunArgs {
   // readMetadata/materializeAttachments on the receiving end expect exactly
   // this shape; the devx side downloads them into the coder's workspace.
   attachments?: Array<{ name: string; url: string; contentType?: string }>;
+  // "auto": the coder's gates go to its reviewer first (core's auto-review.ts).
+  // Sent on every request so a switch takes effect on the next turn.
+  approvalMode?: "ask" | "auto";
+  // The team's own recent messages, which the reviewer takes authorization
+  // from; claw's relayed wording counts only as evidence.
+  senderMessages?: Array<{ author?: string; content: string }>;
+  // Auto mode: list the reviews made after this instant (the thread's cursor,
+  // see state.ts's autoReviewSince) instead of after this turn's start, so
+  // reviews made after a parked turn resumed are not lost.
+  autoReviewSince?: string;
   // Invoked on a timer while the event stream is open, independent of events
   // arriving — a long silent tool run (build/test) must not read as dead. See
   // code-stream.ts's HEARTBEAT_MS for why this exists (#238).
@@ -68,6 +78,9 @@ const REPLAYABLE = new Set([
   "turn.completed",
   "turn.failed",
   "tool.event",
+  // user-message → message.steered: a message steered into the running turn
+  // (core's service/steer.ts) is a stored step like the others.
+  "message.steered",
 ]);
 
 // One tool call the coder has parked on, waiting for a human. Mirrors
@@ -98,6 +111,18 @@ export interface TurnResult {
    * Set only on that path, never on an ordinary create.
    */
   restarted?: boolean;
+  /** Auto mode only: what the coder's reviewer decided during this turn. */
+  autoReviews?: AutoReview[];
+}
+
+// One decision of the coder's auto-mode reviewer (core's auto-review.ts),
+// as GET /eve/v1/session/:id/auto-reviews lists it.
+export interface AutoReview {
+  tool: string;
+  decision: "approve" | "deny";
+  rationale: string | null;
+  // ISO timestamp, millisecond precision (handler.ts's toISOString).
+  createdAt?: string;
 }
 
 interface StreamArgs {
@@ -215,13 +240,19 @@ export async function runCodeTurn(
   //
   // attachments key omitted entirely (not sent as []) when there are none —
   // matches code-stream.ts's `...(attachments?.length ? { attachments } : {})`.
+  // profile "channel" selects devx's channel coder profile: the gated-step
+  // prompt with the <handoff> reply contract claw parses (handoff-trailer.ts),
+  // no preview tools, and no blocking question tool (nobody is at the keyboard).
   const metadata = {
+    profile: "channel",
     ...(args.appId ? { appId: args.appId } : {}),
     ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+    ...(args.senderMessages?.length ? { senderMessages: args.senderMessages } : {}),
   };
   const turnBody = {
     message: args.message,
-    ...(Object.keys(metadata).length ? { metadata } : {}),
+    metadata,
+    ...(args.approvalMode ? { approvalMode: args.approvalMode } : {}),
   };
   const body = JSON.stringify(turnBody);
   // Session-create only (handler.ts reads it once, at createSession, and never
@@ -241,6 +272,7 @@ export async function runCodeTurn(
   };
 
   // 1) Start (create) or continue the turn.
+  const turnStartedAt = new Date().toISOString();
   let codeSessionId = args.codeSessionId;
   let startCursor = args.startCursor;
   let restarted = false;
@@ -274,7 +306,34 @@ export async function runCodeTurn(
     onHeartbeat: args.onHeartbeat,
     timeoutMs: args.timeoutMs,
   });
-  return restarted ? { ...result, restarted: true } : result;
+  const autoReviews = args.approvalMode === "auto"
+    ? await listAutoReviews(client, codeSessionId, args.autoReviewSince ?? turnStartedAt, args.userId)
+    : undefined;
+  return {
+    ...result,
+    ...(restarted ? { restarted: true } : {}),
+    ...(autoReviews ? { autoReviews } : {}),
+  };
+}
+
+// Best effort: a failure here must not fail a turn that already ran.
+export async function listAutoReviews(
+  client: TokioClient,
+  codeSessionId: string,
+  since: string,
+  userId?: string,
+): Promise<AutoReview[] | undefined> {
+  try {
+    const res = await client.req(
+      `${CODE_BASE}/eve/v1/session/${codeSessionId}/auto-reviews?since=${encodeURIComponent(since)}`,
+      { method: "GET", headers: headers(userId) },
+    );
+    if (!res.ok) return undefined;
+    const body = await res.json() as { reviews?: AutoReview[] };
+    return Array.isArray(body.reviews) ? body.reviews : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Re-attach to a turn already in flight — used after a parked approval is
@@ -301,6 +360,27 @@ export async function resolveCodeApproval(
   const detail = await res.json().catch(() => ({}));
   const message = (detail as { error?: unknown }).error;
   return { resolved: false, error: `${res.status}: ${typeof message === "string" ? message : "approval not resolved"}` };
+}
+
+// Interrupt the coder's running turn (handler.ts's additive
+// POST /eve/v1/session/:id/cancel). `cancelled: false` with no error means the
+// coder was idle — nothing to stop. A refusal (403/404) is reported, not
+// thrown, like resolveCodeApproval: only the caller knows what to tell the
+// channel.
+export async function cancelCodeTurn(
+  client: TokioClient,
+  args: { codeSessionId: string; userId?: string },
+): Promise<{ cancelled: boolean; error?: string }> {
+  const res = await client.req(`${CODE_BASE}/eve/v1/session/${args.codeSessionId}/cancel`, {
+    method: "POST",
+    headers: headers(args.userId),
+    body: "{}",
+  });
+  if (res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { cancelled?: unknown };
+    return { cancelled: body.cancelled === true };
+  }
+  return { cancelled: false, error: `${res.status}:${await serverDetail(res)}`.trim() };
 }
 
 // A stream that is already SUBSCRIBED but not yet consumed. The split exists so

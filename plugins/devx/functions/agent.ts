@@ -327,7 +327,7 @@ export async function streamAgentChat({
         let effectiveArgs = args;
         if (preToolHooks.length > 0) {
           try {
-            const hookResult = await runPreToolHooks(name, args, preToolHooks);
+            const hookResult = await runPreToolHooks(name, args, preToolHooks, undefined, { cwd: workspacePath });
             if (!hookResult.allow) {
               return `Tool call blocked by hook.`;
             }
@@ -363,7 +363,7 @@ export async function streamAgentChat({
           // Run PostToolUse hooks
           if (postToolHooks.length > 0) {
             try {
-              result = await runPostToolHooks(name, effectiveArgs, result, postToolHooks);
+              result = await runPostToolHooks(name, effectiveArgs, result, postToolHooks, undefined, { cwd: workspacePath });
             } catch (err) {
               console.error("[agent] PostToolUse hook error:", err);
             }
@@ -579,7 +579,7 @@ export async function streamAgentChat({
   try {
     const stopHooks = await loadHooks(userId, "Stop", sqlFn);
     if (stopHooks.length > 0) {
-      await runStopHooks(stopHooks, { chatId, content: fullContent });
+      await runStopHooks(stopHooks, { chatId, content: fullContent }, undefined, { cwd: workspacePath });
     }
   } catch (err) {
     console.error("[agent] Stop hooks error:", err);

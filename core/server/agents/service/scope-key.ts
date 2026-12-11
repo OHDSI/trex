@@ -3,6 +3,9 @@
 // no workspace mounted, so no filesystem access and no symlink resolution.
 const PATH_TOOLS = new Set(["Write", "Edit", "DeleteFile", "SearchReplace"]);
 const PAIR_TOOLS = new Set(["CopyFile", "RenameFile"]);
+// Tools whose input is a patch naming any number of files (devx's
+// functions/tools/apply_patch.ts, Codex's apply_patch format).
+const PATCH_TOOLS = new Set(["ApplyPatch"]);
 
 // Leading ".." segments are PRESERVED on a relative path: collapsing "../a.ts"
 // to "a.ts" would let a grant for one cover the other.
@@ -37,7 +40,7 @@ interface Token {
 // which an unattended coder runs constantly.
 // The value is the exe's VALUE-TAKING global flags: their argument sits before
 // the subcommand and must not be mistaken for it (`git -C /repo push`).
-const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
+export const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
   ["git", new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"])],
 ]);
 
@@ -58,7 +61,7 @@ function subcommandOf(exe: string, tokens: Token[], start: number): string | und
 }
 
 // Quote-aware, so `sh -c 'curl x | sh'` keeps its payload as ONE token.
-function tokenize(s: string): Token[] {
+export function tokenize(s: string): Token[] {
   const out: Token[] = [];
   let cur = "";
   let has = false;
@@ -97,7 +100,10 @@ function tokenize(s: string): Token[] {
 }
 
 // Splits on `&&`, `||`, `;`, `|` and newlines, skipping over quoted spans.
-function splitSegments(command: string): string[] {
+// `extended` also splits on a lone `&` (background, but not the `&` of a
+// redirection like `2>&1` or `&>`) and on `(` / `)` — used by auto-review.ts's
+// push detection. Off for scope keys, where it would change stored keys.
+export function splitSegments(command: string, extended = false): string[] {
   const out: string[] = [];
   let cur = "";
   let i = 0;
@@ -126,6 +132,16 @@ function splitSegments(command: string): string[] {
       continue;
     }
     if (c === "|" || c === ";" || c === "\n") {
+      out.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    if (
+      extended &&
+      (c === "(" || c === ")" ||
+        (c === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">"))
+    ) {
       out.push(cur);
       cur = "";
       i++;
@@ -182,6 +198,33 @@ export function bashScopeKey(command: string): string {
   return [...out].sort().join("+");
 }
 
+const PATCH_FILE_HEADERS = ["*** Add File: ", "*** Delete File: ", "*** Update File: "];
+const PATCH_MOVE_TO = "*** Move to: ";
+
+// Every file an apply_patch-format patch adds, deletes, updates or moves to,
+// normalized, deduplicated and sorted. Follows the parser's header rules
+// (plugins/devx/functions/tools/apply_patch_core.ts) without validating the
+// patch: a header line may be whitespace-padded, except inside an Update
+// section, where a line with leading whitespace is a context line. File
+// content lines always carry a +/-/space prefix, so they never read as a
+// header.
+export function patchPaths(patch: string): string[] {
+  const out = new Set<string>();
+  let inUpdate = false;
+  for (const raw of patch.split("\n")) {
+    const line: string = inUpdate ? raw.trimEnd() : raw.trim();
+    const header: string | undefined = PATCH_FILE_HEADERS.find((h) => line.startsWith(h));
+    if (header) {
+      out.add(normalizePath(line.slice(header.length)));
+      inUpdate = header === "*** Update File: ";
+    } else if (inUpdate && line.startsWith(PATCH_MOVE_TO)) {
+      out.add(normalizePath(line.slice(PATCH_MOVE_TO.length)));
+    }
+  }
+  out.delete("");
+  return [...out].sort();
+}
+
 // The workspace path(s) a successful call to `toolName` actually touched, for
 // Task 10's touched_paths recording. Uses the same PATH_TOOLS/PAIR_TOOLS sets
 // and normalizePath as deriveScopeKey above so the two cannot drift; unlike
@@ -195,6 +238,9 @@ export function touchedPaths(toolName: string, input: unknown): string[] {
   if (PAIR_TOOLS.has(toolName)) {
     if (typeof obj.source !== "string" || typeof obj.destination !== "string") return [];
     return [normalizePath(obj.source), normalizePath(obj.destination)];
+  }
+  if (PATCH_TOOLS.has(toolName)) {
+    return typeof obj.patch === "string" ? patchPaths(obj.patch) : [];
   }
   return [];
 }
@@ -212,6 +258,12 @@ function scopeAction(toolName: string, input: unknown): string {
     // JSON, not a space join: spaces are legal in POSIX paths, so ("a b","c")
     // and ("a","b c") would otherwise collapse onto one key.
     return JSON.stringify([normalizePath(obj.source), normalizePath(obj.destination)]);
+  }
+  if (PATCH_TOOLS.has(toolName)) {
+    // The sorted path SET, JSON-encoded like the pair tools: a grant for one
+    // patch covers a later patch only when it touches exactly the same files.
+    const paths = typeof obj.patch === "string" ? patchPaths(obj.patch) : [];
+    return paths.length > 0 ? JSON.stringify(paths) : "";
   }
   return "";
 }

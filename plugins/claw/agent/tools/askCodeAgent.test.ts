@@ -13,6 +13,11 @@ function fakeSql() {
       const r = store.get(String(params[0]));
       return Promise.resolve({ rows: r ? [r] : [] });
     }
+    // setAutoReviewSince writes only its own column.
+    if (sql.includes("auto_review_since")) {
+      store.set(String(params[0]), { ...(store.get(String(params[0])) ?? { session_id: params[0] }), auto_review_since: params[1] });
+      return Promise.resolve({ rows: [] });
+    }
     store.set(String(params[0]), {
       session_id: params[0], code_session_id: params[1], event_cursor: params[2], app_id: params[3] ?? null,
     });
@@ -676,4 +681,106 @@ Deno.test("a restart with no channel to post to still returns the turn", async (
     cap.restore();
   }
   assertEquals(cap.posts, []);
+});
+
+Deno.test("warnMissingTrailer logs once per coder session", async () => {
+  const { warnMissingTrailer } = await import("./askCodeAgent.ts");
+  const original = console.warn;
+  const seen: string[] = [];
+  console.warn = (msg: string) => { seen.push(msg); };
+  try {
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-b");
+  } finally {
+    console.warn = original;
+  }
+  assertEquals(seen.length, 2);
+  assert(seen[0].includes("code-a") && seen[1].includes("code-b"));
+});
+
+Deno.test("askCore runs the coder in auto mode by default, with the team's messages", async () => {
+  const sql = fakeSql();
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "auto");
+  assert(Array.isArray(turn.seen[0].senderMessages));
+});
+
+Deno.test("askCore runs the coder in ask mode once the thread switched auto mode off", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: null, event_cursor: 0, app_id: null, auto_mode: false });
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "ask");
+});
+
+Deno.test("askCore reports blocked actions and a count of approved ones, and stays quiet otherwise", async () => {
+  const sql = fakeSql();
+  const reviewed = (autoReviews: unknown[]) => (_args: CodeTurnArgs) =>
+    Promise.resolve({ chatId: "chat-1", replyText: "done", autoReviews } as CodeTurnOutcome);
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewed([
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "ExecuteSQL", decision: "deny", rationale: "drops a shared table" },
+  ]));
+  assertStringIncludes(out.reply, "approved 2 actions");
+  assertStringIncludes(out.reply, "Blocked ExecuteSQL: drops a shared table");
+  const quiet = await askCore(sql.fn, { sessionId: "s2", userId: "u1" }, { message: "go" }, reviewed([]));
+  assertEquals(quiet.reply, "done");
+});
+
+Deno.test("askCore reports the reviews made before a turn parked, alongside the gate", async () => {
+  const sql = fakeSql();
+  const parked = (_args: CodeTurnArgs) =>
+    Promise.resolve({
+      chatId: "chat-1",
+      replyText: "",
+      reason: "input-requested",
+      pending: [{ requestId: "r1", toolName: "Bash", input: { command: "npm publish" } }],
+      autoReviews: [
+        { tool: "Bash", decision: "approve", rationale: null, createdAt: "2099-12-01T10:00:01.000Z" },
+        { tool: "Write", decision: "deny", rationale: "writes outside the repo", createdAt: "2099-12-01T10:00:02.000Z" },
+      ],
+    } as CodeTurnOutcome);
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, parked);
+  assertStringIncludes(out.reply, "PAUSED");
+  assertStringIncludes(out.reply, "approved 1 action");
+  assertStringIncludes(out.reply, "Blocked Write: writes outside the repo");
+  assertEquals(sql.store.get("s1").auto_review_since, "2099-12-01T10:00:02.000Z");
+});
+
+Deno.test("askCore lists reviews from the thread's cursor and reports each one once", async () => {
+  const sql = fakeSql();
+  const seen: CodeTurnArgs[] = [];
+  const reviewedFrom = (autoReviews: unknown[]) => (args: CodeTurnArgs) => {
+    seen.push(args);
+    return Promise.resolve({ chatId: "chat-1", replyText: "done", autoReviews } as CodeTurnOutcome);
+  };
+  const before = Date.now();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewedFrom([]));
+  // No cursor yet: the turn's own start, which becomes the cursor.
+  const first = Date.parse(seen[0].autoReviewSince!);
+  assert(first >= before - 1 && first <= Date.now(), seen[0].autoReviewSince);
+  assertEquals(sql.store.get("s1").auto_review_since, seen[0].autoReviewSince);
+
+  sql.store.get("s1").auto_review_since = "2026-12-01T10:00:02.000Z";
+  // The server's `since` filter is microsecond-exact while createdAt is
+  // millisecond-rounded, so the newest review seen can come back once more.
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewedFrom([
+    { tool: "Write", decision: "deny", rationale: "old", createdAt: "2026-12-01T10:00:02.000Z" },
+    { tool: "Bash", decision: "deny", rationale: "new", createdAt: "2026-12-01T10:00:03.000Z" },
+  ]));
+  assertEquals(seen[1].autoReviewSince, "2026-12-01T10:00:02.000Z");
+  assertEquals(out.reply.includes("old"), false);
+  assertStringIncludes(out.reply, "Blocked Bash: new");
+  assertEquals(sql.store.get("s1").auto_review_since, "2026-12-01T10:00:03.000Z");
+});
+
+Deno.test("askCore sends no review cursor in ask mode", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: null, event_cursor: 0, app_id: null, auto_mode: false });
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].autoReviewSince, undefined);
 });

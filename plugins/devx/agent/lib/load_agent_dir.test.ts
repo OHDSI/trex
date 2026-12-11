@@ -51,22 +51,27 @@ Deno.test({
       "GitBranchSwitch", "GitCommit", "GitDiff", "GitInit", "GitLog", "GitPull",
       "GitPush", "GitRevert", "GitStatus", "Glob", "Grep", "Read", "RenameFile",
       "SearchReplace", "Write",
-      // Batch B (41)
+      // Batch B (40; SendMessage, a stub that delivered nothing, was removed)
       "AskUserQuestion", "BrowserClick", "BrowserEvaluate", "BrowserFill",
       "BrowserGetText", "BrowserNavigate", "BrowserScreenshot", "CronCreate",
       "CronDelete", "CronList", "DatabaseSchema", "EnterPlanMode",
       "ExecuteSQL", "ExitPlanMode", "GenerateImage", "KBFindSymbols",
       "KBInit", "KBListFiles", "KBListRepos", "KBOverview", "KBRead",
       "KBSearch", "KBUpdate", "ReadLogs", "RefreshPreview", "RestartApp",
-      "SendMessage", "SetChatSummary", "TableData", "TaskCreate", "TaskGet",
+      "SetChatSummary", "TableData", "TaskCreate", "TaskGet",
       "TaskList", "TaskStop", "TaskUpdate", "TodoWrite", "ToolSearch",
       "TypeCheck", "WebCrawl", "WebFetch", "WebSearch", "WritePlan",
       // Figma (2) — added to the legacy registry after batch B closed
       "FigmaListFrames", "FigmaPullMockups",
+      // Patch-based editing (1)
+      "ApplyPatch",
     ];
     for (const name of expected) {
       assert(name in agent.tools, `tool ${name} missing from loaded agent`);
     }
+    // Agent-to-agent messaging is eve's built-in agent_send; the stub that
+    // claimed delivery and sent nothing must not come back.
+    assert(!("SendMessage" in agent.tools), "SendMessage stub must not be exposed");
     assertEquals(Object.keys(agent.tools).length, expected.length, "unexpected extra/missing tool in loaded agent");
 
     // …and every discovered tool honors the loader's contract (branded,

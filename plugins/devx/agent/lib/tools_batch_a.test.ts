@@ -174,7 +174,8 @@ Deno.test("smoke [file ops family]: Write then Read round-trips file content in 
 
   const readResult = await (ReadTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
     .execute({ path: "hello.txt" }, ctx);
-  assertEquals(readResult, "hello batch a");
+  // Read numbers every line (`<n>\t<text>`).
+  assertEquals(readResult, "1\thello batch a");
 });
 
 Deno.test("smoke [bash family]: Bash.execute reaches the legacy duckdb() boundary and degrades gracefully outside a Trex worker", async () => {

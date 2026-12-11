@@ -16,6 +16,7 @@ import { runApprovalGate } from "eve/core/service/approval-gate.ts";
 import { toDevxToolInput } from "eve/core/service/engine/tool-input.ts";
 import { deriveScopeKey } from "eve/core/service/scope-key.ts";
 import { parseEscalateList, resolveEscalateFor } from "eve/core/service/approval-policy.ts";
+import { type GenerateFn, resolveReviewerModel, reviewerGenerate } from "eve/core/service/auto-review.ts";
 
 export const SIDECAR_ENGINE_NAME = "claude-code";
 
@@ -175,6 +176,31 @@ export interface SidecarEngineDeps {
   escalate?: string;
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
+  // Builds the auto-mode reviewer; undefined leaves every gate with the human.
+  // Defaults to defaultSidecarReviewer. A test seam, like `stream`.
+  buildReviewer?: (env: HookCtx["env"]) => GenerateFn | undefined;
+}
+
+// Auto mode's reviewer for the delegated loop. The model loop reviews with
+// the coder's own model when TREX_AUTO_REVIEW_MODEL is unset (toolset.ts),
+// but this loop has no AI SDK model: the sidecar holds its own Claude Code
+// credentials. So the reviewer exists only when TREX_AUTO_REVIEW_MODEL names
+// one that can be built from the deployment's env.
+let warnedNoReviewer = false;
+export function defaultSidecarReviewer(env: HookCtx["env"]): GenerateFn | undefined {
+  let why = "TREX_AUTO_REVIEW_MODEL is not set";
+  if (env("TREX_AUTO_REVIEW_MODEL")) {
+    try {
+      return reviewerGenerate(resolveReviewerModel(undefined, env));
+    } catch (e) {
+      why = `TREX_AUTO_REVIEW_MODEL could not be built (${e instanceof Error ? e.message : String(e)})`;
+    }
+  }
+  if (!warnedNoReviewer) {
+    warnedNoReviewer = true;
+    console.warn(`devx sidecar: auto mode is on but ${why} — gates go to a human instead`);
+  }
+  return undefined;
 }
 
 /**
@@ -203,12 +229,14 @@ async function* runSidecarTurn(
   if (!userId) throw new Error("devx sidecar engine requires an authenticated user");
   const { appId } = readMetadata(ctx.metadata);
   const store = createStore(ctx.sql);
-  const [{ plugin, agentName }, settings, unattended, channelBound, approverReachable, scope] = await Promise.all([
+  const [{ plugin, agentName }, settings, unattended, channelBound, approverReachable, approvalMode, scope] = await Promise.all([
     gateContext(ctx.sql, turn.sessionId),
     readSettings(ctx.sql, userId),
     store.isUnattended(turn.sessionId),
     store.isChannelBound(turn.sessionId),
     store.isApproverReachable(turn.sessionId),
+    // Auto mode, read the way handler.ts reads it for the model loop.
+    store.getApprovalMode(turn.sessionId),
     // Core's delegated path (handler.ts's runDelegatedTurn) calls NEITHER
     // resolveInstructions nor buildSdkTools, so agent.ts's filterTools /
     // resolveWorkspace never fire here — this engine reads the scope itself.
@@ -226,6 +254,10 @@ async function* runSidecarTurn(
   // (spawn.ts's own note), so reading the column alone would gate every Write
   // and Bash on a claw coder session and park it on a human who is not there.
   const noHuman = unattended || channelBound;
+  // Same reviewer shape as toolset.ts's; without one an auto session's gates
+  // go to the human, as in ask mode.
+  const generate = approvalMode === "auto" ? (deps.buildReviewer ?? defaultSidecarReviewer)(ctx.env) : undefined;
+  const reviewer = generate ? { generate, store } : undefined;
 
   // THE re-pointing (Task 6): the sidecar's permission request is decided by
   // eve's gate against this turn's own row, not by devx's
@@ -255,6 +287,8 @@ async function* runSidecarTurn(
       channelBound,
       approverReachable,
       escalate,
+      approvalMode,
+      reviewer,
       approvalPollMs: deps.approvalPollMs,
       approvalTimeoutMs: deps.approvalTimeoutMs,
       signal: turn.signal,
