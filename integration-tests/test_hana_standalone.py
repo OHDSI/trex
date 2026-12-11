@@ -637,3 +637,49 @@ def test_catalog_query_runs_on_hana_through_an_attached_catalog(node_factory):
             node.execute("SELECT * FROM trex_hana_catalog_query('not_attached', 'SELECT 1 FROM DUMMY')")
     finally:
         _detach(node, "Hq")
+
+
+# ---------------------------------------------------------------------------
+# Projection and filter pushdown for tables of an attached catalog
+# ---------------------------------------------------------------------------
+
+PUSHDOWN_SCHEMA = "TREX_TEST_PUSHDOWN"
+
+
+def test_attach_pushes_filters_and_columns_to_hana(node_factory, monkeypatch):
+    """Filters HANA can evaluate exactly run on HANA, so a filtered scan stays under HANA_MAX_ROWS."""
+    # The table has 50 rows; a scan that streamed the whole table would exceed this cap.
+    monkeypatch.setenv("HANA_MAX_ROWS", "5")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {PUSHDOWN_SCHEMA}")
+    try:
+        _hana_exec(
+            node,
+            f"CREATE COLUMN TABLE {PUSHDOWN_SCHEMA}.P1 "
+            "(ID INTEGER, NAME NVARCHAR(20), AMOUNT DECIMAL(10,2), CREATED DATE)",
+        )
+        _hana_exec(
+            node,
+            f"INSERT INTO {PUSHDOWN_SCHEMA}.P1 "
+            "SELECT GENERATED_PERIOD_START, 'n' || TO_VARCHAR(GENERATED_PERIOD_START), "
+            "GENERATED_PERIOD_START * 0.5, ADD_DAYS(TO_DATE('2024-01-01'), GENERATED_PERIOD_START) "
+            "FROM SERIES_GENERATE_INTEGER(1, 1, 51)",
+        )
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hp (TYPE hana, SCHEMA '{PUSHDOWN_SCHEMA}')")
+        table = 'hp."P1"'
+        assert node.execute(f"SELECT NAME FROM {table} WHERE ID IN (3, 7) ORDER BY ID") == [("n3",), ("n7",)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE ID > 10 AND ID <= 12 ORDER BY ID") == [(11,), (12,)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE ID BETWEEN 20 AND 22 ORDER BY ID") == [(20,), (21,), (22,)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE NAME = 'n5' OR ID = 6 ORDER BY ID") == [(5,), (6,)]
+        assert node.execute(f"SELECT count(*) FROM {table} WHERE ID <= 4") == [(4,)]
+        assert node.execute(
+            f"SELECT ID, AMOUNT, CREATED FROM {table} WHERE ID = 9 AND NAME IS NOT NULL"
+        ) == [(9, 4.5, "2024-01-10")]
+        # A filter on a DATE column stays in the engine, which then reads every row.
+        with pytest.raises(RuntimeError, match="HANA_MAX_ROWS"):
+            node.execute(f"SELECT ID FROM {table} WHERE CREATED = '2024-01-10'")
+    finally:
+        _detach(node, "hp")
+        _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)

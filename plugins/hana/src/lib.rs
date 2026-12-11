@@ -11,6 +11,7 @@ mod hana_execute;
 mod hana_materialize;
 mod hana_catalog;
 mod hana_passthrough;
+mod hana_pushdown;
 mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
@@ -34,12 +35,18 @@ pub mod catalog_parity {
     pub use crate::hana_scan::scan_columns;
 }
 
+fn scan_builder(name: &str) -> TableFunctionBuilder<HanaScanVTab> {
+    TableFunctionBuilder::new(name, HanaScanVTab::signature(), HanaScanVTab)
+        .with_projection_pushdown(true)
+        .with_filter_pushdown()
+}
+
 #[duckdb_entrypoint_c_api_v2(extension_name = "hana_scan", api_version = "v2.0.0")]
 pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>> {
-    TableFunctionBuilder::new("trex_hana_scan", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
+    scan_builder("trex_hana_scan").register(extension)?;
     // Deprecated alias for external consumers
-    TableFunctionBuilder::new("hana_scan", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
-    TableFunctionBuilder::new("trex_hana_query", HanaScanVTab::signature(), HanaScanVTab).register(extension)?;
+    scan_builder("hana_scan").register(extension)?;
+    scan_builder("trex_hana_query").register(extension)?;
     TableFunctionBuilder::new(
         "trex_hana_catalog_query",
         hana_passthrough::HanaCatalogQueryVTab::signature(),
