@@ -15,7 +15,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 use crate::v2_util::{arg_string, arg_varchar, bind_error, exec_error, positional};
 use hdbconnect::{Connection as HanaConnection, ResultSet, Row};
-use crate::hana_pushdown::{filter_sql, plain_table_source, table_select, FilterColumns};
+use crate::hana_pushdown::{filter_sql, plain_table_source, superset_filter_sql, table_select, FilterColumns};
 use std::fmt;
 use std::env;
 use std::panic::{self, AssertUnwindSafe};
@@ -976,8 +976,11 @@ impl TableFilterPushdownCallbacks for HanaScanVTab {
             .lock()
             .map_err(|_| bind_error(HanaError::new("Lock error: pushed_filters")))?;
         for index in 0..pushdown_data.filter_count()? {
-            if let Some(predicate) = filter_sql(&pushdown_data.filter(index)?, &pushdown_data, &columns) {
+            let filter = pushdown_data.filter(index)?;
+            if let Some(predicate) = filter_sql(&filter, &pushdown_data, &columns) {
                 pushdown_data.accept_pushdown(index)?;
+                pushed.push(predicate);
+            } else if let Some(predicate) = superset_filter_sql(&filter, &pushdown_data, &columns) {
                 pushed.push(predicate);
             }
         }

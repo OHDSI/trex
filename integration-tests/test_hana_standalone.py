@@ -671,6 +671,7 @@ def test_attach_pushes_filters_and_columns_to_hana(node_factory, monkeypatch):
         table = 'hp."P1"'
         assert node.execute(f"SELECT NAME FROM {table} WHERE ID IN (3, 7) ORDER BY ID") == [("n3",), ("n7",)]
         assert node.execute(f"SELECT ID FROM {table} WHERE ID > 10 AND ID <= 12 ORDER BY ID") == [(11,), (12,)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE ID BETWEEN 20 AND 22 ORDER BY ID") == [(20,), (21,), (22,)]
         assert node.execute(f"SELECT ID FROM {table} WHERE NAME = 'n5' OR ID = 6 ORDER BY ID") == [(5,), (6,)]
         assert node.execute(f"SELECT count(*) FROM {table} WHERE ID <= 4") == [(4,)]
         assert node.execute(

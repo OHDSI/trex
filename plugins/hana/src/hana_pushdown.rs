@@ -135,6 +135,29 @@ pub(crate) fn filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_
     }
 }
 
+/// A HANA predicate that every row matching `expression` satisfies, possibly matching more; the engine must still
+/// apply `expression` itself. `BETWEEN` widens to inclusive bounds, since the expression API does not report
+/// whether each bound is inclusive, and conjuncts that cannot be expressed are dropped.
+pub(crate) fn superset_filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_>, columns: &FilterColumns<'_>) -> Option<String> {
+    if let Some(exact) = filter_sql(expression, pushdown, columns) {
+        return Some(exact);
+    }
+    let children = expression.children().ok()?;
+    match expression.expression_type().ok()? {
+        ExpressionType::CompareBetween if children.len() == 3 => {
+            let operand = |index: usize| filter_sql(&children[index], pushdown, columns);
+            let (value, lower, upper) = (operand(0)?, operand(1)?, operand(2)?);
+            Some(format!("({value} >= {lower} AND {value} <= {upper})"))
+        }
+        ExpressionType::ConjunctionAnd => {
+            let operands: Vec<String> =
+                children.iter().filter_map(|child| superset_filter_sql(child, pushdown, columns)).collect();
+            (!operands.is_empty()).then(|| format!("({})", operands.join(" AND ")))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
