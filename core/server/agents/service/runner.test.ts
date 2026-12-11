@@ -360,6 +360,29 @@ Deno.test("built-in skill tool loads skill content on demand", async () => {
   assert(String(output).includes("Ahoy") || JSON.stringify(output).includes("Ahoy"));
 });
 
+Deno.test("built-in skill tool returns the directory of a SKILL.md skill", async () => {
+  const agent = await loadAgent(TOY);
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${dir}/scripts`);
+    await Deno.writeTextFile(`${dir}/SKILL.md`, "---\ndescription: d\n---\nRun scripts/hello by its absolute path.\n");
+    agent.skills.push({ name: "with-scripts", description: "d", path: `${dir}/SKILL.md` });
+    const { store } = memoryStoreCalls();
+    const events: AgentEvent[] = [];
+    await runTurn({
+      agent, sessionId: "s-1", turnId: "t-1", history: [],
+      message: "load it", store, emit: (e) => events.push(e),
+      model: sequencedModel(toolCallChunks("skill", { name: "with-scripts" }), textChunks("ok")),
+    });
+    const ev = events.find((e) => e.type === "action.result") as { data: { result: { output: unknown } } };
+    const output = ev.data.result.output as { dir?: string; content?: string };
+    assertEquals(output.dir, dir);
+    assert(output.content?.includes("scripts/hello"));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("built-in skill tool returns available list for unknown skill", async () => {
   const agent = await loadAgent(TOY);
   const { store } = memoryStoreCalls();
