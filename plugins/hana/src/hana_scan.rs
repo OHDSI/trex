@@ -4,14 +4,18 @@ use duckdb_neo::{
     data_chunk::DataChunkRef,
     logical_type::LogicalTypeID as LogicalTypeId,
     signature::{FunctionParameter, FunctionParameterKind, SignatureBuilder},
-    table_function::{BindFunctionHandle, ExecColumnInfo, InitColumnData, TableFunctionCallbacks},
+    table_function::{
+        BindFunctionHandle, ExecColumnInfo, InitColumnData, PushdownData, TableFilterPushdownCallbacks,
+        TableFunctionCallbacks,
+    },
     types::{Any, BlobValue},
     Parameters,
 };
 use std::error::Error;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use crate::v2_util::{arg_string, arg_varchar, bind_error, exec_error, positional};
-use hdbconnect::{Connection as HanaConnection, Row};
+use hdbconnect::{Connection as HanaConnection, ResultSet, Row};
+use crate::hana_pushdown::{filter_sql, plain_table_source, table_select, FilterColumns};
 use std::fmt;
 use std::env;
 use std::panic::{self, AssertUnwindSafe};
@@ -312,12 +316,58 @@ pub struct HanaScanBindData {
     /// pgwire session id used to borrow a pooled HANA connection so bind's schema
     /// probe and init's data pull share one HANA session (0 = fresh connection).
     pub session_id: u64,
+    /// Per column: whether HANA compares its values exactly as the engine does, so a filter on it can run on HANA.
+    pub filterable_cols: Vec<bool>,
+    /// HANA predicates the scan has taken over from the engine; only ever set for a whole-table scan.
+    pub pushed_filters: Arc<Mutex<Vec<String>>>,
 }
 
-#[derive(Debug)]
+/// One column of the scan's output: the position of its value in a fetched row, and how to write it.
+#[derive(Debug, Clone, Copy)]
+struct OutputColumn {
+    cell: usize,
+    column_type: LogicalTypeId,
+    is_temporal: bool,
+}
+
+struct ScanCursor {
+    rows: ResultSet,
+    rows_read: usize,
+    exhausted: bool,
+}
+
 pub struct HanaScanInitData {
-    result_rows: Vec<Row>,
-    current_row: Mutex<usize>,
+    columns: Vec<OutputColumn>,
+    max_rows: usize,
+    cursor: Mutex<ScanCursor>,
+}
+
+impl fmt::Debug for HanaScanInitData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HanaScanInitData")
+            .field("columns", &self.columns)
+            .field("max_rows", &self.max_rows)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether HANA compares values of wire type `t` exactly as the engine compares the values the scan emits for it.
+/// Dates and times are emitted as normalised strings, decimals as doubles and LOBs cannot be compared on HANA, so
+/// filters on those stay in the engine.
+fn is_filterable_type(t: hdbconnect::TypeId) -> bool {
+    matches!(
+        t,
+        hdbconnect::TypeId::BOOLEAN
+            | hdbconnect::TypeId::TINYINT
+            | hdbconnect::TypeId::SMALLINT
+            | hdbconnect::TypeId::INT
+            | hdbconnect::TypeId::BIGINT
+            | hdbconnect::TypeId::DOUBLE
+            | hdbconnect::TypeId::VARCHAR
+            | hdbconnect::TypeId::NVARCHAR
+            | hdbconnect::TypeId::STRING
+            | hdbconnect::TypeId::NSTRING
+    )
 }
 
 fn map_hana_type(hana_type: hdbconnect::TypeId) -> LogicalTypeId {
@@ -597,20 +647,23 @@ impl HanaScanVTab {
                 vec!["result".to_string()],
                 vec![LogicalTypeId::Varchar],
                 vec![false],
+                vec![false],
             )
         };
-        let (column_names, column_types, temporal_cols) = match crate::hana_session_pool::get_or_create(session_id, &url) {
+        let (column_names, column_types, temporal_cols, filterable_cols) = match crate::hana_session_pool::get_or_create(session_id, &url) {
             Ok(connection) => match probe_columns(&connection, &query) {
                 Ok(columns) if !columns.is_empty() => {
                     let mut names = Vec::with_capacity(columns.len());
                     let mut types = Vec::with_capacity(columns.len());
                     let mut temporal = Vec::with_capacity(columns.len());
+                    let mut filterable = Vec::with_capacity(columns.len());
                     for (name, hana_type) in columns {
                         names.push(name);
                         types.push(map_hana_type(hana_type));
                         temporal.push(is_temporal_type(hana_type));
+                        filterable.push(is_filterable_type(hana_type));
                     }
-                    (names, types, temporal)
+                    (names, types, temporal, filterable)
                 }
                 Ok(_) => fallback(),
                 Err(e) => {
@@ -637,10 +690,50 @@ impl HanaScanVTab {
             batch_size,
             max_retries,
             session_id,
+            filterable_cols,
+            pushed_filters: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
-    fn init_inner(bind_data_ref: &HanaScanBindData) -> std::result::Result<HanaScanInitData, Box<dyn Error>> {
+    /// The query to run for a scan that emits the bind-declared columns `projection`, in that order, and the output
+    /// columns that read its rows. A whole-table scan selects only those columns, under the filters pushed to it; any
+    /// other query runs as written and the projected columns are picked from its rows.
+    fn plan(
+        bind_data: &HanaScanBindData,
+        projection: &[usize],
+    ) -> std::result::Result<(String, Vec<OutputColumn>), Box<dyn Error>> {
+        let column_count = bind_data.column_types.len();
+        if let Some(&index) = projection.iter().find(|&&index| index >= column_count) {
+            return Err(HanaError::new(&format!("Scan asked for column {index} of {column_count}")));
+        }
+        let output = |cell: usize, index: usize| OutputColumn {
+            cell,
+            column_type: bind_data.column_types[index],
+            is_temporal: bind_data.temporal_cols.get(index).copied().unwrap_or(false),
+        };
+        match plain_table_source(&bind_data.query) {
+            Some(source) if !projection.is_empty() => {
+                let names: Vec<&str> = projection.iter().map(|&index| bind_data.column_names[index].as_str()).collect();
+                let filters = bind_data
+                    .pushed_filters
+                    .lock()
+                    .map_err(|_| HanaError::new("Lock error: pushed_filters"))?
+                    .clone();
+                let columns = projection.iter().enumerate().map(|(cell, &index)| output(cell, index)).collect();
+                Ok((table_select(source, &names, &filters), columns))
+            }
+            _ => Ok((
+                bind_data.query.clone(),
+                projection.iter().map(|&index| output(index, index)).collect(),
+            )),
+        }
+    }
+
+    fn init_inner(
+        bind_data_ref: &HanaScanBindData,
+        projection: &[usize],
+    ) -> std::result::Result<HanaScanInitData, Box<dyn Error>> {
+        let (query, columns) = Self::plan(bind_data_ref, projection)?;
         let mut connection_result = None;
         let mut last_error = None;
         for attempt in 0..=bind_data_ref.max_retries {
@@ -665,29 +758,13 @@ impl HanaScanVTab {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(10_000_000);
-                match connection.query(&bind_data_ref.query) {
-                    Ok(result_set) => {
-                        let mut result_rows = Vec::new();
-                        for row_result in result_set {
-                            match row_result {
-                                Ok(row) => {
-                                    result_rows.push(row);
-                                    if result_rows.len() > max_rows {
-                                        return Err(HanaError::new(&format!(
-                                            "Result set exceeds {} rows (HANA_MAX_ROWS). \
-                                             Add a LIMIT clause or increase HANA_MAX_ROWS.",
-                                            max_rows
-                                        )));
-                                    }
-                                }
-                                Err(e) => return Err(HanaError::new(&format!("Row read failed: {}", e))),
-                            }
-                        }
-                        Ok(HanaScanInitData {
-                            result_rows,
-                            current_row: Mutex::new(0),
-                        })
-                    }
+                hana_debug!("SCAN", "{}", query);
+                match connection.query(&query) {
+                    Ok(rows) => Ok(HanaScanInitData {
+                        columns,
+                        max_rows,
+                        cursor: Mutex::new(ScanCursor { rows, rows_read: 0, exhausted: false }),
+                    }),
                     Err(e) => Err(HanaError::new(&format!("Query execution failed: {:?}", e))),
                 }
             }
@@ -725,6 +802,7 @@ fn cell(row: &Row, col_idx: usize) -> Option<&hdbconnect::HdbValue<'static>> {
 fn write_column(
     output: &mut DataChunkRef<'_>,
     col_idx: usize,
+    cell_idx: usize,
     column_type: LogicalTypeId,
     is_temporal: bool,
     rows: &[Row],
@@ -735,7 +813,7 @@ fn write_column(
             vector.set_size(rows.len())?;
             let mut writer = vector.writer()?;
             for (row_idx, row) in rows.iter().enumerate() {
-                let value = cell(row, col_idx).and_then(|v| v.clone().try_into::<Option<$t>>().ok().flatten());
+                let value = cell(row, cell_idx).and_then(|v| v.clone().try_into::<Option<$t>>().ok().flatten());
                 writer.set(row_idx, value)?;
             }
         }};
@@ -756,7 +834,7 @@ fn write_column(
                 // HdbValue::try_into uses serde, which deserialises Vec<u8>
                 // as a sequence (not a byte buffer) and fails for binary.
                 // Match the in-memory byte variants directly instead.
-                let bytes = match cell(row, col_idx) {
+                let bytes = match cell(row, cell_idx) {
                     Some(hdbconnect::HdbValue::BINARY(bytes))
                     | Some(hdbconnect::HdbValue::GEOMETRY(bytes))
                     | Some(hdbconnect::HdbValue::POINT(bytes))
@@ -771,7 +849,7 @@ fn write_column(
             vector.set_size(rows.len())?;
             let mut writer = vector.writer()?;
             for (row_idx, row) in rows.iter().enumerate() {
-                let value = cell(row, col_idx)
+                let value = cell(row, cell_idx)
                     .and_then(|v| v.clone().try_into::<Option<String>>().ok().flatten())
                     .map(|s| if is_temporal { normalize_hana_timestamp(&s) } else { s });
                 writer.set(row_idx, value.as_deref())?;
@@ -824,9 +902,15 @@ impl TableFunctionCallbacks for HanaScanVTab {
         &self,
         bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
+        column_data: InitColumnData<'_>,
     ) -> duckdb_neo::Result<(Option<Self::GlobalState>, Option<usize>)> {
-        let init_data = Self::init_inner(bind_data).map_err(exec_error)?;
+        let mut projection = (0..column_data.count()?)
+            .map(|position| column_data.get_column_index(position))
+            .collect::<duckdb_neo::Result<Vec<_>>>()?;
+        if projection.is_empty() {
+            projection = (0..bind_data.column_types.len()).collect();
+        }
+        let init_data = Self::init_inner(bind_data, &projection).map_err(exec_error)?;
         Ok((Some(init_data), Some(1)))
     }
 
@@ -840,23 +924,63 @@ impl TableFunctionCallbacks for HanaScanVTab {
         _column_info: ExecColumnInfo<'_>,
     ) -> duckdb_neo::Result<()> {
         let init_data = global_state.ok_or_else(|| exec_error(HanaError::new("Scan state not initialized")))?;
-        let mut current_row = init_data
-            .current_row
+        let mut cursor = init_data
+            .cursor
             .lock()
-            .map_err(|_| exec_error(HanaError::new("Lock error: current_row")))?;
-        let total_rows = init_data.result_rows.len();
-        if *current_row >= total_rows {
+            .map_err(|_| exec_error(HanaError::new("Lock error: cursor")))?;
+        if cursor.exhausted {
             return Ok(());
         }
-        let batch_size = (total_rows - *current_row)
-            .min(bind_data.batch_size)
-            .min(output.capacity()?);
-        let rows = &init_data.result_rows[*current_row..*current_row + batch_size];
-        for (col_idx, column_type) in bind_data.column_types.iter().enumerate() {
-            let is_temporal = bind_data.temporal_cols.get(col_idx).copied().unwrap_or(false);
-            write_column(&mut output, col_idx, *column_type, is_temporal, rows)?;
+        let wanted = bind_data.batch_size.min(output.capacity()?);
+        let mut rows = Vec::with_capacity(wanted);
+        while rows.len() < wanted {
+            match cursor.rows.next() {
+                Some(Ok(row)) => rows.push(row),
+                Some(Err(e)) => return Err(exec_error(HanaError::new(&format!("Row read failed: {}", e)))),
+                None => {
+                    cursor.exhausted = true;
+                    break;
+                }
+            }
         }
-        *current_row += batch_size;
+        cursor.rows_read += rows.len();
+        if cursor.rows_read > init_data.max_rows {
+            return Err(exec_error(HanaError::new(&format!(
+                "Result set exceeds {} rows (HANA_MAX_ROWS). Add a LIMIT clause or increase HANA_MAX_ROWS.",
+                init_data.max_rows
+            ))));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (col_idx, column) in init_data.columns.iter().enumerate() {
+            write_column(&mut output, col_idx, column.cell, column.column_type, column.is_temporal, &rows)?;
+        }
+        Ok(())
+    }
+}
+
+impl TableFilterPushdownCallbacks for HanaScanVTab {
+    fn pushdown_filter(
+        &self,
+        bind_data: &Self::BindData,
+        _context: &Context,
+        pushdown_data: PushdownData<'_>,
+    ) -> duckdb_neo::Result<()> {
+        if plain_table_source(&bind_data.query).is_none() {
+            return Ok(());
+        }
+        let columns = FilterColumns { names: &bind_data.column_names, filterable: &bind_data.filterable_cols };
+        let mut pushed = bind_data
+            .pushed_filters
+            .lock()
+            .map_err(|_| bind_error(HanaError::new("Lock error: pushed_filters")))?;
+        for index in 0..pushdown_data.filter_count()? {
+            if let Some(predicate) = filter_sql(&pushdown_data.filter(index)?, &pushdown_data, &columns) {
+                pushdown_data.accept_pushdown(index)?;
+                pushed.push(predicate);
+            }
+        }
         Ok(())
     }
 }
@@ -1049,6 +1173,8 @@ mod tests {
             batch_size: 1024,
             max_retries: 3,
             session_id: 0,
+            filterable_cols: vec![true, true],
+            pushed_filters: Arc::new(Mutex::new(Vec::new())),
         };
         let cloned = bind_data.clone();
         assert_eq!(bind_data.url, cloned.url);
