@@ -49,7 +49,7 @@ const NOT_TOOLS = new Set([
 
 // A name is "tool-shaped" when it is PascalCase, snake_case, or an MCP name —
 // plain lowercase words in backticks are file names, skills, or attributes.
-const TOOL_SHAPED = /^(?:mcp__\w+|[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)*|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
+const TOOL_SHAPED = /^(?:mcp__\w+|[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)?|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
 
 export function toolNamesIn(prompt: string): Set<string> {
   const found = new Set<string>();
