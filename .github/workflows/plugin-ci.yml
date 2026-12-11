@@ -2142,9 +2142,27 @@ jobs:
           max_attempts: 2
           command: |
             cd d2e
+            # A runner has been seen with something already listening on :443,
+            # so caddy failed with "address already in use" and nothing came up.
+            # Show what holds it, then free it: the runner is discarded after
+            # the job.
+            if sudo ss -Hltn 'sport = :443' | grep -q .; then
+              echo "::warning::port 443 is already in use on this runner"
+              sudo ss -ltnp 'sport = :443' || true
+              sudo fuser -k -n tcp 443 || true
+              sleep 2
+            fi
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml start
             docker ps --format "{{.Names}},{{.Status}}"
             docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}"
+            # d2e's cli does not pass on a failed `compose up`, so check the
+            # result here. A container still in "created" never started (a port
+            # clash, a failed dependency); failing the step lets the retry run.
+            stuck=$(docker ps -a --filter status=created --format '{{.Names}}' | tr '\n' ' ')
+            if [ -n "${stuck// /}" ]; then
+              echo "::error::containers created but never started: ${stuck}"
+              exit 1
+            fi
 
       - name: Wait for services to be healthy
         if: env.D2E_UNAVAILABLE != 'true'
@@ -2156,8 +2174,17 @@ jobs:
           while true; do
             TREX=$(docker ps -a --format '{{.Names}}' | grep -E '(^|[-_])trex$' | head -1)
             STATUS=$(docker inspect -f '{{.State.Health.Status}}' "$TREX" 2>/dev/null || echo "not found")
-            echo "  ${TREX:-<no trex container>}: ${STATUS}"
+            STATE=$(docker inspect -f '{{.State.Status}}' "$TREX" 2>/dev/null || echo "missing")
+            echo "  ${TREX:-<no trex container>}: ${STATUS} (${STATE})"
             [ "$STATUS" = "healthy" ] && break
+            # A trex that never started or has stopped will not turn healthy;
+            # fail now instead of at the step timeout.
+            case "$STATE" in
+              created|exited|dead)
+                echo "::error::${TREX} is ${STATE} and will not become healthy"
+                docker logs --tail 100 "$TREX" 2>&1 || true
+                exit 1 ;;
+            esac
             sleep 5
           done
           echo "$TREX is healthy"
