@@ -57,6 +57,8 @@ export function redactSecrets(text: string): string {
   }
   // Snowflake: PRIVATE_KEY '-----BEGIN ...', PRIVATE_KEY_PASSPHRASE 'pp'.
   out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
+  // Databricks: TOKEN 'dapi...', CLIENT_SECRET '...' (space-separated, no `=`).
+  out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
   // BigQuery: SERVICE_ACCOUNT_JSON '{...}', with '' escapes inside the literal.
   out = out.replace(/(SERVICE_ACCOUNT_JSON\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
   // URI userinfo: scheme://user:secret@host
@@ -118,7 +120,7 @@ export async function ensureCacheAttached(
 
 export interface SourceCredential {
   id: string;
-  dialect: "postgres" | "bigquery" | "snowflake" | string;
+  dialect: "postgres" | "bigquery" | "snowflake" | "databricks" | string;
   host: string;
   port?: number;
   name: string;
@@ -154,6 +156,19 @@ export function extraFields(dbExtra: unknown): Record<string, unknown> {
     return inner as Record<string, unknown>;
   }
   return extra as Record<string, unknown>;
+}
+
+/**
+ * Databricks extras from `extra`: `warehouse` = SQL warehouse id (required),
+ * `schema` = optional default schema. Credentials stay in the normal columns:
+ * host = workspace host, databaseName = Unity Catalog catalog,
+ * username "token" + password = personal access token, or
+ * username = service-principal client id + password = client secret.
+ */
+export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse" | "schema"> {
+  // deno-lint-ignore no-explicit-any
+  const extra: any = extraFields(dbExtra);
+  return { warehouse: extra.warehouse ?? extra.warehouseId, schema: extra.schema };
 }
 
 export function snowflakeExtrasFromRow(dbExtra: unknown): Pick<
@@ -332,6 +347,44 @@ export async function ensureSourceAttached(
     await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
     await opts.exec(
       `ATTACH IF NOT EXISTS '' AS ${alias} (TYPE snowflake, SECRET ${secretName}, READ_ONLY)`,
+    );
+    return true;
+  }
+  if (dialect === "databricks") {
+    // Community `databricks` extension (altertable-ai/duckdb-databricks): one
+    // ATTACH = one Unity Catalog catalog, through the SQL Statement Execution API
+    // of a SQL warehouse. Attached WRITABLE (no READ_ONLY), like postgres: d2e
+    // writes cohort / DC results to the source via `<id>__srcdb` (#3142).
+    if (!c.warehouse) {
+      throw new Error(`databricks source ${c.id} has no SQL warehouse id in extra`);
+    }
+    if (!c.adminPassword) {
+      throw new Error(`databricks source ${c.id} has no token or client secret`);
+    }
+    // Not autoloaded (community extension): preinstalled in the image, else install.
+    try {
+      await opts.exec("LOAD databricks");
+    } catch (_e) {
+      await opts.exec("INSTALL databricks FROM community");
+      await opts.exec("LOAD databricks");
+    }
+    const secretName = `${alias}_secret`;
+    const user = (c.adminUsername ?? "").trim();
+    const parts = [
+      `TYPE databricks`,
+      `HOST '${sqlQuote(c.host)}'`,
+      `WAREHOUSE_ID '${sqlQuote(c.warehouse)}'`,
+    ];
+    // Same convention as the Databricks JDBC driver: user "token" (or blank) = PAT.
+    if (user === "" || user.toLowerCase() === "token") {
+      parts.push(`TOKEN '${sqlQuote(c.adminPassword)}'`);
+    } else {
+      parts.push(`CLIENT_ID '${sqlQuote(user)}'`, `CLIENT_SECRET '${sqlQuote(c.adminPassword)}'`);
+    }
+    await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
+    const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
+    await opts.exec(
+      `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
     );
     return true;
   }

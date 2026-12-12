@@ -10,7 +10,9 @@ ARG DUCKDB_CORE_EXTENSIONS="avro aws delta ducklake fts httpfs icu iceberg inet 
 # `snowflake` is MIT-licensed and published for v2.0.0 on linux_amd64 and
 # linux_arm64. It dlopen()s the Apache Arrow ADBC Snowflake driver at ATTACH time;
 # that driver is not bundled, so the prod stage installs it into /usr/local/lib.
-ARG DUCKDB_COMMUNITY_EXTENSIONS="snowflake bigquery"
+# `databricks` (altertable-ai/duckdb-databricks, MIT) is published for v2.0.0 on
+# linux_amd64 and linux_arm64; it talks HTTPS to a SQL warehouse, no native driver.
+ARG DUCKDB_COMMUNITY_EXTENSIONS="snowflake bigquery databricks"
 ARG DUCKDB_OPTIONAL_EXTENSIONS=""
 
 # Stage 1: Build the trex binary
@@ -349,6 +351,13 @@ ARG DUCKDB_OPTIONAL_EXTENSIONS
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libssl3 libgomp1 ca-certificates libvulkan1 curl git unzip openssl openssh-client && \
     rm -rf /var/lib/apt/lists/*
+
+# The databricks DuckDB extension bundles its own curl, which only reads the
+# Red Hat CA path and fails TLS ("Problem with the SSL CA cert") on Debian.
+# Point that path at the Debian bundle; the link follows every
+# update-ca-certificates, so CAs added at container start are included.
+RUN mkdir -p /etc/pki/tls/certs && \
+    ln -sf /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt
 
 # Deno is required by docker/trex-init-entrypoint.sh (runs scripts/derive-secrets.ts)
 # and by the runtime extension. Install to /usr/local/bin so it's on PATH for the

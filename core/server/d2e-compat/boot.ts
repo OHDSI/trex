@@ -50,6 +50,7 @@ import {
   hanaExtrasFromRow,
   normalizeDialect,
   redactSecrets,
+  databricksExtrasFromRow,
   snowflakeExtrasFromRow,
   type ExecFn,
   type SourceCredential,
@@ -287,6 +288,7 @@ export async function d2eBoot(): Promise<void> {
         adminUsername: row.cred_username,
         adminPassword,
         ...(row.dialect === "snowflake" ? snowflakeExtrasFromRow(row.extra) : {}),
+        ...(normalizeDialect(row.dialect) === "databricks" ? databricksExtrasFromRow(row.extra) : {}),
         ...(normalizeDialect(row.dialect) === "hana" ? hanaExtrasFromRow(row.extra) : {}),
       });
     }
