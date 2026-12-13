@@ -152,7 +152,6 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -
 # exactly as it did when bundling ran in the runtime stage.
 COPY --from=builder /usr/src/trexsql/target/release/trex /usr/bin/
 COPY --from=builder /opt/trexsql/libtrexsql.so /usr/lib/
-COPY --from=builder /opt/chdb/ /usr/lib/
 COPY --from=builder /usr/src/trexsql/target/release/libtrexsql_engine.so /usr/lib/
 RUN ldconfig
 
@@ -246,6 +245,12 @@ RUN for src in /usr/lib/trexsql/extensions/*.trex /usr/lib/trexsql/extensions/*.
       find /usr/src/node_modules/@trex -name "$base" -type f -exec ln -sf "$src" {} \; ; \
     done
 
+# chdb (and its ~700MB libchdb.so) ships in the full image only: park its
+# extension here so prod never loads it; the full stage adds both back.
+RUN mkdir -p /opt/full-extensions && \
+    mv /usr/lib/trexsql/extensions/chdb.trex /opt/full-extensions/ && \
+    rm -rf /usr/src/node_modules/@trex/chdb
+
 # Create plugins directory and symlink @trex npm packages for plugin scanner
 RUN mkdir -p ./plugins && \
     ln -sf $(pwd)/node_modules/@trex ./plugins/@trex
@@ -262,8 +267,29 @@ COPY core/ ./core/
 # Pre-bundle the core Deno workers into eszips so cold starts skip TS transpile.
 # Runs in-image via trexas; needs network for remote imports. Loaded through
 # main_service_path/event_worker_path in docker-compose.yml.
+# core/ is a Deno workspace and the bundler embeds every member's node_modules,
+# so move the server's aside while bundling the event worker (it only needs pg).
 RUN trex bundle ./core/server/index.ts ./core/server/index.eszip \
- && trex bundle ./core/event/index.ts  ./core/event/index.eszip
+ && mv ./core/server/node_modules /tmp/server-node_modules \
+ && trex bundle ./core/event/index.ts ./core/event/index.eszip \
+ && mv /tmp/server-node_modules ./core/server/node_modules
+
+# The eszips embed core's source and node_modules, so keep only what is read
+# from disk at runtime: the eszips, SQL migrations, the files staged into
+# agent and memory workers, and auth/keys.ts for scripts/derive-secrets.ts.
+RUN set -eu; cd /usr/src/core; mkdir /tmp/core; \
+    for p in schema server/index.eszip event/index.eszip \
+             server/realtime/migrations server/agents/migrations \
+             server/agents/service server/agents/eve-shim server/agents/eve-protocol \
+             server/agents/channels server/agents/connections \
+             server/agents/loader.ts server/auth/keys.ts server/auth/dek.ts \
+             server/memory/gbrain-worker/handler.ts \
+             server/memory/gbrain-worker/self-import.ts \
+             server/memory/gbrain-worker/deno.json; do \
+      mkdir -p "/tmp/core/$(dirname "$p")"; cp -a "$p" "/tmp/core/$p"; \
+    done; \
+    find /tmp/core \( -name '*.test.ts' -o -name '*_test.ts' \) -delete; \
+    cd /usr/src && rm -rf core && mv /tmp/core core
 
 # Vendored gbrain for the `memory` plugin type: the memory worker stages
 # vendor/gbrain/src/ plus the sibling package.json from disk at mount time
@@ -286,14 +312,6 @@ COPY plugins/notebook/ ./plugins-dev/notebook/
 COPY --from=notebook-builder /build/dist/ ./plugins-dev/notebook/dist/
 COPY plugins/docs/ ./plugins-dev/docs/
 COPY --from=docs-builder /build/build/ ./plugins-dev/docs/build/
-# Studio at runtime is a proxy function + the static export: only the plugin
-# manifest, functions/, the /studio-fallback page, and build_static/ are used
-# (matches the npm `files` whitelist). The supabase-studio submodule source
-# (~790MB) is build-input only and must NOT be copied here.
-COPY plugins/studio/package.json plugins/studio/deno.json ./plugins-dev/studio/
-COPY plugins/studio/functions/ ./plugins-dev/studio/functions/
-COPY plugins/studio/build/ ./plugins-dev/studio/build/
-COPY --from=studio-builder /build/build_static/ ./plugins-dev/studio/build_static/
 COPY plugins/storage/ ./plugins-dev/storage/
 COPY --from=storage-builder /build/dist/ ./plugins-dev/storage/supabase-storage/dist/
 COPY --from=storage-builder /build/node_modules/ ./plugins-dev/storage/supabase-storage/node_modules/
@@ -303,27 +321,9 @@ COPY plugins/postgrest/ ./plugins-dev/postgrest/
 # node_modules, so bare/byonm resolution is not an option) into the node
 # user's DENO_DIR so the first REST request needs no registry access.
 RUN DENO_DIR=/home/node/.cache/deno deno cache --config plugins-dev/postgrest/functions/deno.json plugins-dev/postgrest/functions/index.ts
-COPY plugins/pg-meta/ ./plugins-dev/pg-meta/
-COPY --from=pg-meta-builder /build/dist/ ./plugins-dev/pg-meta/postgres-meta/dist/
-COPY --from=pg-meta-builder /build/node_modules/ ./plugins-dev/pg-meta/postgres-meta/node_modules/
-# claw agent plugin (Discord facilitator driving the Code agent): loaded from
-# plugins-dev like storage/postgrest — not published to npm, no build step.
-# Dormant unless its DISCORD_*/CLAW_* env is configured at runtime.
-COPY plugins/claw/ ./plugins-dev/claw/
-# d2esupport agent plugin (Slack support triage forwarding to claw): same
-# pattern as claw — no build step, dormant unless its SLACK_*/D2ESUPPORT_*
-# env is configured at runtime.
-COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
 # concept-mapping agent plugin (OMOP concept mapping): same pattern, no build
 # step. Needs a model and an OMOP vocabulary schema at runtime (see its README).
 COPY plugins/concept-mapping/ ./plugins-dev/concept-mapping/
-# aithon (FHIR analytics UI + its functions/functions-mri workers): whole
-# plugin dir + the freshly-built dist overlaid from the builder stage. The
-# plugin scanner picks up its trex.ui.routes/functions from package.json, and
-# its trex.ui.nav puts the /aithon entry in the web shell's top nav — so the
-# UI is reachable out of the box, with no per-deployment TREX_WEB_NAV_EXTRA.
-COPY plugins/aithon/ ./plugins-dev/aithon/
-COPY --from=aithon-builder /build/dist/ ./plugins-dev/aithon/dist/
 
 # Entrypoint + derivation CLI scripts live under /usr/src so the final stage
 # imports them with the same COPY as the rest of the tree.
@@ -362,7 +362,6 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -
 # (e.g. libwebapi-native.so, dlopen'd by the webapi.trex shim).
 COPY --from=builder /usr/src/trexsql/target/release/trex /usr/bin/
 COPY --from=builder /opt/trexsql/libtrexsql.so /usr/lib/
-COPY --from=builder /opt/chdb/ /usr/lib/
 COPY --from=builder /usr/src/trexsql/target/release/libtrexsql_engine.so /usr/lib/
 COPY --from=assembler /opt/ci-libs/ /usr/lib/
 COPY --from=assembler /usr/lib/trexsql/ /usr/lib/trexsql/
@@ -536,7 +535,7 @@ RUN if [ "${INSTALL_SHINYLIVE}" = "true" ]; then \
 
 # Playwright + headless Chromium for QA / design-review tools
 ENV PLAYWRIGHT_BROWSERS_PATH=/usr/lib/playwright-browsers
-ENV NODE_PATH=/usr/lib/node_modules
+ENV NODE_PATH=/usr/local/lib/node_modules
 RUN npm install -g playwright@latest && \
     npx playwright install --with-deps chromium && \
     rm -rf /tmp/* /root/.cache/ms-playwright-*
@@ -562,6 +561,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 RUN pipx install uv && \
     (uv tool install prefect || pip3 install --break-system-packages prefect)
+
+# --- Full-only plugins and libraries ---
+# chdb extension + libchdb (parked by the assembler, see there).
+COPY --from=builder /opt/chdb/ /usr/lib/
+COPY --from=assembler /opt/full-extensions/chdb.trex /usr/lib/trexsql/extensions/
+RUN ldconfig
+# claw (Discord facilitator driving the devx coding agent) and d2esupport
+# (Slack support triage forwarding to claw): no build step, dormant unless
+# their DISCORD_*/CLAW_* and SLACK_*/D2ESUPPORT_* env is set.
+COPY plugins/claw/ ./plugins-dev/claw/
+COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
+# Studio (needs the trex-studio sidecar) and pg-meta, its /trex/pg/v1 backend.
+# Only studio's manifest, functions/, build/ and build_static/ are runtime
+# files; its supabase-studio submodule source (~790MB) must not be copied.
+COPY plugins/studio/package.json plugins/studio/deno.json ./plugins-dev/studio/
+COPY plugins/studio/functions/ ./plugins-dev/studio/functions/
+COPY plugins/studio/build/ ./plugins-dev/studio/build/
+COPY --from=studio-builder /build/build_static/ ./plugins-dev/studio/build_static/
+COPY plugins/pg-meta/ ./plugins-dev/pg-meta/
+COPY --from=pg-meta-builder /build/dist/ ./plugins-dev/pg-meta/postgres-meta/dist/
+COPY --from=pg-meta-builder /build/node_modules/ ./plugins-dev/pg-meta/postgres-meta/node_modules/
+# aithon (FHIR analytics UI + its functions/functions-mri workers): whole
+# plugin dir + the freshly-built dist overlaid from the builder stage. The
+# plugin scanner picks up its trex.ui.routes/functions from package.json, and
+# its trex.ui.nav puts the /aithon entry in the web shell's top nav — so the
+# UI is reachable out of the box, with no per-deployment TREX_WEB_NAV_EXTRA.
+COPY plugins/aithon/ ./plugins-dev/aithon/
+COPY --from=aithon-builder /build/dist/ ./plugins-dev/aithon/dist/
+# Node libraries the Claude Code skills require (playwright is global above).
+RUN npm install -g pptxgenjs sharp
 
 # --- Gated devx payload ---
 # Outside the default PLUGINS_DEV_PATH / EXTENSION_DIR scan paths; only

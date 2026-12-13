@@ -9,9 +9,10 @@ export interface NavExtra {
 
 interface WebConfig {
   navExtra: NavExtra[];
+  studio: boolean;
 }
 
-const DEFAULT_CONFIG: WebConfig = { navExtra: [] };
+const DEFAULT_CONFIG: WebConfig = { navExtra: [], studio: false };
 
 export const WebConfigContext = createContext<WebConfig>(DEFAULT_CONFIG);
 
@@ -40,7 +41,7 @@ export function useFetchedWebConfig(): { config: WebConfig; loaded: boolean } {
                 typeof (it as NavExtra).plugin === "string",
             )
           : [];
-        setState({ config: { navExtra }, loaded: true });
+        setState({ config: { navExtra, studio: c?.studio === true }, loaded: true });
       })
       .catch(() => {
         if (cancelled) return;

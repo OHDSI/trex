@@ -166,7 +166,8 @@ app.get(`${BASE_PATH}/api/web-config`, apiLimiter, (_req, res) => {
     }
   }
   const navExtra = mergeNav(collectNavEntries(Plugins.activeRegistry), envExtra);
-  res.json({ navExtra });
+  // The lean image ships without the studio plugin; hide its nav link there.
+  res.json({ navExtra, studio: Boolean(fnmap["@trex/studio/functions"]) });
 });
 
 // Federation relying-party endpoints (/auth/v1/authorize, /auth/v1/callback).
