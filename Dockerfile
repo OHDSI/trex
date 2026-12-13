@@ -312,14 +312,6 @@ COPY plugins/notebook/ ./plugins-dev/notebook/
 COPY --from=notebook-builder /build/dist/ ./plugins-dev/notebook/dist/
 COPY plugins/docs/ ./plugins-dev/docs/
 COPY --from=docs-builder /build/build/ ./plugins-dev/docs/build/
-# Studio at runtime is a proxy function + the static export: only the plugin
-# manifest, functions/, the /studio-fallback page, and build_static/ are used
-# (matches the npm `files` whitelist). The supabase-studio submodule source
-# (~790MB) is build-input only and must NOT be copied here.
-COPY plugins/studio/package.json plugins/studio/deno.json ./plugins-dev/studio/
-COPY plugins/studio/functions/ ./plugins-dev/studio/functions/
-COPY plugins/studio/build/ ./plugins-dev/studio/build/
-COPY --from=studio-builder /build/build_static/ ./plugins-dev/studio/build_static/
 COPY plugins/storage/ ./plugins-dev/storage/
 COPY --from=storage-builder /build/dist/ ./plugins-dev/storage/supabase-storage/dist/
 COPY --from=storage-builder /build/node_modules/ ./plugins-dev/storage/supabase-storage/node_modules/
@@ -329,19 +321,9 @@ COPY plugins/postgrest/ ./plugins-dev/postgrest/
 # node_modules, so bare/byonm resolution is not an option) into the node
 # user's DENO_DIR so the first REST request needs no registry access.
 RUN DENO_DIR=/home/node/.cache/deno deno cache --config plugins-dev/postgrest/functions/deno.json plugins-dev/postgrest/functions/index.ts
-COPY plugins/pg-meta/ ./plugins-dev/pg-meta/
-COPY --from=pg-meta-builder /build/dist/ ./plugins-dev/pg-meta/postgres-meta/dist/
-COPY --from=pg-meta-builder /build/node_modules/ ./plugins-dev/pg-meta/postgres-meta/node_modules/
 # concept-mapping agent plugin (OMOP concept mapping): same pattern, no build
 # step. Needs a model and an OMOP vocabulary schema at runtime (see its README).
 COPY plugins/concept-mapping/ ./plugins-dev/concept-mapping/
-# aithon (FHIR analytics UI + its functions/functions-mri workers): whole
-# plugin dir + the freshly-built dist overlaid from the builder stage. The
-# plugin scanner picks up its trex.ui.routes/functions from package.json, and
-# its trex.ui.nav puts the /aithon entry in the web shell's top nav — so the
-# UI is reachable out of the box, with no per-deployment TREX_WEB_NAV_EXTRA.
-COPY plugins/aithon/ ./plugins-dev/aithon/
-COPY --from=aithon-builder /build/dist/ ./plugins-dev/aithon/dist/
 
 # Entrypoint + derivation CLI scripts live under /usr/src so the final stage
 # imports them with the same COPY as the rest of the tree.
@@ -590,6 +572,23 @@ RUN ldconfig
 # their DISCORD_*/CLAW_* and SLACK_*/D2ESUPPORT_* env is set.
 COPY plugins/claw/ ./plugins-dev/claw/
 COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
+# Studio (needs the trex-studio sidecar) and pg-meta, its /trex/pg/v1 backend.
+# Only studio's manifest, functions/, build/ and build_static/ are runtime
+# files; its supabase-studio submodule source (~790MB) must not be copied.
+COPY plugins/studio/package.json plugins/studio/deno.json ./plugins-dev/studio/
+COPY plugins/studio/functions/ ./plugins-dev/studio/functions/
+COPY plugins/studio/build/ ./plugins-dev/studio/build/
+COPY --from=studio-builder /build/build_static/ ./plugins-dev/studio/build_static/
+COPY plugins/pg-meta/ ./plugins-dev/pg-meta/
+COPY --from=pg-meta-builder /build/dist/ ./plugins-dev/pg-meta/postgres-meta/dist/
+COPY --from=pg-meta-builder /build/node_modules/ ./plugins-dev/pg-meta/postgres-meta/node_modules/
+# aithon (FHIR analytics UI + its functions/functions-mri workers): whole
+# plugin dir + the freshly-built dist overlaid from the builder stage. The
+# plugin scanner picks up its trex.ui.routes/functions from package.json, and
+# its trex.ui.nav puts the /aithon entry in the web shell's top nav — so the
+# UI is reachable out of the box, with no per-deployment TREX_WEB_NAV_EXTRA.
+COPY plugins/aithon/ ./plugins-dev/aithon/
+COPY --from=aithon-builder /build/dist/ ./plugins-dev/aithon/dist/
 # Node libraries the Claude Code skills require (playwright is global above).
 RUN npm install -g pptxgenjs sharp
 

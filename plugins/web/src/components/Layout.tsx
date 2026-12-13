@@ -7,7 +7,7 @@ import { useWebConfig } from "@/lib/web-config";
 
 export function Layout() {
   const { data: session, isPending } = useSession();
-  const { navExtra } = useWebConfig();
+  const { navExtra, studio } = useWebConfig();
 
   if (isPending) {
     return (
@@ -61,7 +61,7 @@ export function Layout() {
                }>
               Docs
             </NavLink>
-            {session.user.role === "admin" && (
+            {studio && session.user.role === "admin" && (
               <NavLink to="/studio"
                  className={({ isActive }) =>
                    `text-sm transition-colors duration-[120ms] ${isActive ? "text-foreground font-medium" : "text-muted-foreground hover:text-foreground"}`
