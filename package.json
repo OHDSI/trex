@@ -20,10 +20,7 @@
     "@trex/studio": "file:plugins/studio",
     "@trex/tpm": "latest",
     "@trex/transform": "latest",
-    "@trex/web": "latest",
-    "playwright": "^1.59.1",
-    "pptxgenjs": "^4.0.1",
-    "sharp": "^0.35.0"
+    "@trex/web": "latest"
   },
   "overrides": {
     "serialize-javascript": "^7.0.5",

@@ -152,7 +152,6 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -
 # exactly as it did when bundling ran in the runtime stage.
 COPY --from=builder /usr/src/trexsql/target/release/trex /usr/bin/
 COPY --from=builder /opt/trexsql/libtrexsql.so /usr/lib/
-COPY --from=builder /opt/chdb/ /usr/lib/
 COPY --from=builder /usr/src/trexsql/target/release/libtrexsql_engine.so /usr/lib/
 RUN ldconfig
 
@@ -246,6 +245,12 @@ RUN for src in /usr/lib/trexsql/extensions/*.trex /usr/lib/trexsql/extensions/*.
       find /usr/src/node_modules/@trex -name "$base" -type f -exec ln -sf "$src" {} \; ; \
     done
 
+# chdb (and its ~700MB libchdb.so) ships in the full image only: park its
+# extension here so prod never loads it; the full stage adds both back.
+RUN mkdir -p /opt/full-extensions && \
+    mv /usr/lib/trexsql/extensions/chdb.trex /opt/full-extensions/ && \
+    rm -rf /usr/src/node_modules/@trex/chdb
+
 # Create plugins directory and symlink @trex npm packages for plugin scanner
 RUN mkdir -p ./plugins && \
     ln -sf $(pwd)/node_modules/@trex ./plugins/@trex
@@ -327,14 +332,6 @@ RUN DENO_DIR=/home/node/.cache/deno deno cache --config plugins-dev/postgrest/fu
 COPY plugins/pg-meta/ ./plugins-dev/pg-meta/
 COPY --from=pg-meta-builder /build/dist/ ./plugins-dev/pg-meta/postgres-meta/dist/
 COPY --from=pg-meta-builder /build/node_modules/ ./plugins-dev/pg-meta/postgres-meta/node_modules/
-# claw agent plugin (Discord facilitator driving the Code agent): loaded from
-# plugins-dev like storage/postgrest — not published to npm, no build step.
-# Dormant unless its DISCORD_*/CLAW_* env is configured at runtime.
-COPY plugins/claw/ ./plugins-dev/claw/
-# d2esupport agent plugin (Slack support triage forwarding to claw): same
-# pattern as claw — no build step, dormant unless its SLACK_*/D2ESUPPORT_*
-# env is configured at runtime.
-COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
 # concept-mapping agent plugin (OMOP concept mapping): same pattern, no build
 # step. Needs a model and an OMOP vocabulary schema at runtime (see its README).
 COPY plugins/concept-mapping/ ./plugins-dev/concept-mapping/
@@ -383,7 +380,6 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -
 # (e.g. libwebapi-native.so, dlopen'd by the webapi.trex shim).
 COPY --from=builder /usr/src/trexsql/target/release/trex /usr/bin/
 COPY --from=builder /opt/trexsql/libtrexsql.so /usr/lib/
-COPY --from=builder /opt/chdb/ /usr/lib/
 COPY --from=builder /usr/src/trexsql/target/release/libtrexsql_engine.so /usr/lib/
 COPY --from=assembler /opt/ci-libs/ /usr/lib/
 COPY --from=assembler /usr/lib/trexsql/ /usr/lib/trexsql/
@@ -557,7 +553,7 @@ RUN if [ "${INSTALL_SHINYLIVE}" = "true" ]; then \
 
 # Playwright + headless Chromium for QA / design-review tools
 ENV PLAYWRIGHT_BROWSERS_PATH=/usr/lib/playwright-browsers
-ENV NODE_PATH=/usr/lib/node_modules
+ENV NODE_PATH=/usr/local/lib/node_modules
 RUN npm install -g playwright@latest && \
     npx playwright install --with-deps chromium && \
     rm -rf /tmp/* /root/.cache/ms-playwright-*
@@ -583,6 +579,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 RUN pipx install uv && \
     (uv tool install prefect || pip3 install --break-system-packages prefect)
+
+# --- Full-only plugins and libraries ---
+# chdb extension + libchdb (parked by the assembler, see there).
+COPY --from=builder /opt/chdb/ /usr/lib/
+COPY --from=assembler /opt/full-extensions/chdb.trex /usr/lib/trexsql/extensions/
+RUN ldconfig
+# claw (Discord facilitator driving the devx coding agent) and d2esupport
+# (Slack support triage forwarding to claw): no build step, dormant unless
+# their DISCORD_*/CLAW_* and SLACK_*/D2ESUPPORT_* env is set.
+COPY plugins/claw/ ./plugins-dev/claw/
+COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
+# Node libraries the Claude Code skills require (playwright is global above).
+RUN npm install -g pptxgenjs sharp
 
 # --- Gated devx payload ---
 # Outside the default PLUGINS_DEV_PATH / EXTENSION_DIR scan paths; only

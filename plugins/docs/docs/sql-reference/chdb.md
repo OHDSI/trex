@@ -12,6 +12,9 @@ against a ClickHouse-format catalog and surfaces results back as Trex tables
 analytics function library) into Trex queries without standing up a separate
 ClickHouse server.
 
+`chdb` ships in the full image (`ghcr.io/ohdsi/trexsql:latest`) only; the lean
+`:prod` image leaves it and its ~700MB `libchdb.so` out.
+
 ## When to use it
 
 - You have ClickHouse skills / queries / SQL snippets and want to keep them
