@@ -97,7 +97,7 @@ Deno.test("buildAgentWorkerConfig stages a self-contained servicePath (packaged-
   const toyPlugin = new URL("../agents/testdata/toy-agent", import.meta.url).pathname;
   const cfg = await buildAgentWorkerConfig(toyPlugin, { name: "toy", dir: "agent" }, "@trex/toy-agent");
   // Staged runtime: entrypoint chain and the eve shim the import map targets.
-  for (const f of ["index.ts", "agents/service/index.ts", "agents/loader.ts", "agents/eve-shim/mod.ts"]) {
+  for (const f of ["index.ts", "agents/service/index.ts", "agents/loader.ts", "agents/eve-shim/mod.ts", "agents/eve-protocol/execution/v26-history.js"]) {
     const st = await Deno.stat(`${cfg.servicePath}/${f}`);
     assert(st.isFile, `expected staged file ${f}`);
   }

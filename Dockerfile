@@ -262,8 +262,29 @@ COPY core/ ./core/
 # Pre-bundle the core Deno workers into eszips so cold starts skip TS transpile.
 # Runs in-image via trexas; needs network for remote imports. Loaded through
 # main_service_path/event_worker_path in docker-compose.yml.
+# core/ is a Deno workspace and the bundler embeds every member's node_modules,
+# so move the server's aside while bundling the event worker (it only needs pg).
 RUN trex bundle ./core/server/index.ts ./core/server/index.eszip \
- && trex bundle ./core/event/index.ts  ./core/event/index.eszip
+ && mv ./core/server/node_modules /tmp/server-node_modules \
+ && trex bundle ./core/event/index.ts ./core/event/index.eszip \
+ && mv /tmp/server-node_modules ./core/server/node_modules
+
+# The eszips embed core's source and node_modules, so keep only what is read
+# from disk at runtime: the eszips, SQL migrations, the files staged into
+# agent and memory workers, and auth/keys.ts for scripts/derive-secrets.ts.
+RUN set -eu; cd /usr/src/core; mkdir /tmp/core; \
+    for p in schema server/index.eszip event/index.eszip \
+             server/realtime/migrations server/agents/migrations \
+             server/agents/service server/agents/eve-shim server/agents/eve-protocol \
+             server/agents/channels server/agents/connections \
+             server/agents/loader.ts server/auth/keys.ts server/auth/dek.ts \
+             server/memory/gbrain-worker/handler.ts \
+             server/memory/gbrain-worker/self-import.ts \
+             server/memory/gbrain-worker/deno.json; do \
+      mkdir -p "/tmp/core/$(dirname "$p")"; cp -a "$p" "/tmp/core/$p"; \
+    done; \
+    find /tmp/core \( -name '*.test.ts' -o -name '*_test.ts' \) -delete; \
+    cd /usr/src && rm -rf core && mv /tmp/core core
 
 # Vendored gbrain for the `memory` plugin type: the memory worker stages
 # vendor/gbrain/src/ plus the sibling package.json from disk at mount time

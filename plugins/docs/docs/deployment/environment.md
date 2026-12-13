@@ -188,8 +188,8 @@ runs only `trexas` (the HTTP server) and `pgwire`:
           "config": {
             "host": "0.0.0.0",
             "port": 8001,
-            "main_service_path": "/usr/src/core/server",
-            "event_worker_path": "/usr/src/core/event",
+            "main_service_path": "/usr/src/core/server/index.eszip",
+            "event_worker_path": "/usr/src/core/event/index.eszip",
             "tls_port": 8000,
             "tls_cert_path": "/usr/src/server.crt",
             "tls_key_path": "/usr/src/server.key"

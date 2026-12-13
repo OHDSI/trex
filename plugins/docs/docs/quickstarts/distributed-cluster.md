@@ -73,7 +73,7 @@ services:
           "node-1":{
             "gossip_addr":"0.0.0.0:4200",
             "extensions":[
-              {"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server","event_worker_path":"/usr/src/core/event"}},
+              {"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server/index.eszip","event_worker_path":"/usr/src/core/event/index.eszip"}},
               {"name":"pgwire","config":{"host":"0.0.0.0","port":5432}},
               {"name":"flight","config":{"host":"0.0.0.0","port":8815}}
             ]
@@ -82,7 +82,7 @@ services:
             "gossip_addr":"0.0.0.0:4200",
             "seeds":["node-1:4200"],
             "extensions":[
-              {"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server","event_worker_path":"/usr/src/core/event"}},
+              {"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server/index.eszip","event_worker_path":"/usr/src/core/event/index.eszip"}},
               {"name":"pgwire","config":{"host":"0.0.0.0","port":5432}},
               {"name":"flight","config":{"host":"0.0.0.0","port":8815}}
             ]

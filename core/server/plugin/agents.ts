@@ -158,8 +158,9 @@ export async function buildAgentWorkerConfig(
   const runtimeSrc = await resolveAgentsRuntimeDir();
   // channels/connections must ride along: adapters resolve relative modules
   // (channels/types.ts etc.) inside the servicePath — first live claw boot
-  // failed module resolution without them.
-  for (const sub of ["service", "eve-shim", "channels", "connections"]) {
+  // failed module resolution without them. service/stream-v27.ts imports
+  // ../eve-protocol.
+  for (const sub of ["service", "eve-shim", "eve-protocol", "channels", "connections"]) {
     await copyDirRecursive(`${runtimeSrc}${sub}`, `${tmp}/agents/${sub}`);
   }
   await Deno.copyFile(`${runtimeSrc}loader.ts`, `${tmp}/agents/loader.ts`);
