@@ -7,6 +7,16 @@ export const REGISTERED_FLOWS: Array<{
   tags: string[];
 }> = [];
 
+// Prefect work queue a flow's deployment is scheduled on: a flow's own
+// workQueue, else its plugin's trex.flow.workQueue, else the pool's default
+// queue. Workers poll only their queues, so this picks the worker image.
+export function flowWorkQueue(
+  plugin: { workQueue?: string },
+  flow: { workQueue?: string },
+): string {
+  return flow.workQueue || plugin.workQueue || "default";
+}
+
 async function fetchWithRetry(
   url: string,
   options: RequestInit,
@@ -202,7 +212,7 @@ export async function addPlugin(value: any) {
         name: f.name,
         flow_id: jres.id,
         work_pool_name: poolName,
-        work_queue_name: "default",
+        work_queue_name: flowWorkQueue(value, f),
         entrypoint: f.entrypoint,
         enforce_parameter_schema: false,
         job_variables: {
