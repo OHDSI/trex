@@ -1967,8 +1967,9 @@ jobs:
         run: |
           # The pulled d2e-trex image's baked index.eszip is the OLD core. Rebundle
           # THIS branch's core/server + core/event using the image's own `trex`
-          # binary + core node_modules, so the e2e exercises our actual main
-          # (d2eAuthn, routing, …) rather than the image's stale core.
+          # binary, so the e2e exercises our actual main (d2eAuthn, routing, …)
+          # rather than the image's stale core. The image ships core as eszips
+          # only, so the npm install below fetches core's node_modules.
           IMG="${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}d2e-trex:${DOCKER_TAG_NAME:-develop}"
           docker pull "$IMG"
           docker run --rm \
@@ -1976,7 +1977,7 @@ jobs:
             -v "$PWD/d2e/.ci-overlay:/out" \
             --entrypoint bash "$IMG" -c '
               set -eu
-              # Overlay our source onto the image core (keeping its node_modules), then rebundle.
+              # Overlay our source onto the image core, then rebundle.
               cp -a /newcore/server/. /usr/src/core/server/
               cp -a /newcore/event/.  /usr/src/core/event/
               cd /usr/src
@@ -1988,7 +1989,7 @@ jobs:
               # NOTE: this whole block is a single-quoted argument to bash -c, so it
               # must contain no apostrophe at all. One closes the quote early and the
               # rest of the script silently runs on the runner instead of in here.
-              # Same command the image builds these directories with (Dockerfile:317).
+              # Same command the image builds these directories with (see the Dockerfile).
               (cd core/server && npm install --omit=dev --no-audit --no-fund)
               (cd core/event  && npm install --omit=dev --no-audit --no-fund)
               trex bundle ./core/server/index.ts ./core/server/index.eszip
