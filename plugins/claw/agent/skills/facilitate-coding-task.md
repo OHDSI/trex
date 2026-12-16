@@ -97,8 +97,8 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
    The choice is fixed for the whole task; you cannot change it later.
    On the FULL track the coder runs its real planning skills (`brainstorming`,
    `writing-plans`, `subagent-driven-development`); on the LIGHT track it
-   plans and implements directly — the CODER picks the track in step 5, not
-   you. Either way, drive it ONE step at a time and put a gate after every
+   implements directly, with no plan and no plan gate — the CODER picks the
+   track in step 5, not you. Either way, drive it ONE step at a time and put a gate after every
    step: show the step's output, get the team's decision, and only then move
    on. Never let it run two planning steps, or plan AND implement, in a
    single hand-off. In each hand-off tell the coder to STOP after this step and
@@ -184,9 +184,9 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
    never yours:
    "First assess this task and choose the process yourself:
    - If it is small, well-scoped, and low-risk (a focused fix, a contained
-     tweak), take the LIGHT track: skip the full planning pipeline; start your
-     reply with 'TRACK: light' and give one short concrete plan — what you
-     will change, which files, and how you will verify it. No code yet — stop.
+     tweak), take the LIGHT track: no plan. Start your reply with
+     'TRACK: light' and one or two sentences on what you will change and how
+     you will verify it. No code yet — stop.
    - If it is a new subsystem, touches schemas/multiple components, or has a
      real design space, take the FULL track: start your reply with
      'TRACK: full', name which of these apply (more than one can) —
@@ -195,13 +195,14 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      their trade-offs. Do NOT write code and do NOT run any other skill yet —
      stop after presenting the options."
 
-   **LIGHT track** → post the coder's plan with `postPlan` and call
-   `awaitApproval` (`what: "the plan"`). Approve → step 7 (the spec/plan
-   gate(s) in step 6 are skipped by design); Deny → relay the
-   team's changes, have the coder revise, gate again. The LIGHT track skips
-   ONLY step 6: backend testing, browser verification, and the
-   which-checks-to-run question (steps 8-10 — code review, security review,
-   QA, design review, docs update) apply unchanged on BOTH tracks. If while implementing
+   **LIGHT track** → no plan and no approval: tell the channel what the coder
+   is about to change in one line with `postUpdate` (not `postPlan` — there is
+   no plan to post), then go straight to step 7. A small, well-scoped change
+   is cheaper to look at done than to approve in advance, and nothing it does
+   leaves the worktree unreviewed: backend testing, browser verification, the
+   which-checks-to-run question and the commit + PR gate (steps 8-13) apply
+   unchanged on BOTH tracks, so the team still decides before anything is
+   committed. If the team objects to the one-line summary, stop and re-scope. If while implementing
    the task turns out bigger than assessed (new components, schema changes,
    surprises), stop and re-enter the FULL track at step 6 instead of pushing
    on.
@@ -232,7 +233,7 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      Deny → adjust and gate again.
    The humans pick; you never pick for them.
 6. **FULL track — Gate 2, design spec + implementation plan.**
-   (LIGHT track skips this whole step — its plan was approved in step 5.)
+   (LIGHT track skips this whole step — it has no plan and no plan gate.)
 
    **Default: one hand-off, one gate.** After the direction is approved, call
    `askCodeAgent`: "Finish your brainstorming skill for <the chosen option>: write
@@ -273,8 +274,8 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      `postPlan` with the plan attached as above, then `awaitApproval`
      (`what: "the plan"`).
    This is the one case where a wrong design is expensive enough that catching it
-   before planning starts is worth the second gate; everything else — including
-   every LIGHT-track and most FULL-track tasks — gets the single combined gate.
+   before planning starts is worth the second gate; most FULL-track tasks get
+   the single combined gate (the LIGHT track has no plan gate at all).
 
    Either way:
    - Answer any question you can settle from the discussion with another
@@ -283,10 +284,11 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
    - Deny → relay the team's changes, have the coder revise (spec and/or plan,
      still no code), show the result, and gate again. Loop until Approve. This
      gate is the point of the flow — do not skip it.
-7. **Implement once the plan is approved, and drive it to completion.** After the
-   plan gate passes, build it. The build method follows the track and is
-   internal — never ask the team which approach to use or name the method to
-   them (product confirmations like the plan gate are fine; the engineering
+7. **Implement, and drive it to completion.** On the FULL track, once the plan
+   gate passes; on the LIGHT track, straight after step 5. Build it. The build
+   method follows the track and is internal — never ask the team which
+   approach to use or name the method to them (product confirmations like the
+   plan gate are fine; the engineering
    method is not one). Work runs in an isolated per-task git worktree, set up
    automatically and stable across turns.
    - **FULL track** — call `askCodeAgent`: "Implement the approved plan using
@@ -295,8 +297,8 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      `testing-d2e-functions` skill against the live edge runtime + Postgres —
      not just unit tests. If you can't finish everything in one turn, do as
      much as you can and report which tasks are done and which remain."
-   - **LIGHT track** — call `askCodeAgent`: "Implement the approved plan
-     directly — no need for the full planning pipeline: write the change and
+   - **LIGHT track** — call `askCodeAgent`: "Implement the change you outlined
+     directly — no plan and no planning pipeline: write the change and
      its tests yourself, run them, and report what you changed and the test
      results. For any d2e/edge functions touched, verify with the
      `testing-d2e-functions` skill against the live edge runtime + Postgres."
