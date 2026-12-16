@@ -31,6 +31,8 @@ export interface ApprovalPolicyInput {
   // approver it does not have gets a turn that parks and denies on timeout.
   approverReachable?: boolean;
   escalate: EscalateList;
+  // The tool is itself a question for a person (ToolDef needsApproval "human").
+  humanOnly?: boolean;
 }
 
 // The `!Tool` entries name DEVX TOOLS. An external engine (the claude-code
@@ -140,6 +142,17 @@ export function matchEscalate(
 }
 
 export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
+  // First, ahead of unattended/consent: a tool whose whole job is to ask a
+  // person must never be answered by the policy. #286 made channel sessions
+  // read as unattended and an unattended session's fallback is "allow", so
+  // claw's awaitApproval — a needsApproval tool on no escalate list — ran its
+  // execute() unasked and returned {approved:true}: every design and plan
+  // "approval" since 2026-08-29 approved itself. A sticky grant cannot stand in
+  // for this either; each question is new.
+  if (input.humanOnly) {
+    const approver = input.approverReachable === true || input.channelBound;
+    return approver ? { outcome: "gate" } : { outcome: "deny", reason: "no-approver" };
+  }
   if (input.consent === "never") return { outcome: "deny", reason: "consent-never" };
   const tier = matchEscalate(input.escalate, input.toolName, input.scopeKey);
   // Both tiers sit above the sticky grant, so neither can be bought off with

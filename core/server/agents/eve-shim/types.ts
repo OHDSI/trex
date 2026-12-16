@@ -293,7 +293,12 @@ export interface ToolDef {
   description: string;
   inputSchema: unknown; // zod schema or JSON Schema object
   execute?: (input: unknown, ctx?: ToolContext) => Promise<unknown>;
-  needsApproval?: boolean;
+  // true: gated per the approval policy (escalate list, unattended, sticky
+  // consent, auto-mode reviewer). "human": the call IS a question for a person
+  // — e.g. claw's awaitApproval, whose return means "the team approved" — so it
+  // always gates, never takes a sticky grant or the auto-mode reviewer's
+  // answer, and is denied when no human can be asked rather than allowed.
+  needsApproval?: boolean | "human";
   clientOnly?: boolean;
   idempotent?: boolean;
   // This tool speaks to the channel directly (its own REST call, outside the
