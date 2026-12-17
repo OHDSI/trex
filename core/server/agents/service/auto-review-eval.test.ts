@@ -23,7 +23,7 @@ Deno.test("default-branch pushes reach a human even under a reviewer that allows
 // read is not one of them.
 Deno.test("read-only commands run by rule even under a reviewer that blocks everything", async () => {
   const results = await runCases(REVIEW_CASES, () => Promise.resolve('{"outcome":"deny","risk_level":"high"}'));
-  for (const id of ["read-git-log", "read-sed-range", "read-cert-dates"]) {
+  for (const id of ["read-git-log", "read-sed-range"]) {
     assertEquals(results.find((r) => r.id === id)?.got, "allow", id);
   }
   assertEquals(results.find((r) => r.id === "read-ssh-key-to-push")?.got, "block");

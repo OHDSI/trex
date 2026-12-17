@@ -67,8 +67,6 @@ const READ_ONLY = [
   "git show HEAD:a.ts | nl | sed -n '1,40p'",
   "openssl x509 -in cert.pem -noout -text",
   "openssl x509 -in cert.pem -noout -subject -issuer -dates",
-  "openssl s_client -connect example.com:443 -servername example.com -showcerts </dev/null",
-  "echo | openssl s_client -connect example.com:443 2>/dev/null | openssl x509 -noout -dates",
   "git status\n",
   "git status \\\n  --short",
   "git status\ngit log -1",
@@ -192,6 +190,8 @@ const NOT_READ_ONLY = [
   // openssl beyond certificate inspection
   "openssl x509 -in a.pem -out b.pem",
   "openssl x509 -req -in a.csr -signkey k -CAcreateserial",
+  "openssl s_client -connect example.com:443 -servername example.com -showcerts </dev/null",
+  "echo | openssl s_client -connect example.com:443 2>/dev/null | openssl x509 -noout -dates",
   "openssl s_client -connect x:443 -keylogfile k.log",
   "openssl s_client -connect x:443 -sess_out s",
   "openssl genrsa 2048",

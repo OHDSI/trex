@@ -500,10 +500,6 @@ const OPENSSL_OPTIONS: Record<string, { flags: Set<string>; valued: Set<string> 
     ]),
     valued: new Set(["-in", "-inform", "-nameopt", "-certopt", "-ext", "-checkend"]),
   },
-  s_client: {
-    flags: new Set(["-showcerts", "-brief", "-verify_return_error", "-tls1_2", "-tls1_3", "-status"]),
-    valued: new Set(["-connect", "-servername", "-CAfile", "-CApath", "-verify", "-alpn", "-starttls"]),
-  },
 };
 
 function opensslReadOnly(args: string[]): boolean {
@@ -517,15 +513,7 @@ function opensslReadOnly(args: string[]): boolean {
   return true;
 }
 
-// `s_client` sends its stdin to the server. Fed by anything but nothing at
-// all (`echo |`, `echo -n |`, `true |`) it could carry a file off the box.
-function feedsNothing(prev: SimpleCommand): boolean {
-  const [name, ...args] = prev.words;
-  return prev.redirections.length === 0 &&
-    ((name === "echo" && args.every((a) => a === "-n")) || (name === "true" && args.length === 0));
-}
-
-function commandReadOnly(cmd: SimpleCommand, prev: SimpleCommand | undefined): boolean {
+function commandReadOnly(cmd: SimpleCommand): boolean {
   const [name, ...args] = cmd.words;
   if (name === undefined) return false;
   for (const r of cmd.redirections) {
@@ -549,9 +537,9 @@ function commandReadOnly(cmd: SimpleCommand, prev: SimpleCommand | undefined): b
     case "git":
       return gitReadOnly(args);
     case "openssl":
-      if (!opensslReadOnly(args)) return false;
-      if (args[0] === "s_client" && prev !== undefined && !feedsNothing(prev)) return false;
-      return true;
+      // x509 only: inspecting a local certificate. s_client opens a network
+      // connection to any host, so it stays with the reviewer.
+      return opensslReadOnly(args);
     default:
       return false;
   }
@@ -569,7 +557,7 @@ export function isReadOnlyCommand(command: string): boolean {
     for (let k = 0; k < pipeline.length; k++) {
       const cmd = pipeline[k];
       if (cmd.words.some(sensitive) || cmd.redirections.some((r) => sensitive(r.target))) return false;
-      if (!commandReadOnly(cmd, pipeline[k - 1])) return false;
+      if (!commandReadOnly(cmd)) return false;
     }
   }
   return true;
