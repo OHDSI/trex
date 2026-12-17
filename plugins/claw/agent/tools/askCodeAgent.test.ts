@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import askCodeAgentTool, { askCore, providerFromSettings, routeCodeTurn, type CodeTurnOutcome, type TransportDeps } from "./askCodeAgent.ts";
 import type { CodeTurnArgs } from "../lib/code-stream.ts";
-import type { TokioClient } from "../lib/code-session.ts";
+import { CODE_BASE, codeProgressOf, type TokioClient } from "../lib/code-session.ts";
 import type { MirrorDeps } from "../lib/chat-mirror.ts";
 
 function fakeSql() {
@@ -20,6 +20,7 @@ function fakeSql() {
     }
     store.set(String(params[0]), {
       session_id: params[0], code_session_id: params[1], event_cursor: params[2], app_id: params[3] ?? null,
+      code_turn_id: params[4] ?? null,
     });
     return Promise.resolve({ rows: [] });
   };
@@ -472,6 +473,7 @@ function fakeSqlMerging() {
         code_session_id: params[1],
         event_cursor: params[2],
         app_id: params[3] ?? null,
+        code_turn_id: params[4] ?? null,
       });
     }
     return Promise.resolve({ rows: [] });
@@ -783,4 +785,115 @@ Deno.test("askCore sends no review cursor in ask mode", async () => {
   const turn = stubTurn();
   await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
   assertEquals(turn.seen[0].autoReviewSince, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// A failed coder turn must not leave the stored cursor behind: the next
+// hand-off would replay the failed turn, its end included, and (without a
+// turn id to filter by) take that end for its own reply.
+
+
+function ndjsonResponse(...events: unknown[]): Response {
+  return new Response(events.map((e) => JSON.stringify(e)).join("\n") + "\n", {
+    headers: { "content-type": "application/x-ndjson" },
+  });
+}
+
+// A scripted coder: each continue answers `turnId`, each stream GET is checked
+// against the cursor it should start from and answers the given events.
+function scriptedCoder(script: Array<{ turnId?: string; expectStartIndex: number; events: unknown[] }>) {
+  const urls: string[] = [];
+  let step = 0;
+  const client: TokioClient = {
+    req(url) {
+      urls.push(url);
+      if (url.includes("/pending-approval")) {
+        return Promise.resolve(new Response(JSON.stringify({ pending: null })));
+      }
+      const s = script[step];
+      return Promise.resolve(new Response(
+        JSON.stringify({ accepted: true, sessionId: "code-1", ...(s.turnId ? { turnId: s.turnId } : {}) }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      ));
+    },
+    stream(url) {
+      urls.push(url);
+      const s = script[step++];
+      assertStringIncludes(url, `stream?startIndex=${s.expectStartIndex}&`);
+      return Promise.resolve(ndjsonResponse(...s.events));
+    },
+  };
+  return { client, urls };
+}
+
+// askCore's real eve routing, minus the provider write and the devx mirror.
+function eveVia(client: TokioClient, sql: ReturnType<typeof fakeSql>) {
+  return async (args: CodeTurnArgs): Promise<CodeTurnOutcome> => {
+    const cursor = Number(sql.store.get("s1")?.event_cursor ?? 0);
+    const out = await routeCodeTurn(args, cursor, { ensureProvider: () => Promise.resolve(), getClient: () => client });
+    return { ...out, transport: undefined };
+  };
+}
+
+Deno.test("a failed turn stores the cursor it reached, so the next ask does not replay it", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null });
+  const coder = scriptedCoder([
+    {
+      turnId: "turn-1",
+      expectStartIndex: 4,
+      events: [
+        { type: "actions.requested", data: { turnId: "turn-1", actions: [] } },
+        { type: "action.result", data: { turnId: "turn-1" } },
+        { type: "message.completed", data: { turnId: "turn-1", message: "half done" } },
+        { type: "turn.failed", data: { turnId: "turn-1", message: "model overloaded" } },
+      ],
+    },
+    // An older server: no turn id, so only the cursor protects this read.
+    {
+      expectStartIndex: 8,
+      events: [
+        { type: "message.completed", data: { turnId: "turn-2", message: "second reply" } },
+        { type: "turn.completed", data: { turnId: "turn-2" } },
+      ],
+    },
+  ]);
+
+  // The failure reads exactly as before.
+  await assertRejects(
+    () => askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "first" }, eveVia(coder.client, sql)),
+    Error,
+    "code turn failed: model overloaded",
+  );
+  assertEquals(Number(sql.store.get("s1").event_cursor), 8);
+  assertEquals(sql.store.get("s1").code_turn_id, "turn-1");
+  assertEquals(sql.store.get("s1").code_session_id, "code-1");
+
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "second" }, eveVia(coder.client, sql));
+  assertEquals(out.reply, "second reply");
+  assertEquals(Number(sql.store.get("s1").event_cursor), 10);
+  assertEquals(sql.store.get("s1").code_turn_id, null);
+  assertEquals(coder.urls.filter((u) => u.includes("/stream")).length, 2);
+  assert(coder.urls.every((u) => !u.includes("/stream") || u.startsWith(`${CODE_BASE}/eve/v1/session/code-1/stream`)));
+});
+
+Deno.test("askCore stores the coder turn id it followed with the cursor", async () => {
+  const sql = fakeSql();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, stubEveTurn({
+    replyText: "done",
+    nextCursor: 3,
+    reason: "input-requested",
+    pending: [],
+    turnId: "turn-7",
+  }).fn);
+  assertEquals(sql.store.get("s1").code_turn_id, "turn-7");
+});
+
+Deno.test("a failure that carries no stream position leaves the stored row alone", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null, code_turn_id: "turn-0" });
+  const failing = () => Promise.reject(new Error("legacy transport down"));
+  await assertRejects(() => askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, failing), Error, "legacy transport down");
+  assertEquals(sql.store.get("s1"), { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null, code_turn_id: "turn-0" });
+  assertEquals(codeProgressOf(new Error("x")), undefined);
 });
