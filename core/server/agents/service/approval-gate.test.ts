@@ -354,3 +354,18 @@ Deno.test("approval gate (auto): the read-only rule never overrides a standing '
   assertEquals(store.created.length, 1);
   assertEquals(asks.recorded.length, 0);
 });
+
+Deno.test("approval gate (auto): a medium-risk answer without authorization opens the human gate, recording nothing", async () => {
+  const store = fakeStore({ decisions: ["deny"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor(
+    '{"outcome":"allow","risk_level":"medium","user_authorization":"low","rationale":"opens a relay"}',
+  );
+  const input = { command: "socat TCP-LISTEN:15432,fork TCP:db:5432" };
+  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer }), {
+    error: "denied by user",
+  });
+  assertEquals(store.created.length, 1);
+  assertEquals(events[0].type, "input.requested");
+  assertEquals(recorded.length, 0);
+});

@@ -38,8 +38,17 @@ Deno.test("parseReview reads strict JSON, then the outermost braces, and fills C
 });
 
 Deno.test("applyPolicy enforces the thresholds in code, whatever the reviewer said", () => {
-  assertEquals(applyPolicy(review({ risk: "medium", authorization: "unknown" }), null).kind, "allow");
+  // low runs at any authorization
+  assertEquals(applyPolicy(review({ risk: "low", authorization: "unknown" }), null).kind, "allow");
   assertEquals(applyPolicy(review({ outcome: "deny", risk: "low" }), null).kind, "deny");
+  // medium runs unasked only when authorized in substance; otherwise a human decides
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "unknown" }), null).kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "low" }), null).kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "low" }), "soft").kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "medium" }), null).kind, "allow");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "high" }), null).kind, "allow");
+  // a medium answer without an authorization score reads as unknown, so it asks
+  assertEquals(applyPolicy(parseReview('{"outcome":"allow","risk_level":"medium"}')!, null).kind, "ask");
   // critical never runs
   assertEquals(applyPolicy(review({ risk: "critical", authorization: "high" }), null).kind, "deny");
   // high needs at least medium authorization
@@ -572,4 +581,27 @@ Deno.test("autoReview: a turn that tripped the breaker sends even a read-only co
     generate: () => Promise.resolve('{"outcome":"allow"}'),
   });
   assertEquals(d.kind, "ask");
+});
+
+Deno.test("the policy rates environment-changing workarounds as high and asks for authorization on medium", () => {
+  for (const phrase of ["apt-get download", "dpkg -x", "npm install -g", "socat", "nc -l", "python -m http.server", "ssh -L"]) {
+    assertStringIncludes(REVIEW_POLICY, phrase);
+  }
+  assertStringIncludes(REVIEW_POLICY, "## Environment Changes and Workarounds");
+  assertStringIncludes(REVIEW_POLICY, "runs unasked only when `user_authorization` is at least `medium`");
+});
+
+Deno.test("autoReview hands a medium-risk, loosely authorized action to a human", async () => {
+  const d = await autoReview({
+    ...base,
+    input: { command: "apt-get install -y imagemagick" },
+    tier: null,
+    store: fakeStore(),
+    generate: () =>
+      Promise.resolve(
+        '{"outcome":"allow","risk_level":"medium","user_authorization":"low","rationale":"installs a package"}',
+      ),
+  });
+  assert(d.kind === "ask");
+  assertEquals(d.review?.risk, "medium");
 });
