@@ -21,9 +21,11 @@ function fakeStore(
   };
 }
 
+// Not a read the auto-mode read-only rule recognises, so an auto-mode test
+// below exercises the reviewer rather than the rule.
 const base = (store: ApprovalGateStore, events: AgentEvent[]) => ({
   toolName: "Bash",
-  input: { command: "ls" },
+  input: { command: "npm run build" },
   scopeKey: "/w+bash:ls",
   sessionId: "s-1",
   turnId: "t-1",
@@ -299,4 +301,56 @@ Deno.test("approval gate (ask mode): the reviewer is never consulted", async () 
   assertEquals(await runApprovalGate({ ...base(store, events), approvalMode: "ask", reviewer }), null);
   assertEquals(store.created.length, 1);
   assertEquals(recorded.length, 0);
+});
+
+Deno.test("approval gate (auto): a read-only command runs without the reviewer, and is recorded as the rule's", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  let reviewed = false;
+  const { reviewer, recorded } = reviewerFor('{"outcome":"deny","risk_level":"high"}');
+  reviewer.generate = () => {
+    reviewed = true;
+    return Promise.resolve('{"outcome":"deny","risk_level":"high"}');
+  };
+  const input = { command: "git status && git log --oneline -5 | head -3" };
+  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer }), null);
+  assertEquals(reviewed, false);
+  assertEquals(store.created.length, 0);
+  assertEquals(events.length, 0);
+  assertEquals(recorded.length, 1);
+  assertEquals(recorded[0].decision, "approve");
+  assertEquals((recorded[0].review as { rule?: string }).rule, "read-only-command");
+});
+
+Deno.test("approval gate (auto): the read-only rule never overrides a standing 'never' or a hard tier", async () => {
+  // A 'never' denies before auto mode is reached at all.
+  const never = fakeStore({ consent: "never" });
+  const { reviewer } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(
+    await runApprovalGate({ ...base(never, []), input: { command: "git status" }, approvalMode: "auto", reviewer }),
+    { error: "denied by user" },
+  );
+  // An escalate entry on a read-only command sends it to the reviewer, which
+  // here cannot answer, so a human is asked.
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  let reviewed = false;
+  const asks = reviewerFor("not json");
+  asks.reviewer.generate = () => {
+    reviewed = true;
+    return Promise.resolve("not json");
+  };
+  const result = await runApprovalGate({
+    ...base(store, events),
+    input: { command: "cat a.txt" },
+    scopeKey: "/w+cat",
+    escalate: [{ tool: "Bash", scopes: ["cat"], tier: "hard" }],
+    approverReachable: true,
+    approvalMode: "auto",
+    reviewer: asks.reviewer,
+  });
+  assertEquals(result, null);
+  assertEquals(reviewed, true);
+  assertEquals(store.created.length, 1);
+  assertEquals(asks.recorded.length, 0);
 });

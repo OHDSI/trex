@@ -11,12 +11,15 @@
 // - a per-turn circuit breaker stops a coder that keeps getting blocked.
 //
 // Where it differs: a review that fails, times out, or trips the breaker goes
-// to the human (every auto session has one, see handler.ts), and a push to a
-// default branch always goes to the human without asking the reviewer.
+// to the human (every auto session has one, see handler.ts), a push to a
+// default branch always goes to the human without asking the reviewer, and a
+// Bash command that only reads (read-only-command.ts) is allowed without
+// asking the reviewer.
 import { generateText } from "ai";
 import { reasoningEffortProviderOptions, resolveModel } from "./model.ts";
 import type { EscalateTier } from "./approval-policy.ts";
 import { splitSegments, SUBCOMMAND_TOOLS, tokenize } from "./scope-key.ts";
+import { isReadOnlyCommand } from "./read-only-command.ts";
 
 export type RiskLevel = "low" | "medium" | "high" | "critical";
 export type Authorization = "unknown" | "low" | "medium" | "high";
@@ -29,7 +32,9 @@ export interface Review {
 }
 
 export type AutoReviewDecision =
-  | { kind: "allow"; review: Review }
+  // `rule` is set when a deterministic rule decided instead of the reviewer
+  // model; it is recorded with the review so the audit trail tells them apart.
+  | { kind: "allow"; review: Review; rule?: string }
   | { kind: "deny"; review: Review; message: string }
   | { kind: "ask"; reason: string; review?: Review }
   // The turn was aborted before the review finished: no one is asked.
@@ -158,6 +163,28 @@ export function parseReview(text: string): Review | null {
     : "unknown";
   const rationale = typeof raw.rationale === "string" ? raw.rationale : "";
   return { outcome, risk, authorization, rationale };
+}
+
+// Recorded on a call the read-only rule allowed (approvals.review.rule).
+export const READ_ONLY_RULE = "read-only-command";
+
+// A Bash command made only of recognised reads, outside every escalate tier:
+// allowed by rule. Any tier means a deployment asked for more scrutiny than
+// a read gets by default, so the reviewer still sees it.
+function readOnlyDecision(toolName: string, input: unknown, tier: EscalateTier | null): AutoReviewDecision | null {
+  if (toolName !== "Bash" || tier !== null) return null;
+  const command = (input as { command?: unknown } | null)?.command;
+  if (typeof command !== "string" || !isReadOnlyCommand(command)) return null;
+  return {
+    kind: "allow",
+    rule: READ_ONLY_RULE,
+    review: {
+      outcome: "allow",
+      risk: "low",
+      authorization: "unknown",
+      rationale: "read-only command, allowed by rule without model review",
+    },
+  };
 }
 
 export function rejectionMessage(rationale: string): string {
@@ -597,6 +624,10 @@ export async function autoReview(opts: {
   if (denials.consecutive >= BREAKER_CONSECUTIVE || denials.total >= BREAKER_TOTAL) {
     return { kind: "ask", reason: `automatic review blocked ${denials.total} actions this turn` };
   }
+  // After the breaker, so a tripped turn still goes to a human for everything:
+  // the rule only ever stands in for a reviewer that would have been asked.
+  const byRule = readOnlyDecision(opts.toolName, opts.input, opts.tier);
+  if (byRule) return byRule;
   const prompt = buildReviewInput({
     history: await opts.store.getHistory(opts.sessionId),
     rootUserMessages: opts.rootUserMessages,
