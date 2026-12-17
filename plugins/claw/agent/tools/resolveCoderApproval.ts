@@ -22,7 +22,7 @@ import { tokioClientFromGlobal } from "../lib/tokio.ts";
 import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
 import { readOrchestration, upsertOrchestration, type QueryFn } from "../lib/state.ts";
 import { parseTrailer, type HandoffTrailer } from "../lib/handoff-trailer.ts";
-import { effectiveUserId, reportAutoReviews, withAutoReviews } from "./askCodeAgent.ts";
+import { effectiveUserId, reportAutoReviews, storeFailedTurnProgress, withAutoReviews } from "./askCodeAgent.ts";
 
 interface Input {
   requestId: string;
@@ -86,7 +86,11 @@ export async function resolveCore(
   // handler.ts's stream route subscribes to the live tail BEFORE it replays
   // (handler.ts:1678-1723), so an attach that has RETURNED cannot miss them.
   const startCursor = prior.eventCursor;
-  const stream = await attach(client, { codeSessionId, startCursor, userId: ctx.userId });
+  // The parked turn, as askCodeAgent stored it: the re-attach replays from the
+  // same cursor and must skip an earlier turn's end the same way. Absent (rows
+  // from before it was stored, older servers), the read is unfiltered.
+  const turnId = prior.codeTurnId ?? undefined;
+  const stream = await attach(client, { codeSessionId, startCursor, userId: ctx.userId, ...(turnId ? { turnId } : {}) });
 
   // The auto-reviews the resumed turn makes are listed from the thread's
   // cursor; with none yet, nothing the reviewer does after this instant can
@@ -111,12 +115,19 @@ export async function resolveCore(
     return { resolved: false, error: describeRefusal(outcome.error) };
   }
 
-  const turn = await stream.collect();
+  let turn;
+  try {
+    turn = await stream.collect();
+  } catch (e) {
+    await storeFailedTurnProgress(sql, ctx.sessionId, prior.appId, e);
+    throw e;
+  }
   await upsertOrchestration(sql, {
     sessionId: ctx.sessionId,
     codeSessionId,
     eventCursor: turn.nextCursor,
     appId: prior.appId,
+    codeTurnId: turn.turnId ?? null,
   });
   const reviews = await reportAutoReviews(sql, ctx.sessionId, await listReviews(codeSessionId, reviewSince), reviewSince);
 
