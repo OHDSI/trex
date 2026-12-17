@@ -34,7 +34,9 @@ trex serves the d2e functions from the d2e checkout bind-mounted at
 Consequences:
 - **Do not edit `/usr/src/bundled-plugins/d2e-functions` or `/usr/src/plugins/d2ef`** to
   test a change — that edits the user's working tree.
-- **You cannot currently serve your edited copy** of an existing function:
+- **You cannot currently serve your edited copy** of an existing function. Per the trex
+  source (`core/server/plugin/plugin.ts`, `function.ts` — this image ships a bundle, so
+  you can't read them here):
   - platform functions are pooled and cached, and you cannot restart trex;
   - `POST /trex/api/plugins/register` only accepts paths under `/tmp/devx-workspaces`
     (not your worktree), needs a trex platform admin, and is a silent no-op for a
@@ -67,19 +69,34 @@ the served checkout.
   token in JavaScript, so a plain `fetch` from the page gets `401`; `fetchAsPortal`
   takes the portal's own header and calls a **same-origin path** with it:
   ```js
+  // save as check.mjs, run: node check.mjs
   import { openSignedIn, fetchAsPortal } from "/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs";
   const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/");
-  const { status, body } = await fetchAsPortal(page, "/d2e/system-portal/dataset/list");
-  await browser.close();
+  try {
+    const { status, body } = await fetchAsPortal(page, "/d2e/system-portal/dataset/list");
+    console.log(status, Object.keys(JSON.parse(body)));
+  } finally {
+    await browser.close();
+  }
   ```
   Report the status and the shape of the response; never print the token or cookies.
+  - The helper finds Chromium itself (`/usr/lib/playwright-browsers`) even when your
+    shell lacks `PLAYWRIGHT_BROWSERS_PATH`. If launch still fails, stop and report it —
+    don't install browsers or write your own launch.
+  - **TLS, precisely**: the sign-in request is made from Node with full verification
+    (local CA, `localhost` hostname, and a pinned gateway key). Chromium can't use the
+    local CA, so it gets a certificate exception for **that one verified key only**
+    (`--ignore-certificate-errors-spki-list`); any other certificate is still refused.
+    That is the only exception — never add `-k`, `ignoreHTTPSErrors` or a global bypass.
 
-To find a function's route prefix, read the `trex.functions.api` array in the **parent**
-`plugins/functions/package.json` — it maps URL prefix → function dir for every route.
+To find a function's route prefix, read the `trex.functions.api` array in the served
+manifest **`/usr/src/plugins/d2ef/package.json`** (the user's checkout of
+`plugins/functions/package.json`) — it maps URL prefix → function dir for every route.
+Your worktree's copy shows your branch, which may differ from what is served.
 
 ## Hot-reload — the exact gate (for reference)
-`DEVX_HOT_RELOAD=true` is **necessary but not sufficient**. In
-`core/server/plugin/function.ts`:
+`DEVX_HOT_RELOAD=true` is **necessary but not sufficient**. In the trex source,
+`core/server/plugin/function.ts` (not readable in this image):
 ```ts
 const _wsDir = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
 const _hotReload = Deno.env.get("DEVX_HOT_RELOAD") === "true" &&

@@ -44,6 +44,11 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 
 // Playwright is installed globally in the image, not under /usr/src.
+// Agent shells get only an env allowlist, so PLAYWRIGHT_BROWSERS_PATH may be missing
+// even though the trex image ships the browsers. Playwright reads it at load time.
+if (!process.env.PLAYWRIGHT_BROWSERS_PATH && fs.existsSync("/usr/lib/playwright-browsers")) {
+  process.env.PLAYWRIGHT_BROWSERS_PATH = "/usr/lib/playwright-browsers";
+}
 const { chromium } = createRequire("/usr/local/lib/node_modules/")("playwright");
 
 const ORIGIN_HOST = "localhost", ORIGIN_PORT = 41100;
@@ -220,9 +225,14 @@ async function sessionCookies(pinnedKey) {
 /** Open `url` signed in as the provisioned test user. */
 export async function openSignedIn(url) {
   const browser = await launch();
-  const page = await newWatchedPage(browser);
-  await signIn(browser, page, url);
-  return { browser, page };
+  try {
+    const page = await newWatchedPage(browser);
+    await signIn(browser, page, url);
+    return { browser, page };
+  } catch (e) {
+    await browser.close().catch(() => {});
+    throw e;
+  }
 }
 
 /**

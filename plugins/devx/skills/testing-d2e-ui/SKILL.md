@@ -153,8 +153,10 @@ It handles:
   before continuing the sign-in flow the page was in. Errors report a step and an HTTP
   status, never a body; the password and access token are never returned or logged.
 - **Playwright/Chromium location.** Playwright is installed globally
-  (`/usr/local/lib/node_modules`); Chromium is found through `PLAYWRIGHT_BROWSERS_PATH`.
-  Don't hard-code a `chromium-<n>` path — it changes with every Playwright upgrade.
+  (`/usr/local/lib/node_modules`); the browsers are in `/usr/lib/playwright-browsers`.
+  Your shell may not have `PLAYWRIGHT_BROWSERS_PATH` set — the helper sets it when it is
+  missing; set it yourself for any other Playwright use. Don't hard-code a `chromium-<n>`
+  path — it changes with every Playwright upgrade.
 
 **The test login comes from the stack, never from chat.** The devx stack provisions
 `ui-test@d2e.local` with the admin's D2E roles and a password that rotates every start,
