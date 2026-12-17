@@ -147,11 +147,14 @@ It handles:
   the helper fills `input[name="identifier"]` and `input[name="password"]` from the
   provisioned test login and submits.
 - **Where the password goes.** Verifying the server does not control where the page's
-  script posts the form, so while signing in the helper inspects every request: one
-  carrying the password is allowed only as `POST https://localhost:41100/trex/auth/v1/token`
-  (the sign-in call). Any other destination, method, or the password in a URL is aborted
-  before it leaves the browser and the run fails, naming the destination but never the
-  value. It also fails if sign-in somehow succeeds without that call.
+  script posts the form, so while signing in the helper inspects every request hop
+  (Chrome's own interception, so redirects too): one carrying the password is allowed only
+  as `POST https://localhost:41100/trex/auth/v1/token` (the sign-in call), and that call is
+  held at the response stage so any 3xx is refused before Chromium follows it — a 307/308
+  would re-send the body. Any other destination or method, or the password in a URL, is
+  failed before it leaves the browser and the run fails; messages name the destination
+  with the password redacted and never the query string. It also fails if sign-in
+  succeeds without that call. `guardSecret()` in the same file is the guard on its own.
 - **Playwright/Chromium location.** Playwright is installed globally
   (`/usr/local/lib/node_modules`); Chromium is found through `PLAYWRIGHT_BROWSERS_PATH`.
   Don't hard-code a `chromium-<n>` path — it changes with every Playwright upgrade.

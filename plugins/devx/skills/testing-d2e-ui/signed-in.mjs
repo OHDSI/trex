@@ -16,13 +16,15 @@
 //   verified key with --ignore-certificate-errors-spki-list. It accepts that one
 //   key and nothing else; never use ignoreHTTPSErrors, which would send the test
 //   credential to anything answering on that port.
-// - Where the password goes. While signing in, every request the page makes is
-//   inspected, and one carrying the password is let through ONLY if it is the
-//   expected sign-in call (POST https://localhost:41100/trex/auth/v1/token, what
-//   the sign-in page's login.js sends). Anything else carrying it — another
-//   host, another path, another method, or the password in a URL — is aborted
-//   before it leaves the browser and the run fails. Verifying the server is not
-//   enough on its own: the page's script decides where the form posts.
+// - Where the password goes. While signing in, every request hop the page makes
+//   is inspected (CDP Fetch, so redirects too), and one carrying the password is
+//   let through ONLY as the expected sign-in call (POST
+//   https://localhost:41100/trex/auth/v1/token, what login.js sends). That call
+//   is also held at the response stage: any 3xx is refused before Chromium
+//   follows it, since a 307/308 would re-send the body. Anything else carrying
+//   the password — another host, path or method, or the password in a URL — is
+//   failed before it leaves the browser and the run fails. Errors name the
+//   destination with the password redacted, and never the query string.
 // - The login. Username and password come from the files the stack provisions
 //   (D2E_UI_TEST_USERNAME_FILE / D2E_UI_TEST_PASSWORD_FILE, mounted read-only
 //   at /run/secrets/d2e-ui-test). Never ask for a credential in chat, never
@@ -72,6 +74,80 @@ function readSecret(envName, fallback) {
   }
 }
 
+/**
+ * Hold `secret` to one destination for as long as the guard is active.
+ * Returns { done() } which disables it and throws if anything was refused or the
+ * secret never reached the allowed call. Exported so the guard itself can be
+ * tested; openSignedIn uses it for the password.
+ */
+export async function guardSecret(page, secret, { origin = SIGN_IN_ORIGIN, path = SIGN_IN_PATH } = {}) {
+  const password = secret;
+  const SIGN_IN_ORIGIN_ = origin, SIGN_IN_PATH_ = path;
+  // Installed BEFORE the password is typed, so nothing can carry it out first.
+  // Chrome's own interception (CDP Fetch), not page.route: Playwright routes
+  // only a request's FIRST url, so a 307/308 from an allowed endpoint would be
+  // followed — body and password included — without another check. Here every
+  // hop is paused at the request stage, and the sign-in call is also paused at
+  // the response stage, where any redirect is failed before it is followed.
+  const redact = (str) => str.split(password).join("[redacted]");
+  const where = (url, method) => {
+    const u = new URL(url);
+    return redact(`${method} ${u.origin}${u.pathname}`); // query never reported
+  };
+  const leaks = [];
+  const sentTo = [];
+  const signInIds = new Set();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Fetch.enable", {
+    patterns: [
+      { urlPattern: "*", requestStage: "Request" },
+      { urlPattern: `*${SIGN_IN_PATH_}*`, requestStage: "Response" },
+    ],
+  });
+  cdp.on("Fetch.requestPaused", async (e) => {
+    const { requestId, request } = e;
+    const atResponse = e.responseStatusCode !== undefined || e.responseErrorReason !== undefined;
+    try {
+      if (atResponse) {
+        const status = e.responseStatusCode ?? 0;
+        if (signInIds.has(e.networkId ?? requestId) && status >= 300 && status < 400) {
+          leaks.push(`${where(request.url, request.method)} answered ${status} (redirect refused)`);
+          return await cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+        }
+        return await cdp.send("Fetch.continueRequest", { requestId });
+      }
+      let body = request.postData ?? "";
+      for (const entry of request.postDataEntries ?? []) {
+        if (entry.bytes) body += Buffer.from(entry.bytes, "base64").toString("utf8");
+      }
+      let decodedUrl = request.url;
+      try { decodedUrl = decodeURIComponent(request.url); } catch { /* keep raw */ }
+      const carries = body.includes(password) || decodedUrl.includes(password) || request.url.includes(password);
+      if (!carries) return await cdp.send("Fetch.continueRequest", { requestId });
+      const u = new URL(request.url);
+      const allowed = u.origin === SIGN_IN_ORIGIN_ && u.pathname === SIGN_IN_PATH_ &&
+        request.method === "POST" && !decodedUrl.includes(password) && !request.url.includes(password);
+      if (allowed) {
+        signInIds.add(e.networkId ?? requestId);
+        sentTo.push(where(request.url, request.method));
+        return await cdp.send("Fetch.continueRequest", { requestId });
+      }
+      leaks.push(where(request.url, request.method));
+      return await cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+    } catch {
+      // The request may already be gone (navigation, closed page); nothing to release.
+    }
+  });
+  return {
+    async done({ requireSent = true } = {}) {
+      await cdp.send("Fetch.disable").catch(() => {});
+      await cdp.detach().catch(() => {});
+      if (leaks.length) throw new Error(`blocked the password from leaving for an unexpected destination: ${leaks.join(", ")}`);
+      if (requireSent && sentTo.length === 0) throw new Error(`the password never reached ${path}: unexpected flow, refusing to trust it`);
+    },
+  };
+}
+
 /** Launch Chromium pinned to the verified gateway key. */
 export async function launch() {
   const key = await verifiedGatewayKey();
@@ -92,27 +168,12 @@ export async function openSignedIn(url) {
   // The portal redirects to the sign-in page client-side, AFTER the first load
   // settles — checking the URL right away reads the portal and skips the login.
   // Wait for the form instead; an already signed-in session never shows it.
-  const password = page.locator('input[name="password"]');
-  const mustSignIn = await password.waitFor({ state: "visible", timeout: 15000 }).then(() => true, () => false);
+  const passwordField = page.locator('input[name="password"]');
+  const mustSignIn = await passwordField.waitFor({ state: "visible", timeout: 15000 }).then(() => true, () => false);
   if (mustSignIn) {
     const username = readSecret("D2E_UI_TEST_USERNAME_FILE", "/run/secrets/d2e-ui-test/username");
     const password = readSecret("D2E_UI_TEST_PASSWORD_FILE", "/run/secrets/d2e-ui-test/password");
-    // Installed BEFORE the password is typed, so nothing can carry it out first.
-    const leaks = [];
-    const sentTo = [];
-    const guard = async (route) => {
-      const req = route.request();
-      const u = new URL(req.url());
-      const body = req.postData() ?? "";
-      const carries = body.includes(password) || decodeURIComponent(req.url()).includes(password);
-      if (!carries) return route.continue();
-      const allowed = u.origin === SIGN_IN_ORIGIN && u.pathname === SIGN_IN_PATH &&
-        req.method() === "POST" && !decodeURIComponent(u.search).includes(password);
-      if (allowed) { sentTo.push(`${req.method()} ${u.origin}${u.pathname}`); return route.continue(); }
-      leaks.push(`${req.method()} ${u.origin}${u.pathname}`); // never the value itself
-      return route.abort("blockedbyclient");
-    };
-    await page.context().route("**/*", guard);
+    const guard = await guardSecret(page, password);
     await page.locator('input[name="identifier"]').fill(username);
     await page.locator('input[name="password"]').fill(password);
     await page.locator('button[type="submit"]').first().click();
@@ -120,16 +181,12 @@ export async function openSignedIn(url) {
     const left = await page
       .waitForURL((u) => !u.pathname.startsWith("/d2e-login"), { timeout: 30000 })
       .then(() => true, () => false);
-    await page.context().unroute("**/*", guard);
-    if (leaks.length) {
-      throw new Error(`blocked the password from being sent to an unexpected destination: ${leaks.join(", ")}`);
-    }
+    // Once: throws on anything refused, and — if we did get signed in — when the
+    // password never went through the one allowed call (an unexpected flow).
+    await guard.done({ requireSent: left });
     if (!left) {
       const why = (await page.locator('[role="alert"], .error, #error').first().textContent().catch(() => "")) || "no message";
       throw new Error(`sign-in did not complete: ${why.trim()}`);
-    }
-    if (sentTo.length === 0) {
-      throw new Error(`signed in without the password reaching ${SIGN_IN_PATH}: unexpected flow, refusing to trust it`);
     }
     // "load", not "networkidle": the portal keeps background requests open, so
     // the network never goes idle once signed in.
