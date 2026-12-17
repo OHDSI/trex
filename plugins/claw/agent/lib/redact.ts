@@ -12,7 +12,7 @@ const PATTERNS: Array<[RegExp, string]> = [
   [/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, MASK],
   // Authorization header values.
   [/\b(bearer|basic)\s+[\w~+/.=-]{8,}/gi, `$1 ${MASK}`],
-  // Provider key shapes: OpenAI/Anthropic-style, GitHub, Slack, AWS access keys.
+  // Provider key shapes: "sk-"-style API keys, GitHub, Slack, AWS access keys.
   [/\b(sk|pk|rk)-[\w-]{16,}/g, MASK],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, MASK],
   [/\bxox[abprs]-[\w-]{10,}/g, MASK],
