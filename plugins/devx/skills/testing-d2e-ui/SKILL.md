@@ -146,6 +146,12 @@ It handles:
 - **Sign-in.** The portal redirects to trex's sign-in page (`/d2e-login`, Better Auth);
   the helper fills `input[name="identifier"]` and `input[name="password"]` from the
   provisioned test login and submits.
+- **Where the password goes.** Verifying the server does not control where the page's
+  script posts the form, so while signing in the helper inspects every request: one
+  carrying the password is allowed only as `POST https://localhost:41100/trex/auth/v1/token`
+  (the sign-in call). Any other destination, method, or the password in a URL is aborted
+  before it leaves the browser and the run fails, naming the destination but never the
+  value. It also fails if sign-in somehow succeeds without that call.
 - **Playwright/Chromium location.** Playwright is installed globally
   (`/usr/local/lib/node_modules`); Chromium is found through `PLAYWRIGHT_BROWSERS_PATH`.
   Don't hard-code a `chromium-<n>` path — it changes with every Playwright upgrade.
