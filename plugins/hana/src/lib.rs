@@ -6,6 +6,7 @@ use duckdb_neo::{
 };
 use std::error::Error;
 
+mod hana_attach_registry;
 mod hana_scan;
 mod hana_execute;
 mod hana_materialize;
@@ -19,7 +20,7 @@ pub mod hana_session_pool;
 pub use hana_scan::{
     validate_hana_connection, parse_hana_url, safe_hana_connect, redact_url_password,
     HanaError, LogLevel, HanaLogger,
-    HanaScanVTab, HanaScanBindData, HanaScanInitData,
+    HanaScanVTab, HanaScanAttachedVTab, HanaScanBindData, HanaScanInitData,
 };
 pub use hana_execute::{execute_hana_statement, HanaExecuteScalar};
 pub use hana_session_pool::HanaEvictSessionScalar;
@@ -47,6 +48,10 @@ pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>>
     // Deprecated alias for external consumers
     scan_builder("hana_scan").register(extension)?;
     scan_builder("trex_hana_query").register(extension)?;
+    TableFunctionBuilder::new("trex_hana_scan_attached", HanaScanAttachedVTab::signature(), HanaScanAttachedVTab)
+        .with_projection_pushdown(true)
+        .with_filter_pushdown()
+        .register(extension)?;
     TableFunctionBuilder::new(
         "trex_hana_catalog_query",
         hana_passthrough::HanaCatalogQueryVTab::signature(),

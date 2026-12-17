@@ -528,3 +528,22 @@ fn test_evict_drops_session_temp_tables() {
 
     hana_scan::hana_session_pool::evict(session_id);
 }
+
+/// The scan's bind probes with `LIMIT 0`: the column metadata must come back although no row does.
+#[test]
+fn test_scan_columns_of_an_empty_result() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_scan_columns_of_an_empty_result: {}", config.skip_reason);
+        return;
+    }
+    let connection = HanaConnection::new(config.connection_url.clone()).expect("connect to HANA");
+    let columns = hana_scan::catalog_parity::scan_columns(
+        &connection,
+        "SELECT COUNT(*) AS N, MAX('x') AS S FROM DUMMY WHERE 1 = 0",
+    )
+    .expect("probe columns");
+    let names: Vec<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["N", "S"]);
+}

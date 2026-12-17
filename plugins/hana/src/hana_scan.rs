@@ -561,13 +561,13 @@ pub fn safe_hana_connect(url: String) -> Result<HanaConnection, Box<dyn Error>> 
 }
 
 /// The result columns of `query` as the scan binds them: the name and HANA wire type of each, read from the
-/// metadata of a one-row probe.
+/// metadata of a probe that returns no rows, so binding an expensive query (an aggregate, say) does not run it.
 fn probe_columns(connection: &HanaConnection, query: &str) -> Result<Vec<(String, hdbconnect::TypeId)>, String> {
     connection
         .prepare(query)
         .map_err(|e| format!("Query prepare failed: {:?}", e))?;
     let result_set = connection
-        .query(format!("SELECT * FROM ({}) AS subquery LIMIT 1", query))
+        .query(format!("SELECT * FROM ({}) AS subquery LIMIT 0", query))
         .map_err(|e| format!("Schema detection failed: {:?}", e))?;
     // metadata() clones an Arc, so the probe ResultSet can be dropped immediately. Releasing its cursor here is
     // required because init reuses this same pooled connection for the real query.
@@ -626,7 +626,7 @@ impl HanaScanVTab {
         session_id: u64,
     ) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         // Strip trailing semicolons/whitespace. A trailing ';' breaks the
-        // schema-detection wrap `SELECT * FROM (<query>) AS subquery LIMIT 1`,
+        // schema-detection wrap `SELECT * FROM (<query>) AS subquery LIMIT 0`,
         // which would silently collapse the result to one varchar column.
         let query = query.trim_end().trim_end_matches(';').trim_end().to_string();
         validate_hana_connection(&url)?;
@@ -985,6 +985,83 @@ impl TableFilterPushdownCallbacks for HanaScanVTab {
             }
         }
         Ok(())
+    }
+}
+
+/// `trex_hana_scan_attached(alias, hana_sql [, session_id => ...])`: runs one HANA read statement on the HANA system
+/// attached as `alias`, so the statement does not carry credentials. Rows are read as `trex_hana_scan` reads them.
+pub struct HanaScanAttachedVTab;
+
+impl HanaScanAttachedVTab {
+    pub fn signature() -> SignatureBuilder {
+        SignatureBuilder::new()
+            .param(positional::<String>(0)) // alias of an attached HANA database
+            .param(positional::<String>(1)) // HANA SQL
+            .param(
+                FunctionParameter::new::<Any>("session_id")
+                    .default_value(String::new())
+                    .kind(FunctionParameterKind::Named),
+            )
+    }
+
+    fn bind_inner(context: &Context, arguments: &[BindArgument]) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
+        let alias = arg_string(arguments, 0)?;
+        let query = arg_string(arguments, 1)?;
+        let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
+        if !crate::hana_passthrough::is_single_read(&query) {
+            return Err(HanaError::new("trex_hana_scan_attached runs a single SELECT or WITH query"));
+        }
+        let attached = crate::hana_attach_registry::resolve(&alias)?;
+        HanaScanVTab::bind_query(&query, attached.url, session_id)
+    }
+}
+
+impl TableFunctionCallbacks for HanaScanAttachedVTab {
+    type BindData = HanaScanBindData;
+    type GlobalState = HanaScanInitData;
+    type LocalState = ();
+
+    fn bind(
+        &self,
+        context: &Context,
+        arguments: Vec<BindArgument>,
+        bind_handle: BindFunctionHandle<'_>,
+    ) -> duckdb_neo::Result<Self::BindData> {
+        let bind_data = Self::bind_inner(context, &arguments).map_err(bind_error)?;
+        HanaScanVTab::declare_columns(context, &bind_data, &bind_handle)?;
+        Ok(bind_data)
+    }
+
+    fn init_global_state(
+        &self,
+        bind_data: &Self::BindData,
+        context: &Context,
+        column_data: InitColumnData<'_>,
+    ) -> duckdb_neo::Result<(Option<Self::GlobalState>, Option<usize>)> {
+        HanaScanVTab.init_global_state(bind_data, context, column_data)
+    }
+
+    fn exec(
+        &self,
+        bind_data: &Self::BindData,
+        global_state: Option<&Self::GlobalState>,
+        local_state: Option<&mut Self::LocalState>,
+        context: &Context,
+        output: DataChunkRef<'_>,
+        column_info: ExecColumnInfo<'_>,
+    ) -> duckdb_neo::Result<()> {
+        HanaScanVTab.exec(bind_data, global_state, local_state, context, output, column_info)
+    }
+}
+
+impl TableFilterPushdownCallbacks for HanaScanAttachedVTab {
+    fn pushdown_filter(
+        &self,
+        bind_data: &Self::BindData,
+        context: &Context,
+        pushdown_data: PushdownData<'_>,
+    ) -> duckdb_neo::Result<()> {
+        HanaScanVTab.pushdown_filter(bind_data, context, pushdown_data)
     }
 }
 
