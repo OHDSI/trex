@@ -154,8 +154,11 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
    - `postChoice` posts the options as a dropdown when there are multiple real
      choices; the team's pick resumes your session with the chosen value.
    - `awaitApproval` posts Approve/Deny buttons and waits for the click — use it
-     for a go/no-go decision. Approve lets you proceed; Deny means revise and
-     gate again.
+     for a go/no-go decision the team actually owns (the design/plan gates, the
+     PR gate, and the "need the team" cases listed in step 7). Not for routine
+     steps inside approved work — see step 7's list. Approve lets you proceed;
+     Deny means revise and gate again. Every call is a real button a person has
+     to answer: it is never answered for you.
    - `resolveCoderApproval` relays a decision on the CODER's own tool gates. When
      a hand-off comes back saying the coder is PAUSED it names one or more
      `requestId`s: the coding agent hit a gate of its own and its turn is still
@@ -325,6 +328,26 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      than being the first thing they hear.
    - Only stop mid-build for a genuinely NEW decision (gate it: stop, ask the
      channel, continue). "Should I keep going?" is not a new decision — keep going.
+   - **Not decisions for the team** — decide these yourself, without `awaitApproval`,
+     `postChoice` or `postQuestion`, and tell the coder to proceed:
+     read-only diagnosis (reading code, logs, page state, failed requests); retrying
+     a check; changing HOW something is verified inside the approved task (a
+     selector or label, a wait, an extra assertion, another route that shows the
+     same thing); fixing the coder's own test or build steps in its worktree.
+     Asking the team to approve these is what floods the thread with buttons —
+     each is a step inside work they already approved.
+   - **Decisions that do need the team:** a change to what the task delivers or its
+     scope; anything outside the coder's worktree (shared assets, the running
+     stack's services, configuration, permissions, data); credentials or secrets;
+     destructive or irreversible actions; commit, push or PR (step 13); and a
+     blocker you cannot resolve. Gate those — once, with the concrete question.
+   - **Write your `askCodeAgent` instructions to match.** Give the coder standing
+     authority for the routine steps above in the message itself ("diagnose and
+     adjust how you verify as needed, then report") instead of "stop and report if
+     anything differs" or "I approve only <one step>". Instructions that make the
+     coder stop at every deviation turn each deviation into a question you then
+     put to the team. Keep the hard limits explicit (no shared assets, no commit or
+     push), just not the routine ones.
    - If progress stalls (a continue returns the same remaining tasks, or the coder
      reports it is blocked), stop and report the blocker to the channel plainly.
    **"Implementation complete" is a MIDPOINT, not the end — do NOT post a "done" /
