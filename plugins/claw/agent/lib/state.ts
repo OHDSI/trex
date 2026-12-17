@@ -5,6 +5,7 @@
 // conversational memory (the discussion, clarifications, decisions) lives in
 // claw's own replayed session history, not here.
 import { humanMessagesIn, turnMessageText, type HumanMessage } from "./human-message.ts";
+import { redactSecrets } from "./redact.ts";
 
 export type QueryFn = (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
 
@@ -136,8 +137,19 @@ const collapseWhitespace = (s: string): string => s.replace(/\s+/g, " ").trim();
 
 export function renderDecisionLedger(ds: Decision[]): string {
   if (ds.length === 0) return "";
-  const lines = ds.map((d) => `- ${collapseWhitespace(d.question)}: ${collapseWhitespace(d.decision)}`).join("\n");
-  return `Already settled by the team (do NOT re-open these — for the same question, the LATEST entry below is the current answer):\n${lines}\n\n`;
+  // Only the newest answer per question is rendered: a superseded one is noise
+  // in every hand-off, and the ledger otherwise grows without bound.
+  const latest = new Map<string, Decision>();
+  for (const d of ds) {
+    const key = collapseWhitespace(d.question).toLowerCase();
+    latest.delete(key);
+    latest.set(key, d);
+  }
+  const lines = [...latest.values()]
+    .map((d) => `- ${collapseWhitespace(d.question)}: ${collapseWhitespace(d.decision)}`)
+    .join("\n");
+  // The coder reads this too, and to it claw is one person — no "team".
+  return `Already settled (do NOT re-open these — for the same question, the LATEST entry below is the current answer):\n${lines}\n\n`;
 }
 
 export function renderStateForPrompt(o: Orchestration | null): string {
@@ -206,7 +218,10 @@ export async function recentTeamMessages(
     const text = turnMessageText(r.message);
     if (text === null) continue;
     for (const m of humanMessagesIn(text)) {
-      const content = m.content.length > TEAM_MESSAGE_CHARS ? `${m.content.slice(0, TEAM_MESSAGE_CHARS)}…` : m.content;
+      // Masked before it leaves claw: a pasted credential must not reach the
+      // reviewer or be stored in the coder's turn metadata.
+      const clean = redactSecrets(m.content);
+      const content = clean.length > TEAM_MESSAGE_CHARS ? `${clean.slice(0, TEAM_MESSAGE_CHARS)}…` : clean;
       const last = out[out.length - 1];
       if (last && last.author === m.author && last.content === content) continue;
       out.push(m.author ? { author: m.author, content } : { content });
