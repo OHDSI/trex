@@ -150,7 +150,9 @@ export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
   // "approval" since 2026-08-29 approved itself. A sticky grant cannot stand in
   // for this either; each question is new.
   if (input.humanOnly) {
-    const approver = input.approverReachable === true || input.channelBound;
+    // An attended session (someone is watching the UI or driving it, as the
+    // evals do) is answered through the session's respond(), so it gates too.
+    const approver = !input.unattended || input.approverReachable === true || input.channelBound;
     return approver ? { outcome: "gate" } : { outcome: "deny", reason: "no-approver" };
   }
   if (input.consent === "never") return { outcome: "deny", reason: "consent-never" };

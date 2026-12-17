@@ -341,6 +341,9 @@ Deno.test("humanOnly: gates whenever a person can be asked, ignoring unattended,
     resolveApproval({ ...base, consent: null, unattended: true, channelBound: false, approverReachable: true }).outcome,
     "gate",
   );
+  // An attended session (UI or eval driver, no channel) asks through respond().
+  assertEquals(resolveApproval({ ...base, consent: null, unattended: false, channelBound: false }).outcome, "gate");
+  assertEquals(resolveApproval({ ...base, consent: "always", unattended: false, channelBound: false }).outcome, "gate");
   // Nobody to ask: refuse rather than pretend it was approved.
   assertEquals(resolveApproval({ ...base, consent: null, unattended: true, channelBound: false }).outcome, "deny");
   // Without the flag the same channel call is allowed — the regression this guards.

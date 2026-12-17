@@ -642,8 +642,9 @@ Deno.test("askCore tells the channel when the coder session had to be restarted"
     Deno.env.delete("DISCORD_BOT_TOKEN");
   }
   assertEquals(cap.posts.length, 1);
-  assertStringIncludes(cap.posts[0], "previous coding session is no longer available");
-  assertStringIncludes(cap.posts[0], "lost the context");
+  assertStringIncludes(cap.posts[0], "lost my working context");
+  // The team never hears about "the coder" (instructions.md, Voice).
+  assertEquals(/coder/i.test(cap.posts[0]), false);
 });
 
 Deno.test("an ordinary turn says nothing — the notice is not a generic warning", async () => {
