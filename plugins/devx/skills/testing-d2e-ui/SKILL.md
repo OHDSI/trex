@@ -129,6 +129,13 @@ const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal
 await page.screenshot({ path: "trex/screenshots/portal.png", fullPage: true });
 await browser.close();
 ```
+**Do not write your own `chromium.launch()` for the served stack** — it cannot trust the
+local CA (Chromium ignores the system store and there is no `certutil`), so it fails with
+`ERR_CERT_AUTHORITY_INVALID`, and installing NSS tools or setting `ignoreHTTPSErrors` are
+both wrong answers. Use `openSignedIn()` (or `launch()` from the same file for a
+signed-out check). Its key pinning is not skipping verification: the gateway is verified
+first, strictly, against the CA; Chromium is then told to accept that one verified key.
+
 It handles:
 - **Routing.** `https://localhost:41100` is the real origin, but nothing listens on it
   inside this container — the gateway is `alp-caddy:443`. Chromium resolves the origin to
@@ -145,8 +152,10 @@ It handles:
 
 **The test login comes from the stack, never from chat.** The devx stack provisions
 `ui-test@d2e.local` with the admin's D2E roles and a password that rotates every start,
-readable only by root at the paths in `D2E_UI_TEST_USERNAME_FILE` and
-`D2E_UI_TEST_PASSWORD_FILE` (`/run/secrets/d2e-ui-test/`). Read them in the test; never
+readable only by root at `/run/secrets/d2e-ui-test/username` and `.../password`. Use those
+paths: `D2E_UI_TEST_USERNAME_FILE` / `D2E_UI_TEST_PASSWORD_FILE` / `D2E_LOCAL_CA_BUNDLE` are
+set on trex but are NOT passed into your shell, so an empty variable does not mean the file
+is missing — the helper already falls back to the fixed paths and the system CA store. Read them in the test; never
 print them, never ask anyone to paste a password. If the files are missing, say so — the
 stack is not provisioning them — rather than asking for a credential.
 
