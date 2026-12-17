@@ -303,12 +303,15 @@ export async function portalAuthorization(page, { timeout = 20000 } = {}) {
  * { status, body }; the token is attached inside the page and never returned.
  */
 export async function fetchAsPortal(page, path, init = {}) {
-  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
-    throw new Error("fetchAsPortal takes a same-origin path such as /d2e/...");
-  }
+  const bad = () => new Error("fetchAsPortal takes a same-origin path such as /d2e/...");
+  if (typeof path !== "string" || !path.startsWith("/") || /^[\/\\]{2}|\\/.test(path)) throw bad();
+  const url = new URL(path, ORIGIN);
+  if (url.origin !== ORIGIN) throw bad();
+  if (new URL(page.url()).origin !== ORIGIN) throw new Error("fetchAsPortal: the page has left the portal origin");
   const auth = await portalAuthorization(page);
-  return page.evaluate(async ([p, i, a]) => {
-    const r = await fetch(p, { ...i, headers: { ...(i.headers ?? {}), authorization: a } });
+  return page.evaluate(async ([u, i, a, origin]) => {
+    if (location.origin !== origin) throw new Error("page is not on the portal origin");
+    const r = await fetch(u, { ...i, redirect: "error", headers: { ...(i.headers ?? {}), authorization: a } });
     return { status: r.status, body: await r.text() };
-  }, [path, init, auth]);
+  }, [url.href, init, auth, ORIGIN]);
 }

@@ -45,6 +45,7 @@ async function api(method, path, body) {
     method,
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: "error", // never forward a token-bearing body to another origin
     signal: AbortSignal.timeout(20000), // one stalled request must not outlast the deadline
   });
   const text = await r.text();
@@ -170,9 +171,12 @@ try {
     if (!keepRun) {
       try {
         const d = await api("DELETE", `/flow_runs/${run.id}`);
-        console.log(`flow run deleted -> HTTP ${d.status}${d.status === 204 || d.status === 404 ? "" : " — NOT DELETED, report this"}`);
+        const gone = d.status === 204 || d.status === 404;
+        console.log(`flow run deleted -> HTTP ${d.status}${gone ? "" : " — NOT DELETED, report this"}`);
+        if (!gone) exitCode = exitCode || 1;
       } catch (e) {
         console.log(`flow run deletion FAILED (${e.name}) — report this`);
+        exitCode = exitCode || 1;
       }
     }
   }
