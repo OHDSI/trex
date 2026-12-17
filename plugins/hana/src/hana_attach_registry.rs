@@ -1,9 +1,14 @@
 //! The HANA systems behind each `ATTACH ... (TYPE hana)`, by database alias, so SQL can name an attached database
 //! (`trex_hana_scan_attached('h', ...)`, `trex_hana_catalog_query('h', ...)`) instead of carrying its credentials.
 //!
-//! Aliases are matched case-insensitively, as the engine matches database names. Every registration gets a fresh
-//! generation, so a re-ATTACH under the same alias is told apart from the one it replaced, and the catalog state of a
-//! detached database unregisters only its own entry.
+//! Aliases are matched case-insensitively, as the engine matches database names. Every registration gets a fresh,
+//! increasing generation, so a re-ATTACH under the same alias is told apart from the one it replaced.
+//!
+//! The engine runs the storage `attach` callback before it checks the name for a conflict (`DatabaseManager::
+//! FinalizeAttach`), so a registration may belong to an ATTACH the engine then rejects. Registrations of an alias
+//! therefore stack: the newest is the one looked up, and removing one (its catalog state dropped on DETACH, on
+//! OR REPLACE, or on a rejected ATTACH) leaves the others, so a rejected ATTACH falls back to the database still
+//! attached under the alias.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,10 +27,11 @@ pub(crate) struct AttachedHana {
     pub generation: u64,
 }
 
-static ATTACHED: OnceLock<Mutex<HashMap<String, AttachedHana>>> = OnceLock::new();
+/// The registrations of each alias, oldest first.
+static ATTACHED: OnceLock<Mutex<HashMap<String, Vec<AttachedHana>>>> = OnceLock::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-fn attached() -> std::sync::MutexGuard<'static, HashMap<String, AttachedHana>> {
+fn attached() -> std::sync::MutexGuard<'static, HashMap<String, Vec<AttachedHana>>> {
     ATTACHED
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -36,32 +42,42 @@ fn key(alias: &str) -> String {
     alias.to_lowercase()
 }
 
-/// Records that `alias` is attached to the HANA system at `url`, replacing an earlier registration of the alias.
-/// Returns the new registration's generation.
+/// Records that `alias` is attached to the HANA system at `url`. It is what [`lookup`] returns for the alias until it
+/// is unregistered or the alias is registered again. Returns the new registration's generation.
 pub(crate) fn register(alias: &str, url: &str, default_schema: Option<&str>) -> u64 {
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-    attached().insert(
-        key(alias),
-        AttachedHana { url: url.to_owned(), default_schema: default_schema.map(str::to_owned), generation },
-    );
+    attached().entry(key(alias)).or_default().push(AttachedHana {
+        url: url.to_owned(),
+        default_schema: default_schema.map(str::to_owned),
+        generation,
+    });
     generation
 }
 
-/// The HANA database attached as `alias`, if any.
+/// The HANA database attached as `alias`, if any: its newest registration.
 pub(crate) fn lookup(alias: &str) -> Option<AttachedHana> {
-    attached().get(&key(alias)).cloned()
+    attached().get(&key(alias)).and_then(|entries| entries.last()).cloned()
 }
 
-/// Like [`lookup`], with an error naming only the alias when nothing is attached under it.
+/// The error for an alias under which no HANA database is attached. Names only the alias.
+pub(crate) fn not_attached(alias: &str) -> Box<HanaError> {
+    HanaError::new(&format!("No HANA database is attached as \"{alias}\""))
+}
+
+/// Like [`lookup`], with [`not_attached`] when nothing is attached under `alias`.
 pub(crate) fn resolve(alias: &str) -> Result<AttachedHana, Box<HanaError>> {
-    lookup(alias).ok_or_else(|| HanaError::new(&format!("No HANA database is attached as \"{alias}\"")))
+    lookup(alias).ok_or_else(|| not_attached(alias))
 }
 
-/// Removes the registration of `alias` made with `generation`; a later registration of the alias stays.
+/// Removes the registration of `alias` made with `generation`; every other registration of the alias stays.
 pub(crate) fn unregister(alias: &str, generation: u64) {
     let mut attached = attached();
-    if attached.get(&key(alias)).is_some_and(|entry| entry.generation == generation) {
-        attached.remove(&key(alias));
+    let key = key(alias);
+    if let Some(entries) = attached.get_mut(&key) {
+        entries.retain(|entry| entry.generation != generation);
+        if entries.is_empty() {
+            attached.remove(&key);
+        }
     }
 }
 
@@ -103,6 +119,21 @@ mod tests {
         assert_eq!(lookup("unreg").unwrap().generation, new);
         unregister("UNREG", new);
         assert_eq!(lookup("unreg"), None);
+    }
+
+    #[test]
+    fn rejected_attach_keeps_the_live_registration() {
+        // ATTACH ... AS dup (A) succeeds; a second ATTACH ... AS dup (B, no OR REPLACE) runs the storage callback,
+        // then the engine rejects the name and drops B's catalog state.
+        let a = register("dup", "hdbsql://u:p@a:30015/HDB", Some("A"));
+        let b = register("dup", "hdbsql://u:p@b:30015/HDB", None);
+        assert!(b > a);
+        unregister("dup", b);
+        let live = lookup("dup").expect("A is still attached");
+        assert_eq!(live.url, "hdbsql://u:p@a:30015/HDB");
+        assert_eq!(live.generation, a);
+        unregister("dup", a);
+        assert_eq!(lookup("dup"), None);
     }
 
     #[test]

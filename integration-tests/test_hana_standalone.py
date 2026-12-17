@@ -9,6 +9,7 @@ Start HANA before running:  make hana-up
 import os
 import socket
 import time
+from urllib.parse import urlsplit
 
 import pytest
 import logging
@@ -633,7 +634,7 @@ def test_catalog_query_runs_on_hana_through_an_attached_catalog(node_factory):
             node.execute(f"SELECT * FROM trex_hana_catalog_query('hq', 'DELETE FROM \"{ATTACH_SCHEMA}\".\"T1\"')")
         with pytest.raises(RuntimeError, match="single SELECT or WITH"):
             node.execute("SELECT * FROM trex_hana_catalog_query('hq', 'SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY')")
-        with pytest.raises(RuntimeError, match="No HANA catalog named"):
+        with pytest.raises(RuntimeError, match="No HANA database is attached as"):
             node.execute("SELECT * FROM trex_hana_catalog_query('not_attached', 'SELECT 1 FROM DUMMY')")
     finally:
         _detach(node, "Hq")
@@ -668,7 +669,14 @@ def test_scan_attached_reads_rows(node_factory):
         with pytest.raises(RuntimeError, match="No HANA database is attached as") as error:
             node.execute("SELECT * FROM trex_hana_scan_attached('not_attached', 'SELECT 1 FROM DUMMY')")
         message = str(error.value)
-        assert "hdbsql" not in message and "Toor1234" not in message
+        password = urlsplit(HANA_TEST_URL).password
+        assert HANA_TEST_URL not in message and "hdbsql" not in message
+        assert password and password not in message
+        # A second ATTACH under a taken name runs the storage callback before the engine rejects the name; the
+        # database already attached under it must stay reachable.
+        with pytest.raises(RuntimeError, match="already exists"):
+            node.execute(f"ATTACH '{HANA_TEST_URL}' AS ha5 (TYPE hana)")
+        assert node.execute("SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT 7 AS X FROM DUMMY')") == [(7,)]
     finally:
         _detach(node, "Ha5")
 

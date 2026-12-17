@@ -93,8 +93,7 @@ impl HanaCatalogQueryVTab {
         if !is_single_read(&query) {
             return Err(HanaError::new("trex_hana_catalog_query runs a single SELECT or WITH query"));
         }
-        let attached = crate::hana_attach_registry::lookup(&catalog)
-            .ok_or_else(|| HanaError::new(&format!("No HANA catalog named \"{catalog}\" is attached")))?;
+        let attached = crate::hana_attach_registry::resolve(&catalog)?;
         HanaScanVTab::bind_query(&query, attached.url, 0)
     }
 }
