@@ -53,11 +53,16 @@ volume; if a step needs a worker container, report it instead.
 ```
 node --use-openssl-ca /usr/src/plugins-dx/devx/skills/testing-d2e-flows/run-flow.mjs \
      <deployment-name> params.json [--token portal|throwaway] [--timeout 420] [--keep-run]
+     [--logs] [--allow-overlay]
 ```
 It does the preflight above, takes the token **before** creating the run, creates the run
-(named `devx-…`), sends the `authtoken` input immediately, polls with a deadline (and
-cancels on timeout), prints a redacted tail of the logs, and **always** removes the
-`authtoken` input and — unless `--keep-run` — deletes the run, even on failure.
+(named `devx-…`), sends the `authtoken` input immediately, polls with a deadline (each
+request is bounded too, and a timed-out run is cancelled), reports the state and the
+number of error-level log lines, and **always** removes the `authtoken` input and —
+unless `--keep-run` — deletes the run, checking each step. It refuses to run while the
+overlay holds files unless you pass `--allow-overlay` (only for files you placed).
+Log messages are printed only with `--logs`, redacted for tokens but possibly holding
+data values — summarise them in your report rather than pasting them.
 
 **Exit code**: `0` COMPLETED with no error-level logs · `3` COMPLETED **with** error logs ·
 `1` anything else. **Treat 3 as a failure unless you can explain every error line.** Many

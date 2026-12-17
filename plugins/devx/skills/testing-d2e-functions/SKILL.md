@@ -65,7 +65,8 @@ the served checkout.
   → `200` with no token.
 - **Authenticated routes**: sign in as the provisioned test user with the
   `testing-d2e-ui` helper — never ask for a credential in chat, never read or print the
-  password — and call the route with `fetchAsPortal`. The portal attaches its `Bearer`
+  password yourself (the helper reads the provisioned file under `/run/secrets/d2e-ui-test/`
+  in-process and never returns it; that is the intended boundary) — and call the route with `fetchAsPortal`. The portal attaches its `Bearer`
   token in JavaScript, so a plain `fetch` from the page gets `401`; `fetchAsPortal`
   takes the portal's own header and calls a **same-origin path** with it:
   ```js

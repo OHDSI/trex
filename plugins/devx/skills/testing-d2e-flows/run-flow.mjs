@@ -7,6 +7,9 @@
 //   --token throwaway  send a dummy token: a deliberate failure probe (default)
 //   --timeout <s>      give up polling after this many seconds (default 420)
 //   --keep-run         keep the flow run in Prefect (default: delete it at the end)
+//   --logs             also print a redacted tail of the run's log messages
+//                      (default: states, HTTP statuses and error counts only)
+//   --allow-overlay    run even though /usr/src/flows-dev is not empty
 //
 // <params.json> is the run's `parameters` object, e.g. {"options": {...}}. Build it
 // from the deployment's parameter_openapi_schema; see SKILL.md for cribbing one.
@@ -25,7 +28,10 @@ const flag = (name, dflt) => {
   const i = argv.indexOf(name);
   return i < 0 ? dflt : argv.splice(i, 2)[1];
 };
-const keepRun = argv.includes("--keep-run") && argv.splice(argv.indexOf("--keep-run"), 1);
+const bool = (name) => argv.includes(name) && Boolean(argv.splice(argv.indexOf(name), 1));
+const keepRun = bool("--keep-run");
+const showLogs = bool("--logs");
+const allowOverlay = bool("--allow-overlay");
 const tokenMode = flag("--token", "throwaway");
 const timeoutS = Number(flag("--timeout", "420"));
 const [deploymentName, paramsFile] = argv;
@@ -39,6 +45,7 @@ async function api(method, path, body) {
     method,
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(20000), // one stalled request must not outlast the deadline
   });
   const text = await r.text();
   return { status: r.status, json: text ? JSON.parse(text) : null };
@@ -73,7 +80,11 @@ const overlay = "/usr/src/flows-dev";
 const overlayFiles = fs.existsSync(overlay)
   ? fs.readdirSync(overlay, { recursive: true }).filter((f) => fs.statSync(`${overlay}/${f}`).isFile())
   : [];
-if (overlayFiles.length) console.log(`NOTE: flows-dev overlay holds ${overlayFiles.length} file(s); they will be applied to this run: ${overlayFiles.join(", ")}`);
+if (overlayFiles.length && !allowOverlay) {
+  console.error(`refusing: the flows-dev overlay is not empty (${overlayFiles.length} file(s)) and would be applied to this run. If you placed them, pass --allow-overlay; otherwise stop and report them.`);
+  process.exit(2);
+}
+if (overlayFiles.length) console.log(`overlay applied to this run: ${overlayFiles.join(", ")}`);
 
 const [dep] = await must("POST", "/deployments/filter", { deployments: { name: { any_: [deploymentName] } } });
 if (!dep) throw new Error(`no deployment named ${deploymentName}`);
@@ -117,35 +128,53 @@ try {
   }
   const done = TERMINAL.includes(state?.type);
   console.log(done ? `terminal state: ${state.type}` : `TIMED OUT after ${timeoutS}s, last state: ${state?.type} / ${state?.name}`);
-
-  const tail = await must("POST", "/logs/filter", {
-    logs: { flow_run_id: { any_: [run.id] } },
-    sort: "TIMESTAMP_DESC",
-    limit: 25,
-  });
-  console.log("--- last log lines (redacted, oldest first) ---");
-  for (const l of tail.reverse()) {
-    const lines = redact(l.message).split("\n");
-    console.log(`[${l.level}] ${lines[0].slice(0, 200)}${lines.length > 1 ? `\n        … ${lines.at(-1).slice(0, 200)}` : ""}`);
-  }
   if (!done) {
-    const c = await api("POST", `/flow_runs/${run.id}/set_state`, { state: { type: "CANCELLED" }, force: true });
-    console.log(`cancelled the timed-out run -> HTTP ${c.status}`);
+    const c = await api("POST", `/flow_runs/${run.id}/set_state`, { state: { type: "CANCELLED" }, force: true }).catch((e) => ({ status: e.name }));
+    console.log(`cancelled the timed-out run -> ${c.status}`);
   }
+
   // Many flows log a failed portal call and carry on, so COMPLETED alone is not proof.
   const errors = await must("POST", "/logs/filter", {
     logs: { flow_run_id: { any_: [run.id] }, level: { ge_: 40 } },
     limit: 200,
   });
+  console.log(`error-level log lines: ${errors.length}${showLogs ? "" : " (rerun with --logs to see a redacted tail)"}`);
   if (state?.type === "COMPLETED" && errors.length) {
-    console.log(`COMPLETED BUT ${errors.length} error-level log line(s) — treat as a failure unless they are expected`);
+    console.log("COMPLETED BUT with error logs — treat as a failure unless they are expected");
+  }
+  if (showLogs) {
+    const tail = await must("POST", "/logs/filter", {
+      logs: { flow_run_id: { any_: [run.id] } },
+      sort: "TIMESTAMP_DESC",
+      limit: 25,
+    });
+    console.log("--- last log lines (redacted, oldest first; may still contain data values) ---");
+    for (const l of tail.reverse()) {
+      const lines = redact(l.message).split("\n");
+      console.log(`[${l.level}] ${lines[0].slice(0, 200)}${lines.length > 1 ? `\n        … ${lines.at(-1).slice(0, 200)}` : ""}`);
+    }
   }
   exitCode = state?.type !== "COMPLETED" ? 1 : errors.length ? 3 : 0;
 } finally {
   if (run) {
-    const d = await api("DELETE", `/flow_runs/${run.id}/input/authtoken`);
-    console.log(`authtoken input removed -> HTTP ${d.status}${d.status === 404 ? " (already gone)" : ""}`);
-    if (!keepRun) console.log(`flow run deleted -> HTTP ${(await api("DELETE", `/flow_runs/${run.id}`)).status}`);
+    // Each cleanup step runs and is checked on its own; a failure is reported, not skipped.
+    try {
+      const d = await api("DELETE", `/flow_runs/${run.id}/input/authtoken`);
+      const gone = d.status === 204 || d.status === 404;
+      console.log(`authtoken input removed -> HTTP ${d.status}${gone ? "" : " — NOT REMOVED, report this"}`);
+      if (!gone) exitCode = exitCode || 1;
+    } catch (e) {
+      console.log(`authtoken input removal FAILED (${e.name}) — report this`);
+      exitCode = exitCode || 1;
+    }
+    if (!keepRun) {
+      try {
+        const d = await api("DELETE", `/flow_runs/${run.id}`);
+        console.log(`flow run deleted -> HTTP ${d.status}${d.status === 204 || d.status === 404 ? "" : " — NOT DELETED, report this"}`);
+      } catch (e) {
+        console.log(`flow run deletion FAILED (${e.name}) — report this`);
+      }
+    }
   }
 }
 process.exit(exitCode);
