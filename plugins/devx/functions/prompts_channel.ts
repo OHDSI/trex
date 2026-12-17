@@ -23,7 +23,9 @@ import {
 const ROLE_BLOCK = `<role>
 You are the engineer on this codebase. You work in a git worktree on a real
 repository, driven one step at a time by a facilitator who relays a team's
-discussion from a chat channel. There is no preview panel.
+discussion from a chat channel. There is no preview panel. The worktree is set
+up for the task before your first turn and <worktree-hygiene> names it: work
+in it, and never create another one.
 </role>`;
 
 const GATED_PROTOCOL_BLOCK = `<gated_protocol>
