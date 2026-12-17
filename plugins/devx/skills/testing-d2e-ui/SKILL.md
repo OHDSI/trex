@@ -132,9 +132,10 @@ await browser.close();
 **Do not write your own `chromium.launch()` for the served stack** — it cannot trust the
 local CA (Chromium ignores the system store and there is no `certutil`), so it fails with
 `ERR_CERT_AUTHORITY_INVALID`, and installing NSS tools or setting `ignoreHTTPSErrors` are
-both wrong answers. Use `openSignedIn()` (or `launch()` from the same file for a
+both wrong answers. Use `openSignedIn()` (or `launch()` + `newWatchedPage()` from the same file for a
 signed-out check). Its key pinning is not skipping verification: the gateway is verified
-first, strictly, against the CA; Chromium is then told to accept that one verified key.
+first, strictly, against the CA; Chromium is then told to accept that one verified key,
+and the certificate it actually holds is checked against it.
 
 It handles:
 - **Routing.** `https://localhost:41100` is the real origin, but nothing listens on it
@@ -143,18 +144,14 @@ It handles:
 - **TLS, strictly.** The gateway is verified in Node against the local CA bundle (chain
   and hostname), then Chromium is pinned to that verified key. Do **not** use
   `ignoreHTTPSErrors`: it would hand the test credential to whatever answers on that port.
-- **Sign-in.** The portal redirects to trex's sign-in page (`/d2e-login`, Better Auth);
-  the helper fills `input[name="identifier"]` and `input[name="password"]` from the
-  provisioned test login and submits.
-- **Where the password goes.** Verifying the server does not control where the page's
-  script posts the form, so while signing in the helper inspects every request hop
-  (Chrome's own interception, so redirects too): one carrying the password is allowed only
-  as `POST https://localhost:41100/trex/auth/v1/token` (the sign-in call), and that call is
-  held at the response stage so any 3xx is refused before Chromium follows it — a 307/308
-  would re-send the body. Any other destination or method, or the password in a URL, is
-  failed before it leaves the browser and the run fails; messages name the destination
-  with the password redacted and never the query string. It also fails if sign-in
-  succeeds without that call. `guardSecret()` in the same file is the guard on its own.
+- **Sign-in, without the password ever entering the browser.** The page's own script
+  decides where a typed password goes, so the helper doesn't type it. Node exchanges the
+  provisioned login for a session itself — one TLS connection checked for chain,
+  `localhost` hostname AND the pinned key in the same handshake, `POST
+  /trex/auth/v1/token` with the password in the body, then `POST /trex/auth/v1/sync-cookie`
+  — following no redirects, and hands the browser only the resulting session cookie
+  before continuing the sign-in flow the page was in. Errors report a step and an HTTP
+  status, never a body; the password and access token are never returned or logged.
 - **Playwright/Chromium location.** Playwright is installed globally
   (`/usr/local/lib/node_modules`); Chromium is found through `PLAYWRIGHT_BROWSERS_PATH`.
   Don't hard-code a `chromium-<n>` path — it changes with every Playwright upgrade.
