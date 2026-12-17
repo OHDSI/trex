@@ -58,8 +58,9 @@ node --use-openssl-ca /usr/src/plugins-dx/devx/skills/testing-d2e-flows/run-flow
 It does the preflight above, takes the token **before** creating the run, creates the run
 (named `devx-…`), sends the `authtoken` input immediately, polls with a deadline (each
 request is bounded too, and a timed-out run is cancelled), reports the state and the
-number of error-level log lines, and **always** removes the `authtoken` input and —
-unless `--keep-run` — deletes the run, checking each step. It refuses to run while the
+number of error-level log lines. Once a run exists it **always attempts** to remove the
+`authtoken` input and — unless `--keep-run` — delete the run, checking each step; if
+either fails it says so and the exit status is non-zero — report it. It refuses to run while the
 overlay holds files unless you pass `--allow-overlay` (only for files you placed).
 Log messages are printed only with `--logs`, redacted for tokens but possibly holding
 data values — summarise them in your report rather than pasting them.

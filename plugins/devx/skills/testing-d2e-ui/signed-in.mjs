@@ -304,7 +304,7 @@ export async function portalAuthorization(page, { timeout = 20000 } = {}) {
  */
 export async function fetchAsPortal(page, path, init = {}) {
   const bad = () => new Error("fetchAsPortal takes a same-origin path such as /d2e/...");
-  if (typeof path !== "string" || !path.startsWith("/") || /^[\/\\]{2}|\\/.test(path)) throw bad();
+  if (typeof path !== "string" || !path.startsWith("/") || /[\u0000-\u001f\u007f\\]/.test(path) || path.startsWith("//")) throw bad();
   const url = new URL(path, ORIGIN);
   if (url.origin !== ORIGIN) throw bad();
   if (new URL(page.url()).origin !== ORIGIN) throw new Error("fetchAsPortal: the page has left the portal origin");
