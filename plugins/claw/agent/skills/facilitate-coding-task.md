@@ -288,7 +288,10 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
    internal — never ask the team which approach to use or name the method to
    them (product confirmations like the plan gate are fine; the engineering
    method is not one). Work runs in an isolated per-task git worktree, set up
-   automatically and stable across turns.
+   automatically and stable across turns. It starts from a freshly fetched
+   copy of the repo's default branch, and the coder reports the base commit
+   and date with its test results — relay that with any "tests pass", so the
+   team knows which code was tested.
    - **FULL track** — call `askCodeAgent`: "Implement the approved plan using
      your subagent-driven-development skill. Work through the tasks, build it,
      and run the tests. For any d2e/edge functions touched, verify with the

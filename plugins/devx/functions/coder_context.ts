@@ -8,6 +8,7 @@
 // two ways.
 import { constructSystemPrompt, type CoderEngine } from "./prompts.ts";
 import { resolveCoderProfile } from "./coder_profile.ts";
+import type { WorktreeBase } from "./chat_worktree.ts";
 
 export const DEFAULT_MAX_STEPS = 100;
 
@@ -43,7 +44,54 @@ const COMMIT_HYGIENE_RULE = `<commit-pr-hygiene>\nCommits, branch names, and pul
 // other branch and left it checked out at turn end. The guard then refused the
 // next turn — before the coder starts, so nothing in-session could repair it.
 // Defence in depth only: chat_worktree.ts must (and does) recover regardless.
-const WORKTREE_HYGIENE_RULE = `<worktree-hygiene>\nYou are already on an isolated branch created for this task — do your work on it. You rarely need another branch; do not create one just to have a nicer name.\nIf you must check out a different branch (to inspect or iterate on an existing PR), switch BACK to the branch you started on before you finish the turn, and commit or stash anything you changed first. A turn that ends on someone else's branch with uncommitted files leaves the workspace unusable for the next message.\nNever end a turn with a rebase, merge, cherry-pick or revert half-finished — complete it or abort it.\nNever rename or delete the branch you were given.\n</worktree-hygiene>`;
+const WORKTREE_HYGIENE_BODY = `If you must check out a different branch (to inspect or iterate on an existing PR), switch BACK to the branch you started on before you finish the turn, and commit or stash anything you changed first. A turn that ends on someone else's branch with uncommitted files leaves the workspace unusable for the next message.\nNever end a turn with a rebase, merge, cherry-pick or revert half-finished — complete it or abort it.\nNever rename or delete the branch you were given.`;
+
+// Deliberately claims no isolation: a caller that passes no TaskWorkspace may
+// well be running the coder in the shared app workspace, and telling it "you
+// are on an isolated branch created for this task" there was simply false.
+const WORKTREE_HYGIENE_RULE = `<worktree-hygiene>\nDo your work on the branch that is checked out when the turn starts. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
+
+/**
+ * Where this turn's coder runs, when the caller set that up: the per-task
+ * worktree (isolated) or, when one could not be created, the shared app
+ * workspace. `base` is chat_worktree.ts's describeWorktreeBase.
+ */
+export interface TaskWorkspace {
+  path: string;
+  branch: string | null;
+  isolated: boolean;
+  base: WorktreeBase | null;
+}
+
+function describeBase(base: WorktreeBase | null): string {
+  if (!base) return "Its base commit could not be determined.";
+  const day = base.date.slice(0, 10);
+  if (base.ref === "HEAD") {
+    return `It has no remote default branch to compare against; its HEAD is ${base.commit} (${day}).`;
+  }
+  const drift = base.behind === null
+    ? ""
+    : base.behind === 0
+    ? ` That is the tip of ${base.ref} as last fetched.`
+    : ` ${base.ref} has ${base.behind} newer commit(s) since — your tree does not contain them.`;
+  return `It is based on ${base.ref} at ${base.commit} (${day}).${drift}`;
+}
+
+// The rule the coder sees about its tree. Without a TaskWorkspace (a caller
+// that set none up, e.g. the browser workbench) it is the plain hygiene rule.
+// With one, it also names the tree, its branch and the upstream commit it is
+// built on: a build or test "pass" means nothing unless everyone can see which
+// code it ran against — a coder once tested a five-month-old checkout while
+// the stack served current code, and nobody could tell from its report.
+export function buildWorktreeRule(ws?: TaskWorkspace | null): string {
+  if (!ws) return WORKTREE_HYGIENE_RULE;
+  const branch = ws.branch ? ` on branch ${ws.branch}` : "";
+  const report = "State this base (commit and date) when you report build or test results, so a pass is tied to the code it ran against.";
+  if (!ws.isolated) {
+    return `<worktree-hygiene>\nNo isolated worktree could be set up for this task, so you are working directly in the shared app workspace at ${ws.path}${branch}. ${describeBase(ws.base)} ${report} Other tasks use this tree too: do not switch its branch, and do not discard changes you did not make.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
+  }
+  return `<worktree-hygiene>\nYou are already in the isolated git worktree created for this task, at ${ws.path}${branch}. It was set up for you automatically and stays the same across turns — do your work on it. ${describeBase(ws.base)} ${report}\nDo NOT create another worktree: no EnterWorktree, no \`git worktree add\`. If a skill (e.g. using-git-worktrees) says to create one, its "already in a linked worktree" case applies — skip that step. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
+}
 
 // Always-on preamble: the using-skills skill content is injected into
 // every session's system prompt. Loaded lazily and cached for the worker
@@ -94,6 +142,9 @@ export interface CoderContextInput {
   // ms), so the prompt's tool blocks must describe those, not the ai-sdk
   // registry's. Defaults to "ai-sdk".
   engine?: CoderEngine;
+  // Where the coder runs this turn (see TaskWorkspace). Omitted = the caller
+  // set up no task worktree it can describe; the plain hygiene rule applies.
+  taskWorkspace?: TaskWorkspace | null;
 }
 
 export interface CoderContext {
@@ -117,7 +168,7 @@ export async function buildCoderContext(input: CoderContextInput): Promise<Coder
       : "";
     systemPrompt =
       `<skills-protocol>\n${skillsPreamble}\n</skills-protocol>\n\n${skillsListing}${SKILL_USAGE_RULE}\n\n` +
-      `${askQuestionRule ? askQuestionRule + "\n\n" : ""}${COMMIT_HYGIENE_RULE}\n\n${WORKTREE_HYGIENE_RULE}\n\n${systemPrompt}`;
+      `${askQuestionRule ? askQuestionRule + "\n\n" : ""}${COMMIT_HYGIENE_RULE}\n\n${buildWorktreeRule(input.taskWorkspace)}\n\n${systemPrompt}`;
   }
 
   if (input.hasComponentSelection) systemPrompt += COMPONENT_SELECTION_LINE;

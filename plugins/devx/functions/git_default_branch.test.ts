@@ -100,3 +100,65 @@ Deno.test("abortOperation: issues the abort for the operation it was given", asy
   }
   assertEquals(seen, ["git cherry-pick --abort"]);
 });
+
+Deno.test("defaultBranch: a single-branch clone asks the remote itself as a last resort", async () => {
+  // Neither origin/HEAD nor any candidate is local in a clone of one feature
+  // branch, but the remote still knows its default.
+  using _ = withGit({
+    "--abbrev-ref origin/HEAD": new Error("no symbolic ref"),
+    "refs/remotes/origin/": new Error("missing"),
+    "ls-remote --symref origin HEAD": "ref: refs/heads/develop\tHEAD\n0123abc\tHEAD",
+  });
+  assertEquals(await gitOps.defaultBranch("/repo"), "develop");
+});
+
+Deno.test("fetchBranch: always moves the remote-tracking ref, whatever the configured refspec", async () => {
+  let seen: string[] = [];
+  {
+    using _ = withGit({ "git fetch": "" }, (cmds) => { seen = cmds; });
+    await gitOps.fetchBranch("/repo", "origin", "develop");
+  }
+  assertEquals(seen, ["git fetch origin +refs/heads/develop:refs/remotes/origin/develop"]);
+});
+
+Deno.test("fetchBranch: refuses a branch name that could be read as an option or refspec", async () => {
+  using _ = withGit({ "git fetch": "" });
+  await assertRejects(() => gitOps.fetchBranch("/repo", "origin", "--upload-pack=x"), Error, "Invalid branch name");
+});
+
+Deno.test("hasRemote: true only for a configured remote of that exact name", async () => {
+  {
+    using _ = withGit({ "git remote": "upstream\norigin\n" });
+    assertEquals(await gitOps.hasRemote("/repo", "origin"), true);
+  }
+  {
+    using _ = withGit({ "git remote": "originals\n" });
+    assertEquals(await gitOps.hasRemote("/repo", "origin"), false);
+  }
+  {
+    using _ = withGit({ "git remote": new Error("not a git repository") });
+    assertEquals(await gitOps.hasRemote("/repo", "origin"), false);
+  }
+});
+
+Deno.test("commitSummary: short hash and committer date; null when the ref does not resolve", async () => {
+  {
+    using _ = withGit({ "git log -1 --format=%h|%cI": "abc1234|2026-07-14T09:30:00+02:00\n" });
+    assertEquals(await gitOps.commitSummary("/repo", "HEAD"), { commit: "abc1234", date: "2026-07-14T09:30:00+02:00" });
+  }
+  {
+    using _ = withGit({ "git log": new Error("unknown revision") });
+    assertEquals(await gitOps.commitSummary("/repo", "nope"), null);
+  }
+});
+
+Deno.test("countCommits: a number, or null when git cannot say", async () => {
+  {
+    using _ = withGit({ "rev-list --count": "412\n" });
+    assertEquals(await gitOps.countCommits("/repo", "abc", "origin/develop"), 412);
+  }
+  {
+    using _ = withGit({ "rev-list --count": new Error("bad revision") });
+    assertEquals(await gitOps.countCommits("/repo", "abc", "origin/develop"), null);
+  }
+});

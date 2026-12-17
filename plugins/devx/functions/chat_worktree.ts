@@ -172,41 +172,21 @@ async function createChatWorktree(
 ): Promise<string> {
   try {
     await ensureWorktreeParent(userId, appId);
-    // Base the feature worktree on the remote's own default branch so work
-    // always starts from an up-to-date tree, not whatever the app workspace was
-    // left at — and not a branch we guessed (see resolveBaseBranch).
-    //
-    // A failed fetch used to warn and silently fall through to the repo's
-    // current HEAD. That HEAD is the SHARED app workspace's — some other task's
-    // branch, or a stale checkout weeks behind — so the chat then built its
-    // whole feature on the wrong base and only found out at review or push
-    // time, which is how branches ended up carrying commits they never
-    // authored. There is no safe silent fallback here: use the previously
-    // fetched base if one exists (stale, but a real base, and said so loudly),
-    // otherwise fail the turn.
-    const baseBranch = await resolveBaseBranch(repoRoot);
-    const startPoint = `origin/${baseBranch}`;
-    try {
-      await gitOps.fetch(repoRoot, "origin", baseBranch);
-    } catch (e) {
-      if (!(await gitOps.refExists(repoRoot, startPoint))) {
-        throw new Error(
-          `cannot fetch origin/${baseBranch} (${e?.message || e}) and no local copy exists to branch from`,
-        );
-      }
-      console.warn(
-        `[chat-worktree] fetch origin/${baseBranch} failed (${e?.message || e}); ` +
-          `basing ${branch} on the last fetched ${startPoint} ` +
-          `(${await gitOps.revParse(repoRoot, startPoint)}) — it may be behind the remote`,
-      );
-    }
     // The branch may already exist (a quarantined worktree left it behind, or a
     // previous attempt got partway). `git worktree add -b` fails on an existing
-    // branch, so reuse it in that case instead of inventing another name.
+    // branch, so reuse it in that case instead of inventing another name — it
+    // is this chat's own work and keeps the base it already has.
     if (await gitOps.refExists(repoRoot, `refs/heads/${branch}`)) {
       await gitOps.worktreeAddExisting(repoRoot, worktree, branch);
     } else {
-      await gitOps.worktreeAdd(repoRoot, worktree, branch, startPoint);
+      // Base a NEW branch on the remote's own default branch, freshly fetched,
+      // so work starts from an up-to-date tree — not whatever the shared app
+      // workspace was left at (some other task's branch, or a checkout months
+      // behind), and not a branch we guessed (see resolveBaseBranch). When that
+      // is impossible it is based on the app's HEAD instead, loudly: the coder
+      // is shown its base commit and date every turn (describeWorktreeBase), so
+      // a stale base is visible rather than silent.
+      await gitOps.worktreeAdd(repoRoot, worktree, branch, await resolveStartPoint(repoRoot, branch));
     }
     return worktree;
   } catch (err) {
@@ -217,6 +197,104 @@ async function createChatWorktree(
         `Refusing to run the coder on the shared app workspace.`,
     );
   }
+}
+
+/**
+ * Where a NEW task branch starts: `origin/<default>`, freshly fetched.
+ *
+ * Returns undefined — git's own default, the app workspace's HEAD — when there
+ * is no remote, no resolvable default branch, or the fetch failed with no
+ * previously fetched copy to fall back on. Each of those is logged; none of
+ * them fails the turn, because a local-only app has no other base to offer and
+ * the coder is told its base explicitly either way (describeWorktreeBase).
+ * A fetch failure WITH a previously fetched copy uses that copy: stale, but
+ * still the right lineage, which the app's HEAD may not be.
+ */
+export async function resolveStartPoint(repoRoot: string, branch: string): Promise<string | undefined> {
+  if (!(await gitOps.hasRemote(repoRoot, "origin"))) {
+    console.warn(`[chat-worktree] ${repoRoot} has no origin remote; basing ${branch} on the app workspace's HEAD`);
+    return undefined;
+  }
+  let baseBranch: string;
+  try {
+    baseBranch = await resolveBaseBranch(repoRoot);
+  } catch (e) {
+    console.warn(
+      `[chat-worktree] ${e?.message || e}; basing ${branch} on the app workspace's HEAD ` +
+        `(${await gitOps.revParse(repoRoot, "HEAD")})`,
+    );
+    return undefined;
+  }
+  const startPoint = `origin/${baseBranch}`;
+  try {
+    await gitOps.fetchBranch(repoRoot, "origin", baseBranch);
+    return startPoint;
+  } catch (e) {
+    if (await gitOps.refExists(repoRoot, startPoint)) {
+      console.warn(
+        `[chat-worktree] fetch origin/${baseBranch} failed (${e?.message || e}); ` +
+          `basing ${branch} on the last fetched ${startPoint} ` +
+          `(${await gitOps.revParse(repoRoot, startPoint)}) — it may be behind the remote`,
+      );
+      return startPoint;
+    }
+    console.warn(
+      `[chat-worktree] fetch origin/${baseBranch} failed (${e?.message || e}) and no local copy exists; ` +
+        `basing ${branch} on the app workspace's HEAD (${await gitOps.revParse(repoRoot, "HEAD")})`,
+    );
+    return undefined;
+  }
+}
+
+/** The upstream code a worktree is built on, as shown to the coder. */
+export interface WorktreeBase {
+  /** `origin/<default>` when known, else "HEAD" (no remote base to compare). */
+  ref: string;
+  commit: string;
+  /** Committer date, ISO 8601. */
+  date: string;
+  /** Commits `ref` has gained since `commit` (as of the last fetch); null when
+   * `ref` is HEAD itself or the count is unknown. */
+  behind: number | null;
+}
+
+/**
+ * Which upstream commit this worktree's work sits on: the merge-base of its
+ * HEAD with `origin/<default>`, plus how far that ref has moved on since.
+ * Uses refs already fetched (no network round trip when origin/HEAD or a
+ * default candidate is local). Falls back to the worktree's own HEAD when
+ * there is no remote base; null only when even that cannot be read.
+ */
+export async function describeWorktreeBase(repoRoot: string, worktree: string): Promise<WorktreeBase | null> {
+  try {
+    if (await gitOps.hasRemote(repoRoot, "origin")) {
+      const ref = `origin/${await resolveBaseBranch(repoRoot)}`;
+      const mergeBase = await gitOps.mergeBase(worktree, "HEAD", ref);
+      const summary = mergeBase ? await gitOps.commitSummary(worktree, mergeBase) : null;
+      if (mergeBase && summary) {
+        return { ref, ...summary, behind: await gitOps.countCommits(worktree, mergeBase, ref) };
+      }
+    }
+  } catch { /* no resolvable default branch — describe HEAD instead */ }
+  const head = await gitOps.commitSummary(worktree, "HEAD");
+  return head ? { ref: "HEAD", ...head, behind: null } : null;
+}
+
+/**
+ * The TaskWorkspace (coder_context.ts) for a tree the coder is about to run in:
+ * the per-task worktree (`isolated`) or the shared app workspace it fell back
+ * to. Never throws — a description that cannot be read is reported as unknown.
+ */
+export async function describeTaskWorkspace(
+  repoRoot: string,
+  path: string,
+  isolated: boolean,
+): Promise<{ path: string; branch: string | null; isolated: boolean; base: WorktreeBase | null }> {
+  const [branch, base] = await Promise.all([
+    gitOps.revParse(path, "--abbrev-ref HEAD").then((b) => (b && b !== "HEAD" ? b : null)).catch(() => null),
+    describeWorktreeBase(repoRoot, path).catch(() => null),
+  ]);
+  return { path, branch, isolated, base };
 }
 
 /**
