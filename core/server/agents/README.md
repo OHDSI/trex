@@ -388,9 +388,13 @@ to a reviewer model first (`service/auto-review.ts`, modelled on Codex's Guardia
 the user messages and the agent's tool calls and output, never its reasoning, and answers
 allow or deny under a written risk policy. An allow runs the call, and a deny returns the reason to the agent, which is told
 not to work around it. The gate still goes to the human when the review fails or times out, when
-it is a hard-tier action without explicit authorization, when it pushes to a default branch, or
-after 3 consecutive (or 10 total) denials in a turn. Decisions are kept in `agents.approvals` with
-`decided_by = 'auto-review'` and listed by `GET /eve/v1/session/<id>/auto-reviews?since=<iso>`.
+it is a hard-tier action without explicit authorization, when it is a medium-risk action the user
+did not authorize in substance, when it pushes to a default branch, or after 3 consecutive (or 10
+total) denials in a turn. A Bash command made only of recognised reads (`git status/log/diff/show`,
+`sed -n`, `cat`, `grep`, `find` without actions, ...; see `service/read-only-command.ts`) and in
+no escalate tier is allowed by rule without asking the reviewer. Decisions are kept in
+`agents.approvals` with `decided_by = 'auto-review'` (a rule's carry `review.rule`) and listed by
+`GET /eve/v1/session/<id>/auto-reviews?since=<iso>`.
 The reviewer uses `TREX_AUTO_REVIEW_MODEL` (`provider/model-id`) when set, else the agent's own
 model; use a capable model, not a small one. A relay can attach the people's own messages to a
 turn as `metadata.senderMessages: [{author, content}]`; the reviewer then takes authorization
