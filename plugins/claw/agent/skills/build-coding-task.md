@@ -66,7 +66,9 @@ too). After step 7, load `ship-coding-task` for steps 8-15.
    plan gate are fine; the engineering
    method is not one). Work runs in an isolated per-task git worktree, set up
    automatically and stable across turns — don't ask the coder for another one
-   of its own. A build output that has gone missing is routine: tell it to
+   of its own. It starts from a freshly fetched copy of the repo's default
+   branch, and the coder reports the base commit and date with its test results
+   — relay that with any "tests pass", so the team knows which code was tested. A build output that has gone missing is routine: tell it to
    rebuild and continue, don't ask the team.
    - **FULL track** — call `askCodeAgent`: "Implement the approved plan using
      your subagent-driven-development skill. Work through the tasks, build it,
