@@ -1,6 +1,6 @@
 // plugins/devx/functions/coder_context.test.ts
 import { assertEquals, assertStringIncludes } from "jsr:@std/assert";
-import { buildCoderContext, DEFAULT_MAX_STEPS } from "./coder_context.ts";
+import { buildCoderContext, buildWorktreeRule, DEFAULT_MAX_STEPS } from "./coder_context.ts";
 
 const base = { mode: "agent", settings: {} };
 
@@ -76,4 +76,61 @@ Deno.test("step budget: the channel floor lifts a lower setting", async () => {
 Deno.test("step budget: a setting above the channel floor is kept", async () => {
   const { maxSteps } = await buildCoderContext({ ...base, remoteChannel: true, settings: { max_steps: 500 } });
   assertEquals(maxSteps, 500);
+});
+
+// ---- <worktree-hygiene>: which tree the coder is in, and what it is built on
+
+const worktree = {
+  path: "/tmp/devx-workspaces/u/app/.worktrees/s1",
+  branch: "claw/s1",
+  isolated: true,
+  base: { ref: "origin/develop", commit: "0123456", date: "2026-12-16T09:30:00+00:00", behind: 3 },
+};
+
+Deno.test("without a described workspace the rule claims no isolation it cannot vouch for", () => {
+  const rule = buildWorktreeRule(undefined);
+  assertStringIncludes(rule, "<worktree-hygiene>");
+  assertEquals(rule.includes("isolated branch created for this task"), false);
+});
+
+Deno.test("a per-task worktree is named with its branch, base commit, date and drift", () => {
+  const rule = buildWorktreeRule(worktree);
+  assertStringIncludes(rule, worktree.path);
+  assertStringIncludes(rule, "claw/s1");
+  assertStringIncludes(rule, "based on origin/develop at 0123456 (2026-12-16)");
+  assertStringIncludes(rule, "3 newer commit(s)");
+  // The base must travel with every reported result.
+  assertStringIncludes(rule, "State this base (commit and date)");
+});
+
+Deno.test("inside a per-task worktree the coder is told not to create another one", () => {
+  const rule = buildWorktreeRule(worktree);
+  assertStringIncludes(rule, "Do NOT create another worktree");
+  assertStringIncludes(rule, "EnterWorktree");
+});
+
+Deno.test("an up-to-date base says so instead of reporting zero drift", () => {
+  const rule = buildWorktreeRule({ ...worktree, base: { ...worktree.base, behind: 0 } });
+  assertStringIncludes(rule, "tip of origin/develop as last fetched");
+});
+
+Deno.test("a fallback to the shared app workspace is stated, never dressed up as isolation", () => {
+  const rule = buildWorktreeRule({
+    path: "/tmp/devx-workspaces/u/app",
+    branch: "feature/old",
+    isolated: false,
+    base: { ref: "HEAD", commit: "fedcba9", date: "2026-07-01T00:00:00+00:00", behind: null },
+  });
+  assertStringIncludes(rule, "No isolated worktree could be set up");
+  assertStringIncludes(rule, "its HEAD is fedcba9 (2026-07-01)");
+  assertEquals(rule.includes("already in the isolated git worktree"), false);
+});
+
+Deno.test("an unknown base is reported as unknown", () => {
+  assertStringIncludes(buildWorktreeRule({ ...worktree, base: null }), "could not be determined");
+});
+
+Deno.test("the described workspace reaches the assembled channel prompt", async () => {
+  const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: true, taskWorkspace: worktree });
+  assertStringIncludes(systemPrompt, "based on origin/develop at 0123456 (2026-12-16)");
 });
