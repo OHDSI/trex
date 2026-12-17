@@ -1,6 +1,6 @@
 ---
 name: testing-d2e-ui
-description: Use after ANY Data2Evidence (d2e) UI change — drive the feature with Playwright to prove it works, and capture screenshots. The flow is build the app + overwrite the served resources at :41100, then exercise the real route with Playwright, signed in as the stack's provisioned test login. (For the interactive hot-reload preview panel, see d2e-ui-preview instead.)
+description: Use after ANY Data2Evidence (d2e) UI change — drive the feature with Playwright to prove it works, and capture screenshots. The flow is build the app + overwrite the served resources at :41100, then exercise the real route with Playwright + Logto login. (For the interactive hot-reload preview panel, see d2e-ui-preview instead.)
 ---
 
 # Testing / screenshotting d2e UI changes
@@ -117,58 +117,31 @@ the context — don't assume the overwrite failed.
 ## 2. Screenshot the served route (Playwright + login)
 Apps are served under the portal, e.g. portal shell at
 `https://localhost:41100/d2e/portal/`, micro-frontends at
-`…/d2e/portal/<route>/`. Save shots into `trex/screenshots/` (claw relays them with
-`postScreenshots`); `docker cp` them out if you owe someone a host path.
+`…/d2e/portal/<route>/`. Playwright is at `/usr/src/node_modules`; launch chromium with
+`executablePath: "/usr/lib/playwright-browsers/chromium-1217/chrome-linux64/chrome"`,
+`args: ["--no-sandbox"]`, context `ignoreHTTPSErrors: true`; run the script from
+`/usr/src` so bare `import { chromium } from "playwright"` resolves. Save shots into
+`trex/screenshots/` (claw relays them with `postScreenshots`); `docker cp` them out if
+you owe someone a host path.
 
-**Open the page with the helper next to this skill — it does the parts that are easy to
-get wrong:**
-```js
-// run with: node my-shot.mjs
-import { openSignedIn } from "/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs";
-const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/");
-await page.screenshot({ path: "trex/screenshots/portal.png", fullPage: true });
-await browser.close();
+**Use this scripted in-container flow, not MCP/agent browser tools.** Caddy's cert is
+self-signed and the MCP Playwright tools expose no `ignoreHTTPSErrors` option, so they
+fail outright with `net::ERR_CERT_AUTHORITY_INVALID`. The `ignoreHTTPSErrors: true` above
+only applies to a hand-written script. (Alternative: trust the root CA at
+`d2e-caddy-root-ca.crt`.)
+
+Login fields: the sign-in form's username input is `input[name="identifier"]`.
+
+The d2e + Logto flow is hardwired to `https://localhost:41100`, which in-container is
+the container itself — start a TCP proxy to caddy first (TLS passes through,
+SNI=`localhost`):
 ```
-**Do not write your own `chromium.launch()` for the served stack** — it cannot trust the
-local CA (Chromium ignores the system store and there is no `certutil`), so it fails with
-`ERR_CERT_AUTHORITY_INVALID`, and installing NSS tools or setting `ignoreHTTPSErrors` are
-both wrong answers. Use `openSignedIn()` (or `launch()` + `newWatchedPage()` from the same file for a
-signed-out check). Its key pinning is not skipping verification: the gateway is verified
-first, strictly, against the CA; Chromium is then told to accept that one verified key,
-and the certificate it actually holds is checked against it.
-
-It handles:
-- **Routing.** `https://localhost:41100` is the real origin, but nothing listens on it
-  inside this container — the gateway is `alp-caddy:443`. Chromium resolves the origin to
-  the gateway, so SNI, Host and every redirect stay on the real origin. No TCP proxy.
-- **TLS, strictly.** The gateway is verified in Node against the local CA bundle (chain
-  and hostname), then Chromium is pinned to that verified key. Do **not** use
-  `ignoreHTTPSErrors`: it would hand the test credential to whatever answers on that port.
-- **Sign-in, without the password ever entering the browser.** The page's own script
-  decides where a typed password goes, so the helper doesn't type it. Node exchanges the
-  provisioned login for a session itself — one TLS connection checked for chain,
-  `localhost` hostname AND the pinned key in the same handshake, `POST
-  /trex/auth/v1/token` with the password in the body, then `POST /trex/auth/v1/sync-cookie`
-  — following no redirects, and hands the browser only the resulting session cookie
-  before continuing the sign-in flow the page was in. Errors report a step and an HTTP
-  status, never a body; the password and access token are never returned or logged.
-- **Playwright/Chromium location.** Playwright is installed globally
-  (`/usr/local/lib/node_modules`); the browsers are in `/usr/lib/playwright-browsers`.
-  Your shell may not have `PLAYWRIGHT_BROWSERS_PATH` set — the helper sets it when it is
-  missing; set it yourself for any other Playwright use. Don't hard-code a `chromium-<n>`
-  path — it changes with every Playwright upgrade.
-
-**The test login comes from the stack, never from chat.** The devx stack provisions
-`ui-test@d2e.local` with the admin's D2E roles and a password that rotates every start,
-readable only by root at `/run/secrets/d2e-ui-test/username` and `.../password`. Use those
-paths: `D2E_UI_TEST_USERNAME_FILE` / `D2E_UI_TEST_PASSWORD_FILE` / `D2E_LOCAL_CA_BUNDLE` are
-set on trex but are NOT passed into your shell, so an empty variable does not mean the file
-is missing — the helper already falls back to the fixed paths and the system CA store. Read them in the test; never
-print them, never ask anyone to paste a password. If the files are missing, say so — the
-stack is not provisioning them — rather than asking for a credential.
-
-**Use this scripted flow, not MCP/agent browser tools:** those cannot be pinned to the
-verified gateway key, so they either fail on the local CA or would need TLS checks off.
+node -e 'const n=require("net");n.createServer(c=>{const u=n.connect(443,"alp-caddy");c.pipe(u);u.pipe(c);c.on("error",()=>u.destroy());u.on("error",()=>c.destroy())}).listen(41100,"127.0.0.1")' &
+```
+Then `goto` the route → it redirects to the Logto sign-in → fill the username + password
+fields with **`admin` / `Updatepassword12345`** → **Sign in** → back on the route
+authenticated (a `logout` control appears). Verified end-to-end (Atlas login; wizards
+build→overwrite→served-bundle-replaced).
 
 **Reaching the changed view.** Navigate the way a user does: after login, click
 "Demo dataset" to enter the researcher context, THEN go to the app's route. Deep-linking
