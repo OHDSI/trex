@@ -338,20 +338,32 @@ export const CROSS_WORKER_GRACE_MS = 30_000;
 // waits forever. Until a live event shows this worker runs the turn, poll the
 // DB and send the awaited turn's persisted events plus the boundary that live
 // delivery would have sent.
+//
+// `turnId` (the stream route's ?turnId=, the id a session route returned for
+// the message just sent) names the awaited turn outright. Without it the
+// awaited turn is whichever is latest at attach time — and a client that
+// attaches before its own turn's row exists would be handed the PREVIOUS
+// turn's boundary. With it, the poll waits for that turn's row to appear. The
+// boundary events carry the awaited turn's id so a client can check they are
+// about its turn (live session.waiting/session.failed carry none — see
+// channels/delivery.ts for why).
 async function startCrossWorkerFallback(opts: {
   store: Pick<AgentStore, "listEvents" | "getLatestTurn">;
   sessionId: string;
   startIndex: number;
   allRows: PersistedStep[];
   controller: ReadableStreamDefaultController<Uint8Array>;
+  turnId?: string;
 }): Promise<(() => void) | undefined> {
   const { store, sessionId, startIndex, allRows, controller } = opts;
   const latest = await store.getLatestTurn(sessionId).catch(() => null);
-  if (!latest) return undefined;
-  const recent = latest.finishedAt !== null && Date.now() - latest.finishedAt.getTime() < CROSS_WORKER_GRACE_MS;
-  if (latest.status !== "running" && !recent) return undefined;
+  if (!opts.turnId || latest?.id === opts.turnId) {
+    if (!latest) return undefined;
+    const recent = latest.finishedAt !== null && Date.now() - latest.finishedAt.getTime() < CROSS_WORKER_GRACE_MS;
+    if (latest.status !== "running" && !recent) return undefined;
+  }
 
-  const awaited = latest.id;
+  const awaited = opts.turnId ?? latest!.id;
   const sent = new Set<number>();
   allRows.forEach((_, i) => { if (i >= startIndex) sent.add(i); });
   let stopped = false;
@@ -380,8 +392,8 @@ async function startCrossWorkerFallback(opts: {
         (r.payload as { cancelled?: unknown } | null)?.cancelled !== true
       );
       controller.enqueue(ndjsonEncode(failure
-        ? { type: "session.failed", data: { sessionId, message: String((failure.payload as { message?: unknown } | null)?.message ?? "turn failed") } }
-        : { type: "session.waiting", data: { wait: "next-user-message" } }));
+        ? { type: "session.failed", data: { sessionId, turnId: awaited, message: String((failure.payload as { message?: unknown } | null)?.message ?? "turn failed") } }
+        : { type: "session.waiting", data: { wait: "next-user-message", turnId: awaited } }));
       stop();
     } catch {
       // A closed stream or a transient DB error; the next tick retries.
@@ -478,15 +490,43 @@ export interface StartTurnOpts {
   // every current AND future ingress point to remember to do it; this
   // doesn't.
   wokenByChildId?: string;
+  // The id the turn row gets if this message starts one — reserved by the
+  // session routes so they can hand it back before the row exists (see
+  // TurnStart). Unset, the database picks the id.
+  turnId?: string;
 }
+
+// What happened to the message startTurn was given, as soon as that is
+// decided — which is long before the turn ends, and before the turn row even
+// exists (a pre-turn compaction can take a whole model call). The session
+// routes return it so a client can tell ITS turn's events from an earlier
+// turn's: a stream attached from a cursor that lags the server's event index
+// replays the previous turn's message.completed/turn.completed, and a client
+// that takes the first terminal event it sees returns the previous turn's
+// reply while the new turn is still running.
+//
+//   started     — the message drives a new turn whose id is `turnId` (the id
+//                 reserved via StartTurnOpts.turnId when one was given).
+//   queued      — a turn was already running; the message waits in the
+//                 follow-up queue, which that turn's next step may steer in
+//                 or a turn chained after it will run.
+//   not-started — neither: the queue write failed or the turn was refused.
+export type TurnStart =
+  | { status: "started"; turnId?: string }
+  | { status: "queued"; runningTurnId: string }
+  | { status: "not-started" };
 
 function startTurn(
   deps: Deps,
   sessionId: string,
   message: unknown,
   opts: StartTurnOpts = {},
-) {
-  const { metadata, bearerToken, userId, onTurnCreated, seedHistory, wokenByChildId } = opts;
+): Promise<TurnStart> {
+  const { metadata, bearerToken, userId, onTurnCreated, seedHistory, wokenByChildId, turnId: reservedTurnId } = opts;
+  // First call wins; every exit of the IIFE below settles it at the latest
+  // when the IIFE ends (the .finally), so the promise never hangs.
+  let settle!: (start: TurnStart) => void;
+  const decided = new Promise<TurnStart>((resolve) => { settle = resolve; });
   // Fire and forget: the turn streams via publish(); errors land as error
   // events + failed turn status, never as unhandled rejections.
   (async () => {
@@ -624,6 +664,7 @@ function startTurn(
         // it for a reply that was lost would leave the turn revising with no
         // instruction, where a pending gate can still be answered.
         console.error(`agents: follow-up queue write failed for session ${sessionId} (message dropped):`, e);
+        settle({ status: "not-started" });
         return;
       }
       let deniedPendingGate = false;
@@ -662,6 +703,9 @@ function startTurn(
       // lets that ack say what actually happened instead of always
       // implying the ball is still in the running turn's court.
       publish(sessionId, { type: "message.queued", data: { text: asText(message), deniedPendingGate } });
+      // Settled last, so a caller that gets the answer sees the gate already
+      // decided as well.
+      settle({ status: "queued", runningTurnId: running.id });
       return;
     }
 
@@ -732,6 +776,12 @@ function startTurn(
     // fresh per REQUEST, not per model resolution within it. Synchronous, and
     // deliberately OUTSIDE the requeue guard below: it touches no queue.
     const hookCtx = buildHookCtx(deps, sessionId, metadata, bearerToken, userId);
+    // Decided: this message starts a turn. Settled here rather than at addTurn
+    // so a caller is not held up by the pre-turn work below (a compaction is a
+    // whole model call). If that work fails, the message is requeued and no
+    // row with this id is ever written — the turn a later message chains runs
+    // it instead, under its own id.
+    settle({ status: "started", ...(reservedTurnId ? { turnId: reservedTurnId } : {}) });
 
     // THE REQUEUE GUARD, and everything it has to cover.
     //
@@ -1011,6 +1061,7 @@ function startTurn(
             ...(wokenByChildId ? [] : [asText(message)]),
           ],
         }),
+        reservedTurnId,
       );
     } catch (e) {
       console.error(
@@ -1304,7 +1355,17 @@ function startTurn(
       // the id) means a turn ending LATE cannot unregister a newer turn's.
       clearTurnAbort(sessionId, abort);
     }
-  })().catch((e) => console.error("agents: turn crashed:", e));
+  })().catch((e) => console.error("agents: turn crashed:", e))
+    .finally(() => settle({ status: "not-started" }));
+  return decided;
+}
+
+// The fields a session route adds to its response for a TurnStart. Additive
+// only: older clients ignore them.
+function turnStartFields(start: TurnStart | undefined): Record<string, unknown> {
+  if (start?.status === "started" && start.turnId) return { turnId: start.turnId };
+  if (start?.status === "queued") return { queued: true, runningTurnId: start.runningTurnId };
+  return {};
 }
 
 // The cancel route's half of stopping a session: every child still running
@@ -1736,13 +1797,23 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         body.approvalMode === "auto" ? "auto" : "ask",
       );
       const deliveryId = body.message != null ? newDeliveryId() : undefined;
-      if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: withDeliveryId(body.metadata, deliveryId), bearerToken, userId: createdBy });
-      }
+      // Awaits only the queue decision (see TurnStart), never the turn.
+      const start = body.message != null
+        ? await startTurn(deps, sessionId, body.message, {
+          metadata: withDeliveryId(body.metadata, deliveryId),
+          bearerToken,
+          userId: createdBy,
+          turnId: crypto.randomUUID(),
+        })
+        : undefined;
       // eve returns separate sessionId/continuationToken handles (one owned by
       // the channel, one by the runtime — see COMPAT.md). We have no channel
       // layer, so continuationToken is the sessionId.
-      return json({ sessionId, continuationToken: sessionId, ...(deliveryId && { deliveryId }) }, 200, { "x-eve-session-id": sessionId });
+      return json(
+        { sessionId, continuationToken: sessionId, ...(deliveryId && { deliveryId }), ...turnStartFields(start) },
+        200,
+        { "x-eve-session-id": sessionId },
+      );
     }
 
     // Follow-up: POST /eve/v1/session/:id (eve's bare-id route, not our old
@@ -1810,13 +1881,20 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         }
       }
       const deliveryId = body.message != null ? newDeliveryId() : undefined;
+      let start: TurnStart | undefined;
       if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: withDeliveryId(body.metadata, deliveryId), bearerToken, userId: createdBy });
+        // Awaits only the queue decision (see TurnStart), never the turn.
+        start = await startTurn(deps, sessionId, body.message, {
+          metadata: withDeliveryId(body.metadata, deliveryId),
+          bearerToken,
+          userId: createdBy,
+          turnId: crypto.randomUUID(),
+        });
       }
       else if (!Array.isArray(body.inputResponses) && !approvalMode) {
         return json({ error: "message, inputResponses or approvalMode required" }, 400);
       }
-      return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }) }, 202);
+      return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }), ...turnStartFields(start) }, 202);
     }
 
     // Additive (not part of eve's documented HTTP surface — see COMPAT.md):
@@ -1960,6 +2038,10 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       // the eval-runner fallback) as an additive extension. See COMPAT.md.
       const startIndex = Number(url.searchParams.get("startIndex") ?? "0") || 0;
       const replayOnly = url.searchParams.get("replayOnly") === "1";
+      // Additive: the turn the caller is waiting for (a session route's
+      // `turnId`), so the cross-worker fallback awaits that turn and not
+      // whichever happened to be latest at attach time.
+      const awaitTurnId = url.searchParams.get("turnId") || undefined;
       // Hoisted so the abort listener and the stream's cancel() (consumer
       // detached without an abort event) share the same unsubscribe.
       let unsub: (() => void) | undefined;
@@ -2028,7 +2110,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
             try { controller.enqueue(ndjsonEncode(e)); } catch { unsub?.(); break; }
           }
           if (buffer.length === 0 && !detached) {
-            stopFallback = await startCrossWorkerFallback({ store, sessionId, startIndex, allRows, controller });
+            stopFallback = await startCrossWorkerFallback({ store, sessionId, startIndex, allRows, controller, turnId: awaitTurnId });
             // The consumer can detach while the fallback's first lookup is in flight.
             if (detached) stopFallback?.();
           }

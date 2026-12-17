@@ -96,8 +96,10 @@ export type AgentEvent =
   // turn to end. Persisted as a `user-message` step and replayed as this same
   // event, so it counts toward a replay cursor like any other stored step.
   | { type: "message.steered"; data: { turnId: string; text: string } }
-  | { type: "session.waiting"; data: { wait: "next-user-message" } }
-  | { type: "session.failed"; data: { sessionId: string; message: string } }
+  // turnId: set only by the stream route's cross-worker fallback, which knows
+  // which turn it is reporting on (handler.ts's startCrossWorkerFallback).
+  | { type: "session.waiting"; data: { wait: "next-user-message"; turnId?: string } }
+  | { type: "session.failed"; data: { sessionId: string; message: string; turnId?: string } }
   // Trex extension (not part of eve's documented vocabulary — see
   // COMPAT.md): an authored tool's ToolContext.emit(name, data) call,
   // published verbatim as `{name, payload: data}`. Persisted as an
