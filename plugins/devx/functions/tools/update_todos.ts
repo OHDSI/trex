@@ -1,16 +1,13 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition, AgentTodo } from "./types.ts";
+import { createSessionStore, hasChat } from "./chat_scope.ts";
 
 type TodoInput = { id: string; content?: string; status?: string };
 
 // devx.todos.chat_id is a NOT NULL uuid referencing devx.chats, so a run
-// without a chat (a channel session driven by the facilitator, or a chatId
-// that failed ownership verification and was blanked) has no row to key
-// its todos by. Those runs keep their list here instead, per agent session,
-// for the lifetime of the worker. Capped and FIFO-evicted (Map keeps
-// insertion order) to bound memory on a long-lived worker.
-const sessionTodos = new Map<string, AgentTodo[]>();
-const SESSION_TODOS_MAX = 500;
+// without a chat has no row to key its todos by. Those runs keep their list
+// in a session store instead (see chat_scope.ts).
+const sessionTodos = createSessionStore<AgentTodo[]>();
 
 // Applies a merge/replace update to an in-memory list with the same
 // semantics as the SQL path below: replace keeps only complete entries,
@@ -41,15 +38,9 @@ function applyTodos(current: AgentTodo[], mode: "merge" | "replace", inputTodos:
 }
 
 function updateSessionTodos(sessionId: string | undefined, mode: "merge" | "replace", inputTodos: TodoInput[]): AgentTodo[] {
-  // No session id either: nothing to keep the list across calls under, so
-  // the update applies to an empty list and is reported back as-is.
-  if (!sessionId) return applyTodos([], mode, inputTodos);
+  // Without a session id the update applies to an empty list and is
+  // reported back as-is (the store keeps nothing).
   const next = applyTodos(sessionTodos.get(sessionId) ?? [], mode, inputTodos);
-  sessionTodos.delete(sessionId);
-  if (sessionTodos.size >= SESSION_TODOS_MAX) {
-    const oldestKey = sessionTodos.keys().next().value;
-    if (oldestKey !== undefined) sessionTodos.delete(oldestKey);
-  }
   sessionTodos.set(sessionId, next);
   return next;
 }
@@ -95,7 +86,7 @@ export const updateTodosTool: ToolDefinition<{
   async execute(args, ctx) {
     const { mode, todos: inputTodos } = args;
 
-    if (!ctx.chatId) {
+    if (!hasChat(ctx)) {
       const currentTodos = updateSessionTodos(ctx.sessionId, mode, inputTodos);
       ctx.send({ type: "todos", todos: currentTodos });
       const completed = currentTodos.filter((t) => t.status === "completed").length;
