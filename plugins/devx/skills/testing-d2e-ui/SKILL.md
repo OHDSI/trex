@@ -1,6 +1,6 @@
 ---
 name: testing-d2e-ui
-description: Use after ANY Data2Evidence (d2e) UI change — drive the feature with Playwright to prove it works, and capture screenshots. The flow is build the app + overwrite the served resources at :41100, then exercise the real route with Playwright + Logto login. (For the interactive hot-reload preview panel, see d2e-ui-preview instead.)
+description: Use after ANY Data2Evidence (d2e) UI change — drive the feature with Playwright to prove it works, and capture screenshots. The flow is build the app, serve that build to your own browser context only, and exercise the real :41100 route with Playwright, signed in as the stack's provisioned test login. (For the interactive hot-reload preview panel, see d2e-ui-preview instead.)
 ---
 
 # Testing / screenshotting d2e UI changes
@@ -12,19 +12,26 @@ reproduction, a before/after). A build that compiles and a page that loads prove
 nothing about the feature — see "Testing the feature" below.
 
 For what the UI monorepo IS (frameworks, module federation, portal context props,
-styling), see the `d2e` skill. **Default flow for verifying a change: build the app
-and overwrite the served resources, then screenshot the real `:41100` route.** This is
-faithful (real config, backend data, login, portal shell, module-federation wiring —
-byte-for-byte what ships) and uniform across every app. The only cost is a build per
-change. Do NOT reach for a standalone dev server to take screenshots — most d2e apps
+styling), see the `d2e` skill. **Default flow for verifying a change: build the app,
+serve that build to your own browser context (`openSignedIn(url, { serve })`), and drive
+the real `:41100` route.** This is faithful (real config, backend data, login, portal
+shell, module-federation wiring — byte-for-byte what ships), uniform across every app,
+and touches nothing shared: other people using the stack keep seeing the deployed UI.
+The only cost is a build per change. Do NOT reach for a standalone dev server to take screenshots — most d2e apps
 render blank/404 on their own; the dev server is only for the interactive preview panel
 (`d2e-ui-preview`).
 
 ## 0. Prerequisites
 **`plugins/ui` means `<d2e repo>/plugins/ui`** — the **d2e** repo (Data2Evidence), NOT
-the trex repo this skill file lives in. Several d2e checkouts/worktrees may exist on the
-machine; use the one the stack is actually running (`docker inspect alp-trex` and read the
-bind-mount sources) — otherwise you edit one tree and screenshot another.
+the trex repo this skill file lives in — in **your worktree**.
+
+**Check your base before you trust a comparison.** The stack serves the user's checkout
+(`/usr/src/bundled-plugins/d2e-ui`, read-only for you), not your worktree. Run `git fetch
+origin && git log -1 --format='%h %ad' --date=short` and compare with `origin/develop`; put
+the base commit and its date in your first report. If the live UI differs from your
+build in anything **other than your change** (a label, a layout you didn't touch), your
+base and the served code have drifted: report that and stop — don't adjust the test to
+fit. A "pass" across two different codebases is not a pass.
 
 1. **Check the install is current**: a rollup error like `failed to resolve import
    "@fontsource-variable/…"` for a dep that IS declared in the app's `package.json` means
@@ -44,6 +51,10 @@ bind-mount sources) — otherwise you edit one tree and screenshot another.
    Verified: after this, `bun install --frozen-lockfile` completes (no lock churn) and
    `NODE_ENV=production bunx vite build` in `apps/concept-sets` succeeds in ~4s.
 
+   **`bun install` failing with `bzip2: Cannot exec`** (phantomjs-prebuilt) means the
+   image lacks `bzip2` — report it as an environment defect; installing it is a change
+   to the shared container, so ask first.
+
    **`node_modules` is gitignored.** Repairing it is environment maintenance, not a test
    mutation — **keep the fix, don't revert it**. Only revert edits to *tracked* files.
    And do not hand-unpack a tarball into `node_modules` to route around a failing install:
@@ -55,13 +66,13 @@ bind-mount sources) — otherwise you edit one tree and screenshot another.
 bunx nx run-many --targets=build --projects=@portal/components,@portal/plugin
 ```
 
-## 1. Build + overwrite the served resources (the default)
-trex serves each app's built assets from
-`/usr/src/bundled-plugins/d2e-ui/resources/<app>/` (writable). Each app's production
-build outputs to the workspace `plugins/ui/resources/<app>/` (see the app's
-`vite.config` `build.outDir`; portal is CRA and needs `PUBLIC_URL=/d2e/portal`).
+## 1. Build, then serve the build to your browser only (the default)
+Each app's production build outputs to `plugins/ui/resources/<app>/` in your worktree
+(see the app's `vite.config` `build.outDir`; portal is CRA and needs
+`PUBLIC_URL=/d2e/portal`). The stack serves the deployed copy at
+`https://localhost:41100/resources/<app>/…` (portal at `/d2e/portal/`).
 
-1. Edit the app source in the workspace (`plugins/ui/apps/<app>`).
+1. Edit the app source in your worktree (`plugins/ui/apps/<app>`).
 2. Build it with **bun** and **`NODE_ENV=production`** (both matter — see below):
    - Vite apps: `cd apps/<app> && NODE_ENV=production bunx vite build`
    - portal (CRA): `PUBLIC_URL=/d2e/portal bunx nx build portal` (react-scripts sets
@@ -78,70 +89,99 @@ build outputs to the workspace `plugins/ui/resources/<app>/` (see the app's
    `jsxDEV`, so a dev-JSX bundle crashes at mount with `TypeError: …jsxDEV is not a
    function` → blank content pane. Verify with `grep -c jsxDEV resources/<app>/lifecycles*.js`
    (must be 0). The d2e CI sets `NODE_ENV=production` globally; ad-hoc builds must set it.
-3. **Back up + overwrite** the served dir. Use these commands literally — the naive
-   forms are wrong (see below):
+3. **Serve it to your context only** and drive the route (§2):
+   ```js
+   const B = "<worktree>/plugins/ui/resources";
+   const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/", {
+     serve: { "/resources/concept-sets/": `${B}/concept-sets` },   // portal: { "/d2e/portal/": `${B}/portal` }
+   });
    ```
-   D=/usr/src/bundled-plugins/d2e-ui/resources/<app>
-   cp -r "$D" "$D.bak"
-   rm -rf "$D" && cp -r plugins/ui/resources/<app> "$D"   # replace, don't merge
-   ```
-   Copying *over* the existing dir is a **merge**, so stale content-hashed chunks from
-   the previous build survive alongside the new ones.
-4. Screenshot the served route (§2).
-5. **Restore**: `rm -rf "$D" && mv "$D.bak" "$D"`. A bare `mv "$D.bak" "$D"` while `$D`
-   still exists **nests** the backup inside it instead of replacing it. Verify: your
-   marker is gone and no `.bak` is left behind.
-6. **Check `git status`.** Some apps regenerate a **tracked** file during `vite build` —
+   Files in your build are served from it; anything else comes from the stack. Nothing on
+   disk changes, so there is nothing to restore.
+4. **Prove your build is what ran**: watch for a response from a file only your build has
+   (a new content hash, or grep your marker in the response body) before believing a
+   result either way.
+5. **Check `git status`.** Some apps regenerate a **tracked** file during `vite build` —
    e.g. concept-sets' `vite.config.ts` runs `basicSsl({ certDir: "./.devServer/cert" })`
-   on build, rewriting the tracked `apps/concept-sets/.devServer/cert/_cert.pem`. Simply
-   following this recipe dirties the tree; `git checkout --` the cert before you finish.
+   on build, rewriting the tracked `apps/concept-sets/.devServer/cert/_cert.pem`;
+   `git checkout --` it before you finish.
 
-Verify the overwrite took by grepping the served bundle for a unique string from your
-change before screenshotting.
+**Never overwrite `/usr/src/bundled-plugins/d2e-ui/resources/`** to test — that is the
+user's checkout and the UI everyone on the stack sees. If a test truly cannot work with a
+context-local build, say why and ask.
 
-**New code, not stale (verified).** trex serves these bundles from
-`https://localhost:41100/resources/<app>/…` (portal at `/d2e/portal/`, jobs at
-`/d2e/jobs/`) with `Cache-Control: public, max-age=0` + ETag, so browsers revalidate
-every load and get the fresh file after an overwrite — confirmed end-to-end that the
-overwritten bytes are served (not a stale server cache) for the fixed-name bundles
-`wizards`/`analysis-ui`/`notebook-ui` `lifecycles.js` and `concept-mapping/module.js`.
-Several apps additionally emit **content-hashed chunks** next to the fixed-name entry
-(concept-sets' `lifecycles.js` is only a ~250 kB shim; the app itself is in
-`lifecycles-<hash>.js`), and portal/jobs are fully hashed. Hashed names can't go stale by
-construction — and they make a **stronger** freshness proof: a new build yields a
-filename that did not exist before, so seeing the browser fetch it `200` rules out any
-cached artifact. Use a **fresh Playwright context** (no persistent profile) so
-there's no client-side cache either. If you ever DO see old code, hard-reload / clear
-the context — don't assume the overwrite failed.
+Use a **fresh browser context** (each `openSignedIn` is one) so nothing is cached.
 
 ## 2. Screenshot the served route (Playwright + login)
 Apps are served under the portal, e.g. portal shell at
 `https://localhost:41100/d2e/portal/`, micro-frontends at
-`…/d2e/portal/<route>/`. Playwright is at `/usr/src/node_modules`; launch chromium with
-`executablePath: "/usr/lib/playwright-browsers/chromium-1217/chrome-linux64/chrome"`,
-`args: ["--no-sandbox"]`, context `ignoreHTTPSErrors: true`; run the script from
-`/usr/src` so bare `import { chromium } from "playwright"` resolves. Save shots into
-`trex/screenshots/` (claw relays them with `postScreenshots`); `docker cp` them out if
-you owe someone a host path.
+`…/d2e/portal/<route>/`. Save shots into `trex/screenshots/` (claw relays them with
+`postScreenshots`).
 
-**Use this scripted in-container flow, not MCP/agent browser tools.** Caddy's cert is
-self-signed and the MCP Playwright tools expose no `ignoreHTTPSErrors` option, so they
-fail outright with `net::ERR_CERT_AUTHORITY_INVALID`. The `ignoreHTTPSErrors: true` above
-only applies to a hand-written script. (Alternative: trust the root CA at
-`d2e-caddy-root-ca.crt`.)
-
-Login fields: the sign-in form's username input is `input[name="identifier"]`.
-
-The d2e + Logto flow is hardwired to `https://localhost:41100`, which in-container is
-the container itself — start a TCP proxy to caddy first (TLS passes through,
-SNI=`localhost`):
+**Open the page with the helper next to this skill — it does the parts that are easy to
+get wrong:**
+```js
+// run with: node my-shot.mjs
+import { openSignedIn } from "/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs";
+const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/", { serve });
+try {
+  await page.screenshot({ path: "trex/screenshots/portal.png", fullPage: true });
+} finally {
+  await browser.close();
+}
 ```
-node -e 'const n=require("net");n.createServer(c=>{const u=n.connect(443,"alp-caddy");c.pipe(u);u.pipe(c);c.on("error",()=>u.destroy());u.on("error",()=>c.destroy())}).listen(41100,"127.0.0.1")' &
-```
-Then `goto` the route → it redirects to the Logto sign-in → fill the username + password
-fields with **`admin` / `Updatepassword12345`** → **Sign in** → back on the route
-authenticated (a `logout` control appears). Verified end-to-end (Atlas login; wizards
-build→overwrite→served-bundle-replaced).
+**The helper's API** (`/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs` — no
+need to read its source):
+
+| export | what it does |
+|---|---|
+| `openSignedIn(url, { serve? })` → `{ browser, page }` | launch, optional `serveLocalBuilds`, sign in, land on `url` |
+| `serveLocalBuilds(context, serve)` | serve local build dirs to one context (§1) |
+| `launch()` / `newWatchedPage(browser)` | a pinned browser and page, signed out |
+| `signIn(browser, page, url)` | sign an existing page in |
+| `portalAuthorization(page)` | the portal's `Bearer …` header, in memory only |
+| `fetchAsPortal(page, "/same-origin/path", init?)` → `{ status, body }` | call an authenticated route as the portal |
+| `ORIGIN` | `https://localhost:41100` |
+
+You do not need to set `D2E_*` or `PLAYWRIGHT_BROWSERS_PATH` before running it.
+**Do not write your own `chromium.launch()` for the served stack** — it cannot trust the
+local CA (Chromium ignores the system store and there is no `certutil`), so it fails with
+`ERR_CERT_AUTHORITY_INVALID`, and installing NSS tools or setting `ignoreHTTPSErrors` are
+both wrong answers. Use `openSignedIn()` (or `launch()` + `newWatchedPage()` from the same file for a
+signed-out check). Its key pinning is not skipping verification: the gateway is verified
+first, strictly, against the CA; Chromium is then told to accept that one verified key,
+and the certificate it actually holds is checked against it.
+
+It handles:
+- **Routing.** `https://localhost:41100` is the real origin, but nothing listens on it
+  inside this container — the gateway is `alp-caddy:443`. Chromium resolves the origin to
+  the gateway, so SNI, Host and every redirect stay on the real origin. No TCP proxy.
+- **TLS, strictly.** The gateway is verified in Node against the local CA bundle (chain
+  and hostname), then Chromium is pinned to that verified key. Do **not** use
+  `ignoreHTTPSErrors`: it would hand the test credential to whatever answers on that port.
+- **Sign-in, without the password ever entering the browser.** The page's own script
+  decides where a typed password goes, so the helper doesn't type it. Node exchanges the
+  provisioned login for a session itself — one TLS connection checked for chain,
+  `localhost` hostname AND the pinned key in the same handshake, `POST
+  /trex/auth/v1/token` with the password in the body, then `POST /trex/auth/v1/sync-cookie`
+  — following no redirects, and hands the browser only the resulting session cookie
+  before continuing the sign-in flow the page was in. Errors report a step and an HTTP
+  status, never a body; the password and access token are never returned or logged.
+- **Playwright/Chromium location.** Playwright is installed globally
+  (`/usr/local/lib/node_modules`); the browsers are in `/usr/lib/playwright-browsers`.
+  Your shell may not have `PLAYWRIGHT_BROWSERS_PATH` set — the helper sets it when it is
+  missing; set it yourself for any other Playwright use. Don't hard-code a `chromium-<n>`
+  path — it changes with every Playwright upgrade.
+
+**The test login comes from the stack, never from chat.** The devx stack provisions
+`ui-test@d2e.local` and a password that rotates every start, at
+`/run/secrets/d2e-ui-test/username` and `.../password`. **Let the helper read them** — it
+does so in-process and never returns or logs the password. Don't read, `cat` or print
+those files yourself, and never ask anyone to paste a password. If sign-in fails because
+the files are missing, say so — the stack is not provisioning them.
+
+**Use this scripted flow, not MCP/agent browser tools:** those cannot be pinned to the
+verified gateway key, so they either fail on the local CA or would need TLS checks off.
 
 **Reaching the changed view.** Navigate the way a user does: after login, click
 "Demo dataset" to enter the researcher context, THEN go to the app's route. Deep-linking
@@ -174,7 +214,7 @@ and mapping both ship a `ScanDataDialog`, and the portal-hosted copy may not be 
 you edited.
 
 ## Per-app render map (where each UI mounts + how to screenshot it)
-Verified end-to-end (edit → `NODE_ENV=production bunx vite build` → overwrite →
+Verified end-to-end (edit → `NODE_ENV=production bunx vite build` → served →
 Playwright, marker rendered): **portal, concept-sets, analysis-ui, notebook-ui,
 wizards, jobs, vue-mri-ui-lib, webr-notebook, flow, mapping, concept-mapping** —
 i.e. every runnable app (`mri-pa-ui` is a library with no UI).
