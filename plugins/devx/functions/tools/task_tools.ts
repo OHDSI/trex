@@ -1,5 +1,16 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition } from "./types.ts";
+import { createSessionStore, hasChat, noChatError } from "./chat_scope.ts";
+
+// devx.agent_todos.chat_id is a NOT NULL uuid referencing devx.chats, so a
+// run without a chat (see chat_scope.ts) keeps its tasks per agent session
+// in memory instead, with the same fields the table has.
+type SessionTask = { id: string; content: string; status: string; created_at: string; updated_at: string };
+const sessionTasks = createSessionStore<SessionTask[]>();
+
+function findSessionTask(ctx, taskId: string): SessionTask | undefined {
+  return sessionTasks.get(ctx.sessionId)?.find((t) => t.id === taskId);
+}
 
 export const taskCreateTool: ToolDefinition<{
   subject: string;
@@ -35,6 +46,15 @@ export const taskCreateTool: ToolDefinition<{
     const { subject, description, status = "pending" } = args;
     const content = description ? `${subject}: ${description}` : subject;
 
+    if (!hasChat(ctx)) {
+      // Nowhere to keep the task across calls without a session either.
+      if (!ctx.sessionId) return noChatError("TaskCreate", "Track work with TodoWrite instead.");
+      const now = new Date().toISOString();
+      const tasks = sessionTasks.get(ctx.sessionId) ?? [];
+      sessionTasks.set(ctx.sessionId, [...tasks, { id: crypto.randomUUID(), content, status, created_at: now, updated_at: now }]);
+      return `Task created: ${subject}`;
+    }
+
     await ctx.sql(
       `INSERT INTO devx.agent_todos (chat_id, content, status) VALUES ($1, $2, $3)`,
       [ctx.chatId, content, status],
@@ -67,9 +87,12 @@ export const taskGetTool: ToolDefinition<{
     const { task_id } = args;
 
     // Scoped to the conversation like TaskStop: an id alone must not reach
-    // another chat's task; an empty chatId is an unverified chat.
-    if (!ctx.chatId) {
-      return `Task not found: ${task_id}`;
+    // another chat's task. Without a chat only this session's tasks are
+    // visible.
+    if (!hasChat(ctx)) {
+      const task = findSessionTask(ctx, task_id);
+      if (!task) return `Task not found: ${task_id}`;
+      return `Task ${task.id}:\n  Content: ${task.content}\n  Status: ${task.status}\n  Created: ${task.created_at}\n  Updated: ${task.updated_at}`;
     }
     const result = await ctx.sql(
       `SELECT id, content, status, created_at, updated_at FROM devx.agent_todos WHERE id = $1 AND chat_id = $2`,
@@ -98,10 +121,12 @@ export const taskListTool: ToolDefinition<Record<string, never>> = {
   modifiesState: false,
 
   async execute(_args, ctx) {
-    const result = await ctx.sql(
-      `SELECT id, content, status FROM devx.agent_todos WHERE chat_id = $1 ORDER BY created_at ASC`,
-      [ctx.chatId],
-    );
+    const result = hasChat(ctx)
+      ? await ctx.sql(
+        `SELECT id, content, status FROM devx.agent_todos WHERE chat_id = $1 ORDER BY created_at ASC`,
+        [ctx.chatId],
+      )
+      : { rows: sessionTasks.get(ctx.sessionId) ?? [] };
 
     if (result.rows.length === 0) {
       return "No tasks found for this conversation.";
@@ -161,9 +186,15 @@ export const taskUpdateTool: ToolDefinition<{
       return "No updates provided. Specify status or content to update.";
     }
     // Scoped to the conversation like TaskStop: an id alone must not reach
-    // another chat's task; an empty chatId is an unverified chat.
-    if (!ctx.chatId) {
-      return `Error: task ${task_id} not found in this conversation (no verified chat)`;
+    // another chat's task. Without a chat only this session's tasks are
+    // reachable.
+    if (!hasChat(ctx)) {
+      const task = findSessionTask(ctx, task_id);
+      if (!task) return `Error: task ${task_id} not found in this conversation`;
+      if (status) task.status = status;
+      if (content) task.content = content;
+      task.updated_at = new Date().toISOString();
+      return "Task updated";
     }
     params.push(task_id, ctx.chatId);
     const result = await ctx.sql(
@@ -201,10 +232,16 @@ export const taskStopTool: ToolDefinition<{
     const { task_id } = args;
 
     // Scoped to the conversation like TaskCreate/TaskList: an id alone must
-    // not reach another chat's task. An empty chatId means the chat could not
-    // be verified as the caller's, so nothing is deleted.
-    if (!ctx.chatId) {
-      return `Error: task ${task_id} not found in this conversation (no verified chat)`;
+    // not reach another chat's task. Without a chat (none, or one that could
+    // not be verified as the caller's) only this session's tasks are
+    // reachable, and the DB is never touched.
+    if (!hasChat(ctx)) {
+      const tasks = sessionTasks.get(ctx.sessionId) ?? [];
+      if (!tasks.some((t) => t.id === task_id)) {
+        return `Error: task ${task_id} not found in this conversation`;
+      }
+      sessionTasks.set(ctx.sessionId, tasks.filter((t) => t.id !== task_id));
+      return "Task removed";
     }
     const result = await ctx.sql(
       `DELETE FROM devx.agent_todos WHERE id = $1 AND chat_id = $2 RETURNING id`,

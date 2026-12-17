@@ -230,12 +230,34 @@ for (const { name, wrapped, legacy } of ENTRIES) {
 // without a live Trex worker / real network egress.
 // ---------------------------------------------------------------------------
 
+// A sql fn that verifies chat ownership (the SELECT toDevxCtx issues against
+// devx.chats) and records every other query, so a smoke exercises the tool's
+// own chat-scoped call with a verified chat.
+function ownedChatSql(calls: unknown[]) {
+  return (q: string, params?: unknown[]) => {
+    if (/^SELECT 1 FROM devx\.chats/.test(q)) return Promise.resolve({ rows: [{ ok: true }] });
+    calls.push([q, params]);
+    return Promise.resolve({ rows: [] });
+  };
+}
+
 Deno.test("smoke [chat-meta family]: SetChatSummary.execute reaches ctx.sql and returns the summary", async () => {
   const calls: unknown[] = [];
   const ctx = fakeToolContext({
-    // No chatId: this smoke is about SetChatSummary's own ctx.sql call, not
-    // toDevxCtx's chat-ownership verification (context.test.ts covers that
-    // directly) — a chatId here would add a second, unrelated sql call.
+    userId: "u-summary",
+    metadata: { mode: "build", chatId: "c-summary" },
+    sql: ownedChatSql(calls),
+  });
+  const result = await (SetChatSummaryTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
+    .execute({ summary: "batch b smoke" }, ctx);
+  assertEquals(result, 'Chat summary set to: "batch b smoke"');
+  assertEquals(calls.length, 1);
+  assertEquals((calls[0] as [string, unknown[]])[1], ["batch b smoke", "c-summary", "u-summary"]);
+});
+
+Deno.test("smoke [chat-meta family]: SetChatSummary without a chat stores nothing and does not fail", async () => {
+  const calls: unknown[] = [];
+  const ctx = fakeToolContext({
     metadata: { mode: "build", chatId: "" },
     sql: (q: string, params?: unknown[]) => {
       calls.push([q, params]);
@@ -243,9 +265,9 @@ Deno.test("smoke [chat-meta family]: SetChatSummary.execute reaches ctx.sql and 
     },
   });
   const result = await (SetChatSummaryTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
-    .execute({ summary: "batch b smoke" }, ctx);
-  assertEquals(result, 'Chat summary set to: "batch b smoke"');
-  assertEquals(calls.length, 1);
+    .execute({ summary: "channel run" }, ctx);
+  assertEquals(result, "No devx chat in this session; summary not stored.");
+  assertEquals(calls, []);
 });
 
 Deno.test("smoke [system family]: ReadLogs.execute finds no log file in a fresh real workspace and says so", async () => {
@@ -256,12 +278,29 @@ Deno.test("smoke [system family]: ReadLogs.execute finds no log file in a fresh 
 });
 
 Deno.test("smoke [db family]: ExecuteSQL.execute rejects when no app database is registered (ctx.sql boundary, no duckdb needed)", async () => {
-  const ctx = fakeToolContext();
+  const ctx = fakeToolContext({ userId: "u-sql", metadata: { mode: "build", chatId: "c-sql" }, sql: ownedChatSql([]) });
   await assertRejects(
     () => (ExecuteSQLTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> }).execute({ sql: "select 1" }, ctx),
     Error,
     "No database found for this app",
   );
+});
+
+Deno.test("smoke [db family]: ExecuteSQL without a chat rejects before any query", async () => {
+  const calls: unknown[] = [];
+  const ctx = fakeToolContext({
+    metadata: { mode: "build" },
+    sql: (q: string) => {
+      calls.push(q);
+      return Promise.resolve({ rows: [] });
+    },
+  });
+  await assertRejects(
+    () => (ExecuteSQLTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> }).execute({ sql: "select 1" }, ctx),
+    Error,
+    "not available in channel sessions",
+  );
+  assertEquals(calls, []);
 });
 
 Deno.test("smoke [plan-mode family]: EnterPlanMode.execute sends mode_change and returns the fixed message", async () => {

@@ -5,6 +5,7 @@
  */
 
 import type { ToolDefinition } from "./types.ts";
+import { hasChat, noChatError } from "./chat_scope.ts";
 import { assertEncryptionMigrated, assertProviderConfigEncryptionMigrated, readProviderKey } from "../provider_key.ts";
 import { assertProviderSupported, isNoKeyProvider } from "../provider_support.ts";
 
@@ -40,6 +41,10 @@ export const spawnAgentTool: ToolDefinition<{
 
   async execute(args, ctx) {
     const { agent_name, task } = args;
+
+    // devx.subagent_runs.parent_chat_id is NOT NULL, and the subagent resolves
+    // its consents through the parent's chat.
+    if (!hasChat(ctx)) return noChatError("Agent");
 
     // Look up agent definition
     const agentResult = await ctx.sql(
