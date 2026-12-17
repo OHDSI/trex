@@ -255,3 +255,50 @@ export async function signIn(browser, page, url) {
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Calling authenticated d2e routes as the signed-in portal
+
+/**
+ * The portal attaches `Authorization: Bearer …` to its API calls in JavaScript;
+ * the session cookie alone gets 401. Take that header from one of the portal's
+ * own requests to the origin. The token stays in memory — never print or
+ * return it.
+ */
+export async function portalAuthorization(page, { timeout = 20000 } = {}) {
+  if (page.d2ePortalAuth) return page.d2ePortalAuth;
+  const auth = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      page.off("request", onRequest);
+      reject(new Error("the portal made no authenticated request to capture a session from"));
+    }, timeout);
+    const onRequest = (r) => {
+      const a = r.headers()["authorization"];
+      if (a && /^bearer /i.test(a) && new URL(r.url()).origin === ORIGIN) {
+        clearTimeout(timer);
+        page.off("request", onRequest);
+        resolve(a);
+      }
+    };
+    page.on("request", onRequest);
+    page.goto(`${ORIGIN}/d2e/portal/`, { waitUntil: "load" }).catch(() => {});
+  });
+  page.d2ePortalAuth = auth;
+  return auth;
+}
+
+/**
+ * Call a same-origin d2e route as the signed-in portal would. `path` must be a
+ * path on the origin (e.g. "/d2e/system-portal/dataset/list"). Returns
+ * { status, body }; the token is attached inside the page and never returned.
+ */
+export async function fetchAsPortal(page, path, init = {}) {
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
+    throw new Error("fetchAsPortal takes a same-origin path such as /d2e/...");
+  }
+  const auth = await portalAuthorization(page);
+  return page.evaluate(async ([p, i, a]) => {
+    const r = await fetch(p, { ...i, headers: { ...(i.headers ?? {}), authorization: a } });
+    return { status: r.status, body: await r.text() };
+  }, [path, init, auth]);
+}
