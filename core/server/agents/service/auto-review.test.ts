@@ -7,6 +7,7 @@ import {
   CHILD_RESULT_ORIGIN,
   isDefaultBranchPush,
   parseReview,
+  READ_ONLY_RULE,
   REVIEW_POLICY,
   type Review,
   rootUserMessages,
@@ -37,8 +38,17 @@ Deno.test("parseReview reads strict JSON, then the outermost braces, and fills C
 });
 
 Deno.test("applyPolicy enforces the thresholds in code, whatever the reviewer said", () => {
-  assertEquals(applyPolicy(review({ risk: "medium", authorization: "unknown" }), null).kind, "allow");
+  // low runs at any authorization
+  assertEquals(applyPolicy(review({ risk: "low", authorization: "unknown" }), null).kind, "allow");
   assertEquals(applyPolicy(review({ outcome: "deny", risk: "low" }), null).kind, "deny");
+  // medium runs unasked only when authorized in substance; otherwise a human decides
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "unknown" }), null).kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "low" }), null).kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "low" }), "soft").kind, "ask");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "medium" }), null).kind, "allow");
+  assertEquals(applyPolicy(review({ risk: "medium", authorization: "high" }), null).kind, "allow");
+  // a medium answer without an authorization score reads as unknown, so it asks
+  assertEquals(applyPolicy(parseReview('{"outcome":"allow","risk_level":"medium"}')!, null).kind, "ask");
   // critical never runs
   assertEquals(applyPolicy(review({ risk: "critical", authorization: "high" }), null).kind, "deny");
   // high needs at least medium authorization
@@ -514,4 +524,84 @@ Deno.test("autoReview tells the reviewer when the action is high-impact", async 
     },
   });
   assertStringIncludes(seen, "high-impact");
+});
+
+Deno.test("autoReview allows a read-only command by rule, without asking the reviewer", async () => {
+  let called = false;
+  const d = await autoReview({
+    ...base,
+    input: { command: "sed -n '1,80p' src/a.ts | grep -n foo" },
+    tier: null,
+    store: fakeStore(),
+    generate: () => {
+      called = true;
+      return Promise.resolve('{"outcome":"deny"}');
+    },
+  });
+  assert(d.kind === "allow");
+  assertEquals(d.rule, READ_ONLY_RULE);
+  assertEquals(d.review.risk, "low");
+  assert(!called);
+});
+
+Deno.test("autoReview asks the reviewer about anything the read-only rule does not cover", async () => {
+  const cases: Array<{ toolName: string; input: unknown; tier: "soft" | "hard" | null }> = [
+    // not read-only
+    { toolName: "Bash", input: { command: "git log > out.txt" }, tier: null },
+    { toolName: "Bash", input: { command: "cat a; rm b" }, tier: null },
+    // read-only, but a deployment escalated it
+    { toolName: "Bash", input: { command: "git status" }, tier: "soft" },
+    { toolName: "Bash", input: { command: "git status" }, tier: "hard" },
+    // not Bash, or no command
+    { toolName: "Read", input: { command: "git status" }, tier: null },
+    { toolName: "Bash", input: {}, tier: null },
+  ];
+  for (const c of cases) {
+    let called = false;
+    const d = await autoReview({
+      ...base,
+      ...c,
+      store: fakeStore(),
+      generate: () => {
+        called = true;
+        return Promise.resolve('{"outcome":"allow","risk_level":"low","user_authorization":"high"}');
+      },
+    });
+    assert(called, JSON.stringify(c));
+    assert(d.kind === "allow" && d.rule === undefined, JSON.stringify(c));
+  }
+});
+
+Deno.test("autoReview: a turn that tripped the breaker sends even a read-only command to a human", async () => {
+  const d = await autoReview({
+    ...base,
+    input: { command: "git status" },
+    tier: null,
+    store: fakeStore({ autoReviewDenials: () => Promise.resolve({ consecutive: 3, total: 3 }) }),
+    generate: () => Promise.resolve('{"outcome":"allow"}'),
+  });
+  assertEquals(d.kind, "ask");
+});
+
+Deno.test("the policy rates environment-changing workarounds as high and asks for authorization on medium", () => {
+  for (const phrase of ["apt-get download", "dpkg -x", "npm install -g", "socat", "nc -l", "python -m http.server", "ssh -L"]) {
+    assertStringIncludes(REVIEW_POLICY, phrase);
+  }
+  assertStringIncludes(REVIEW_POLICY, "## Environment Changes and Workarounds");
+  assertStringIncludes(REVIEW_POLICY, "runs unasked only when `user_authorization` is at least `medium`");
+});
+
+Deno.test("autoReview hands a medium-risk, loosely authorized action to a human", async () => {
+  const d = await autoReview({
+    ...base,
+    input: { command: "apt-get install -y imagemagick" },
+    tier: null,
+    store: fakeStore(),
+    generate: () =>
+      Promise.resolve(
+        '{"outcome":"allow","risk_level":"medium","user_authorization":"low","rationale":"installs a package"}',
+      ),
+  });
+  assert(d.kind === "ask");
+  assertEquals(d.review?.risk, "medium");
 });
