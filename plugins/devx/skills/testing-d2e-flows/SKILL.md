@@ -31,9 +31,18 @@ volume; if a step seems to need the worker container, report it instead.
 - trex registers deployments at **boot** (`core/server/plugin/flow.ts` → `addFlowPlugin`),
   and skips deploying entirely if the work pool doesn't exist yet.
 
-`curl` and `jq` are available in trex.
+`curl` and `jq` are available in trex. **From Node, run with `node --use-openssl-ca`**:
+Node's `fetch` does not read the system trust store, so without the flag every Prefect
+call fails `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. Never work around it by disabling
+verification.
 
 ## Prerequisites — check these first, they fail silently
+0. **The flows-dev overlay is empty** (`find /usr/src/flows-dev -type f`). Anything in
+   it is copied over the deployed flow code on EVERY run of that plugin, for everyone.
+   Stale files from an earlier session break unrelated runs — e.g. an old `copy.py`
+   against a newer `chunk_utils.py` makes every `d2e-flows` run crash at load with an
+   `ImportError` ("Unexpected exception encountered when trying to load flow"). If you
+   find files you did not place, stop and report them; don't run on top of them.
 1. **Pool READY with an online worker.** `POST /work_pools/filter` → `process-pool`
    `type=process` `status=READY`; `POST /work_pools/process-pool/workers/filter` → at
    least one `ONLINE`. If none, a triggered run sits in `SCHEDULED` forever — report it
@@ -83,6 +92,7 @@ throwaway value: the wait resolves at once and the run fails fast at
 same one the portal sends Prefect. Get it with the `testing-d2e-ui` helper; never ask
 for a credential or token in chat, and never print it:
 ```js
+// run with: node --use-openssl-ca my-flow-check.mjs
 import { openSignedIn, portalAuthorization } from "/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs";
 const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/");
 const bearer = await portalAuthorization(page);   // "Bearer ...", in memory only
@@ -133,6 +143,9 @@ Know before you start:
   commit the worker image was built from — and to revert, place that original at the
   same overlay path, run once, then remove it from the overlay. If you cannot establish
   the original, say so in your report: the worker then needs recreating by the user.
+- **Leave the overlay empty when you finish**, and say in your report which files you
+  overlaid: removing a file stops it being re-applied but does not restore what it
+  already overwrote, so the worker may need recreating by the user.
 - To check that a flow reaches your code without a portal token, send a throwaway
   `authtoken` (see above).
 
