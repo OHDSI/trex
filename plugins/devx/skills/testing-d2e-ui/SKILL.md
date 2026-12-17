@@ -180,6 +180,11 @@ does so in-process and never returns or logs the password. Don't read, `cat` or 
 those files yourself, and never ask anyone to paste a password. If sign-in fails because
 the files are missing, say so — the stack is not provisioning them.
 
+The login has **researcher-level access** by default (datasets, cohorts, concept sets,
+dashboards — no system or user administration). If the page you need is an admin page
+and you get `/no-access` or `403`, don't look for another credential: report that the
+stack needs `D2E_UI_TEST_ACCESS=admin` (the user's setting).
+
 **Use this scripted flow, not MCP/agent browser tools:** those cannot be pinned to the
 verified gateway key, so they either fail on the local CA or would need TLS checks off.
 
