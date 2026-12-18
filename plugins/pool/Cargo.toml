@@ -21,3 +21,4 @@ arrow-ipc = "59"
 arrow-schema = "59"
 arrow-array = "59"
 trex-db-client = { path = "../db-client" }
+libc = "0.2"

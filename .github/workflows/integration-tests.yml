@@ -289,8 +289,8 @@ jobs:
             tests: test_fhir_standalone.py
 
           - name: hana
-            exts: pool hana
-            tests: test_hana_standalone.py
+            exts: pool hana pgwire
+            tests: test_hana_standalone.py test_hana_pushdown.py
             libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |
@@ -307,6 +307,10 @@ jobs:
               docker logs trex-hana 2>&1 | tail -20
               exit 1
             service-down: docker compose -f integration-tests/docker-compose.hana.yml down -v
+            # The plugin's own tests against the live HANA (pushdown rewriter).
+            cargo-test-dir: plugins/hana
+            cargo-test: cargo test --test hana_integration test_pushdown_rewrite -- --nocapture
+            cargo-test-env-url: hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check
     steps:
       - uses: actions/checkout@v4
 
@@ -374,6 +378,13 @@ jobs:
       - name: Wait for service
         if: matrix.service-wait
         run: ${{ matrix.service-wait }}
+
+      - name: Run plugin tests against the service
+        if: matrix.cargo-test
+        working-directory: ${{ matrix.cargo-test-dir }}
+        env:
+          HANA_TEST_URL: ${{ matrix.cargo-test-env-url }}
+        run: ${{ matrix.cargo-test }}
 
       - name: Setup test environment
         run: make configure

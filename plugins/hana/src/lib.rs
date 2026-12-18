@@ -6,12 +6,14 @@ use duckdb_neo::{
 };
 use std::error::Error;
 
+mod hana_attach_registry;
 mod hana_scan;
 mod hana_execute;
 mod hana_materialize;
 mod hana_catalog;
 mod hana_passthrough;
 mod hana_pushdown;
+mod hana_rewrite;
 mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
@@ -19,10 +21,11 @@ pub mod hana_session_pool;
 pub use hana_scan::{
     validate_hana_connection, parse_hana_url, safe_hana_connect, redact_url_password,
     HanaError, LogLevel, HanaLogger,
-    HanaScanVTab, HanaScanBindData, HanaScanInitData,
+    HanaScanVTab, HanaScanAttachedVTab, HanaScanBindData, HanaScanInitData,
 };
 pub use hana_execute::{execute_hana_statement, HanaExecuteScalar};
 pub use hana_session_pool::HanaEvictSessionScalar;
+pub use hana_rewrite::{trex_hana_pushdown_free, trex_hana_pushdown_rewrite, TrexHanaPushdown};
 pub use hana_materialize::{run_materialize, HanaMaterializeCohortScalar};
 pub use hana_write::{delete_rows, HanaInsert};
 pub use hdbconnect::Connection as HanaConnection;
@@ -33,6 +36,21 @@ pub use hdbconnect::Connection as HanaConnection;
 pub mod catalog_parity {
     pub use crate::hana_catalog::{load_schema_columns, scan_query, SchemaColumns, TableColumns};
     pub use crate::hana_scan::scan_columns;
+}
+
+/// The attach registry, for checking the pushdown rewriter against a live HANA without an engine. Not a stable
+/// interface.
+#[doc(hidden)]
+pub mod attach_registry {
+    /// Registers `url` under `alias` as `ATTACH url AS alias (TYPE hana)` does; returns the registration's generation.
+    pub fn register(alias: &str, url: &str) -> u64 {
+        crate::hana_attach_registry::register(alias, url, None, None)
+    }
+
+    /// Ends the registration of `alias` made with `generation`, as DETACH does.
+    pub fn unregister(alias: &str, generation: u64) {
+        crate::hana_attach_registry::unregister(alias, generation)
+    }
 }
 
 fn scan_builder(name: &str) -> TableFunctionBuilder<HanaScanVTab> {
@@ -47,6 +65,10 @@ pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>>
     // Deprecated alias for external consumers
     scan_builder("hana_scan").register(extension)?;
     scan_builder("trex_hana_query").register(extension)?;
+    TableFunctionBuilder::new("trex_hana_scan_attached", HanaScanAttachedVTab::signature(), HanaScanAttachedVTab)
+        .with_projection_pushdown(true)
+        .with_filter_pushdown()
+        .register(extension)?;
     TableFunctionBuilder::new(
         "trex_hana_catalog_query",
         hana_passthrough::HanaCatalogQueryVTab::signature(),

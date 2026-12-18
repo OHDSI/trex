@@ -1,9 +1,7 @@
 //! `trex_hana_catalog_query(catalog, query)`: runs a HANA query verbatim on the HANA system an attached catalog
 //! points to, so filters, joins, sorting and limits run on HANA instead of over full table scans.
 
-use std::collections::HashMap;
 use std::error::Error;
-use std::sync::{Mutex, OnceLock};
 
 use duckdb_neo::{
     bind_arguments::BindArgument,
@@ -15,29 +13,6 @@ use duckdb_neo::{
 
 use crate::hana_scan::{HanaError, HanaScanBindData, HanaScanInitData, HanaScanVTab};
 use crate::v2_util::{arg_string, bind_error, positional};
-
-/// Connection URL of every attached HANA catalog, by lower-cased catalog name (catalog names are case-insensitive).
-static ATTACHED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn attached() -> &'static Mutex<HashMap<String, String>> {
-    ATTACHED.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Records that `catalog` is attached to the HANA system at `url`; a later ATTACH under the same name replaces it.
-pub(crate) fn remember_catalog(catalog: &str, url: &str) {
-    attached()
-        .lock()
-        .expect("attached HANA catalogs mutex poisoned")
-        .insert(catalog.to_lowercase(), url.to_string());
-}
-
-fn catalog_url(catalog: &str) -> Option<String> {
-    attached()
-        .lock()
-        .expect("attached HANA catalogs mutex poisoned")
-        .get(&catalog.to_lowercase())
-        .cloned()
-}
 
 /// `query` with leading whitespace and SQL comments removed.
 fn strip_leading_noise(query: &str) -> &str {
@@ -118,9 +93,8 @@ impl HanaCatalogQueryVTab {
         if !is_single_read(&query) {
             return Err(HanaError::new("trex_hana_catalog_query runs a single SELECT or WITH query"));
         }
-        let url = catalog_url(&catalog)
-            .ok_or_else(|| HanaError::new(&format!("No HANA catalog named \"{catalog}\" is attached")))?;
-        HanaScanVTab::bind_query(&query, url, 0)
+        let attached = crate::hana_attach_registry::resolve(&catalog)?;
+        HanaScanVTab::bind_query(&query, attached.url, 0)
     }
 }
 
@@ -182,12 +156,5 @@ mod tests {
         assert!(!is_single_read("/* SELECT */ UPDATE T SET A = 1"));
         assert!(!is_single_read("SELECTX 1"));
         assert!(!is_single_read(""));
-    }
-
-    #[test]
-    fn resolves_catalogs_case_insensitively() {
-        remember_catalog("Demo_HANA__srcdb", "hdbsql://u:p@h:1/D");
-        assert_eq!(catalog_url("demo_hana__SRCDB").as_deref(), Some("hdbsql://u:p@h:1/D"));
-        assert_eq!(catalog_url("other__srcdb"), None);
     }
 }

@@ -35,6 +35,18 @@ pub struct HanaCatalog {
     columns: ColumnCache,
     writable: bool,
     schemas: Option<Vec<String>>,
+    /// The database alias and attach registry generation this catalog was registered under.
+    registration: Option<(String, u64)>,
+}
+
+/// The engine drops a database's catalog state once it is detached (or replaced), which ends its registration. A
+/// later ATTACH under the same alias has a newer generation and is kept.
+impl Drop for HanaCatalog {
+    fn drop(&mut self) {
+        if let Some((alias, generation)) = &self.registration {
+            crate::hana_attach_registry::unregister(alias, *generation);
+        }
+    }
 }
 
 /// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
@@ -317,7 +329,7 @@ fn parse_schemas(value: &str) -> Result<Vec<String>> {
 }
 
 /// The query listing the catalog's schemas: the listed ones the user can read, or every non-system one.
-fn list_schemas_query(schemas: Option<&[String]>) -> String {
+pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
     match schemas {
         None => LIST_SCHEMAS_QUERY.to_owned(),
         Some(names) => format!(
@@ -353,6 +365,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         validate_hana_connection(&url).map_err(neo_error)?;
         let mut writable = false;
         let mut schemas = None;
+        let mut default_schema = None;
         for (name, value) in info.options()? {
             match name.as_str() {
                 "schema" => {
@@ -361,6 +374,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         return Err(NeoError::invalid_input("HANA ATTACH option SCHEMA cannot be empty"));
                     }
                     info.set_default_schema(&schema)?;
+                    default_schema = Some(schema);
                 }
                 "schemas" => {
                     schemas = Some(parse_schemas(&String::from_value(&value)?.unwrap_or_default())?);
@@ -386,8 +400,15 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         }
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
-        crate::hana_passthrough::remember_catalog(info.name()?, &url);
-        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable, schemas })
+        let alias = info.name()?.to_owned();
+        let generation = crate::hana_attach_registry::register(&alias, &url, default_schema.as_deref(), schemas.as_deref());
+        Ok(HanaCatalog {
+            url,
+            columns: ColumnCache::default(),
+            writable,
+            schemas,
+            registration: Some((alias, generation)),
+        })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
@@ -550,6 +571,7 @@ mod tests {
             columns: ColumnCache::default(),
             writable: false,
             schemas: None,
+            registration: None,
         };
         assert_eq!(
             require_writable(&read_only).unwrap_err().message,
@@ -561,8 +583,31 @@ mod tests {
             columns: ColumnCache::default(),
             writable: true,
             schemas: None,
+            registration: None,
         };
         assert!(require_writable(&writable).is_ok());
+    }
+
+    #[test]
+    fn dropping_a_catalog_ends_only_its_own_registration() {
+        let catalog = |alias: &str, url: &str| {
+            let generation = crate::hana_attach_registry::register(alias, url, None, None);
+            HanaCatalog {
+                url: url.to_owned(),
+                columns: ColumnCache::default(),
+                writable: false,
+                schemas: None,
+                registration: Some((alias.to_owned(), generation)),
+            }
+        };
+        let old = catalog("drop_test", "hdbsql://u:p@old:30015/HDB");
+        let new = catalog("drop_test", "hdbsql://u:p@new:30015/HDB");
+        // ATTACH OR REPLACE: the replaced database's state goes away after the new one is registered.
+        drop(old);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test").unwrap().url, "hdbsql://u:p@new:30015/HDB");
+        // DETACH.
+        drop(new);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test"), None);
     }
 
     #[test]

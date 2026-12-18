@@ -528,3 +528,106 @@ fn test_evict_drops_session_temp_tables() {
 
     hana_scan::hana_session_pool::evict(session_id);
 }
+
+/// The scan's bind probes with `LIMIT 0`: the column metadata must come back although no row does.
+#[test]
+fn test_scan_columns_of_an_empty_result() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_scan_columns_of_an_empty_result: {}", config.skip_reason);
+        return;
+    }
+    let connection = HanaConnection::new(config.connection_url.clone()).expect("connect to HANA");
+    let columns = hana_scan::catalog_parity::scan_columns(
+        &connection,
+        "SELECT COUNT(*) AS N, MAX('x') AS S FROM DUMMY WHERE 1 = 0",
+    )
+    .expect("probe columns");
+    let names: Vec<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["N", "S"]);
+}
+
+/// The text of one buffer of a `TrexHanaPushdown`.
+fn pushdown_text(ptr: *mut u8, len: usize) -> Option<String> {
+    (!ptr.is_null()).then(|| String::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()).unwrap())
+}
+
+/// Runs `sql` through the pushdown rewriter's C ABI: `Ok((alias, hana_sql, columns))` or `Err((alias, reason))`.
+fn pushdown(sql: &str) -> Result<(String, String, usize), (Option<String>, String)> {
+    let mut out = hana_scan::TrexHanaPushdown {
+        alias_ptr: std::ptr::null_mut(),
+        alias_len: 0,
+        hana_sql_ptr: std::ptr::null_mut(),
+        hana_sql_len: 0,
+        columns: 0,
+        reason_ptr: std::ptr::null_mut(),
+        reason_len: 0,
+    };
+    let rewritten = unsafe { hana_scan::trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), &mut out) };
+    let alias = pushdown_text(out.alias_ptr, out.alias_len);
+    let result = if rewritten == 1 {
+        Ok((alias.expect("alias"), pushdown_text(out.hana_sql_ptr, out.hana_sql_len).expect("sql"), out.columns))
+    } else {
+        Err((alias, pushdown_text(out.reason_ptr, out.reason_len).expect("reason")))
+    };
+    unsafe { hana_scan::trex_hana_pushdown_free(&mut out) };
+    result
+}
+
+/// A three-part DuckDB read of an attached HANA database is rewritten into HANA SQL that HANA runs, with DuckDB's
+/// rows; names that differ only in case are declined.
+#[test]
+fn test_pushdown_rewrite_runs_on_hana() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_pushdown_rewrite_runs_on_hana: {}", config.skip_reason);
+        return;
+    }
+    let url = config.connection_url.clone();
+    let schema = format!("ZZZ_PD_IT_{}", std::process::id());
+    let conn = HanaConnection::new(url.clone()).expect("connect to HANA");
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+    run_write(&conn, &format!("CREATE SCHEMA {schema}")).expect("create schema");
+    run_write(
+        &conn,
+        &format!("CREATE TABLE {schema}.PERSON (PERSON_ID INTEGER, YEAR_OF_BIRTH INTEGER, NAME NVARCHAR(20))"),
+    )
+    .expect("create table");
+    for (id, year, name) in [(1, 1970, "a"), (2, 1985, "b"), (3, 1990, "c"), (4, 1990, "NULL")] {
+        let name = if name == "NULL" { name.to_string() } else { format!("'{name}'") };
+        run_write(&conn, &format!("INSERT INTO {schema}.PERSON VALUES ({id}, {year}, {name})")).expect("insert");
+    }
+    run_write(&conn, &format!(r#"CREATE TABLE {schema}."Twin" (ID INTEGER)"#)).expect("create Twin");
+    run_write(&conn, &format!(r#"CREATE TABLE {schema}."TWIN" (ID INTEGER)"#)).expect("create TWIN");
+
+    let alias = format!("pd_it_{}", std::process::id());
+    let generation = hana_scan::attach_registry::register(&alias, &url);
+    let lower = schema.to_lowercase();
+
+    let (rewritten_alias, hana_sql, columns) = pushdown(&format!(
+        "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 ORDER BY name DESC"
+    ))
+    .expect("rewritten");
+    assert_eq!(rewritten_alias, alias);
+    assert_eq!(columns, 2);
+    let rows = conn.query(&hana_sql).expect("HANA runs the rewritten statement");
+    let mut got = Vec::new();
+    for row in rows {
+        let row = row.expect("row");
+        let id: i32 = row[0].clone().try_into().expect("id");
+        let name: Option<String> = row[1].clone().try_into().expect("name");
+        got.push((id, name));
+    }
+    // DuckDB sorts NULL last in both directions.
+    assert_eq!(got, [(3, Some("c".to_string())), (2, Some("b".to_string())), (4, None)]);
+
+    let (declined_alias, reason) =
+        pushdown(&format!("SELECT * FROM {alias}.{lower}.twin")).expect_err("ambiguous by case");
+    assert_eq!(declined_alias.as_deref(), Some(alias.as_str()));
+    assert_eq!(reason, "DuckDB table unknown to HANA");
+
+    hana_scan::attach_registry::unregister(&alias, generation);
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+}
