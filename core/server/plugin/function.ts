@@ -11,6 +11,13 @@ import { buildDatabaseCredentials, getRegistrationEpoch } from "../d2e-compat/db
 import { d2eWorkerEnv } from "./d2e-worker-env.ts";
 import { ensureAuthKeys } from "../auth/api-keys.ts";
 import { deferInit } from "./deferred-init.ts";
+import {
+  devxWorkspaceDir,
+  resolveServeFrom,
+  SERVE_FROM_HEADER,
+  SERVED_FROM_HEADER,
+  serveFromEnabled,
+} from "./serve-from.ts";
 
 // eszip bundles are immutable on disk for the life of the process, so read each
 // one once and cache the bytes in memory — re-reading the (brotli-compressed)
@@ -298,7 +305,13 @@ async function _callWorker(
   xenv: any,
   pluginName?: string,
   runtimeRegistered?: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  // Set for a per-request x-devx-serve-from override (see serve-from.ts):
+  // servicePath/imports/dir already point into the devx workspace copy. Such a
+  // request always gets a fresh, uncached, source-built worker keyed by the
+  // copy's path, so it never reuses or replaces the pooled worker of the
+  // registered servicePath.
+  devxOverride = false
 ): Promise<globalThis.Response> {
   const myenv = Object.assign(
     {},
@@ -324,7 +337,7 @@ async function _callWorker(
   // the last worker was created for this path (see _workerEpoch above). First call
   // records the epoch without forcing; only a subsequent bump triggers a recreate.
   let forceCreate = false;
-  if (Deno.env.get("D2E_COMPAT") === "true" && _needsCredentialRefresh(servicePath, dir)) {
+  if (!devxOverride && Deno.env.get("D2E_COMPAT") === "true" && _needsCredentialRefresh(servicePath, dir)) {
     const epoch = getRegistrationEpoch();
     const prev = _workerEpoch.get(servicePath);
     if (prev !== undefined && prev !== epoch) forceCreate = true;
@@ -337,9 +350,13 @@ async function _callWorker(
   // the baked platform functions (pooled, cached) are untouched. A fresh worker
   // loads source from servicePath; an eszip bundle still overrides source, so
   // hot-reload applies to unbundled (source) dev functions only.
-  const _wsDir = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
-  const _hotReload = Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
-    (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir));
+  // A serve-from override is always hot-reloaded: its paths are already
+  // validated to lie in the workspace, but as realpaths, which need not share
+  // the configured DEVX_WORKSPACE_DIR spelling (e.g. /tmp behind a symlink), so
+  // it does not depend on the prefix test below.
+  const _wsDir = devxWorkspaceDir();
+  const _hotReload = devxOverride || (Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
+    (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir)));
   if (_hotReload) forceCreate = true;
 
   const options: any = {
@@ -654,6 +671,29 @@ export function _addFunction(
       const pgSettings = (req as any).pgSettings;
       const verifiedUserId = pgSettings?.["app.user_id"] ??
         (req as any).logtoSubject ?? undefined;
+
+      // Dev-only per-request code override (x-devx-serve-from; serve-from.ts).
+      // Disabled unless DEVX_HOT_RELOAD=true, in which case the header is just
+      // dropped (buildWorkerHeaders strips it either way). "Authenticated" means
+      // a verified identity from authContext/d2eAuthn, or the service role;
+      // anonymous, public-path and auth-exempt requests are refused.
+      const overrideActor: string | undefined = verifiedUserId ??
+        (pgSettings?.role === "service_role" ? "service_role" : undefined);
+      const c0 = cur();
+      const override = await resolveServeFrom({
+        header: req.headers[SERVE_FROM_HEADER] as string | string[] | undefined,
+        enabled: serveFromEnabled(),
+        authenticated: !!overrideActor,
+        workspaceDir: devxWorkspaceDir(),
+        pluginRoot: dir,
+        pluginName: name,
+        servicePath: c0.servicePath,
+        importMapPath: c0.importMapPath,
+      });
+      if (override.kind === "error") {
+        res.status(override.status).json({ error: override.error });
+        return;
+      }
       const headers = buildWorkerHeaders(
         req.headers as Record<string, unknown>,
         {
@@ -694,7 +734,16 @@ export function _addFunction(
       });
 
       const c = cur();
-      const workerResponse = await _callWorker(webReq, c.servicePath, c.importMapPath, fncfg, dir, c.xenv, name, runtimeRegistered, controller.signal);
+      let workerResponse: globalThis.Response;
+      if (override.kind === "override") {
+        console.info(
+          `[devx] serve-from: ${req.method} ${req.originalUrl} (${name}) user=${overrideActor} ` +
+            `from ${override.serveFrom}`,
+        );
+        workerResponse = await _callWorker(webReq, override.servicePath, override.importMapPath, fncfg, override.serveFrom, c.xenv, name, runtimeRegistered, controller.signal, true);
+      } else {
+        workerResponse = await _callWorker(webReq, c.servicePath, c.importMapPath, fncfg, dir, c.xenv, name, runtimeRegistered, controller.signal);
+      }
 
       res.status(workerResponse.status);
       workerResponse.headers.forEach((value: string, key: string) => {
@@ -702,8 +751,11 @@ export function _addFunction(
         // so forwarding these would cause ERR_CONTENT_DECODING_FAILED
         const lower = key.toLowerCase();
         if (lower === "content-encoding" || lower === "content-length" || lower === "transfer-encoding") return;
+        // Only the gateway may claim which code answered.
+        if (lower === SERVED_FROM_HEADER) return;
         res.setHeader(key, value);
       });
+      if (override.kind === "override") res.setHeader(SERVED_FROM_HEADER, override.serveFrom);
       const contentType = workerResponse.headers.get("content-type") || "";
 
       if (isStreamingContentType(contentType) && workerResponse.body) {
