@@ -154,7 +154,9 @@ export async function launch() {
  * page loads anything.
  */
 export async function newWatchedPage(browser) {
-  const page = await browser.newPage();
+  // An explicit context (not browser.newPage()), so helpers can open a second
+  // page in the same signed-in session (see quietPage).
+  const page = await (await browser.newContext()).newPage();
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Network.enable");
   page.d2eCertSession = cdp;
@@ -303,6 +305,13 @@ export async function signIn(browser, page, url) {
     if (new URL(page.url()).pathname.startsWith("/d2e-login")) {
       throw new Error("still on the sign-in page after the session was started");
     }
+    // The portal finishes sign-in on its own /login and /login-callback pages
+    // and then navigates by itself; let that settle so the caller's first
+    // evaluate isn't cut off by it.
+    await page
+      .waitForURL((u) => !/\/login(-callback)?\/?$/.test(u.pathname), { timeout: 15000 })
+      .catch(() => {});
+    await page.waitForLoadState("load").catch(() => {});
   } else if ((await page.context().cookies(ORIGIN)).length === 0) {
     // A fresh browser has no session, so it must have been sent to sign in; not
     // seeing that within the wait means a slow redirect, not a signed-in page.
@@ -344,7 +353,15 @@ export async function portalAuthorization(page, { timeout = 20000 } = {}) {
 /**
  * Call a same-origin d2e route as the signed-in portal would. `path` must be a
  * path on the origin (e.g. "/d2e/system-portal/dataset/list"). Returns
- * { status, body }; the token is attached inside the page and never returned.
+ * { status, body, servedFrom }; the token is attached inside the page and never
+ * returned.
+ *
+ * `init.serveFrom` (dev stacks only): the absolute path of YOUR copy of the
+ * plugin's root, e.g. "<worktree>/plugins/functions". trex then runs this one
+ * request on that copy instead of the deployed code — nobody else is affected
+ * — and says so in `servedFrom`. If `servedFrom` is not your path, your edit
+ * did not run: report that, don't count the result. trex refuses (400/403)
+ * rather than silently serving the deployed code when it can't honour it.
  */
 export async function fetchAsPortal(page, path, init = {}) {
   const bad = () => new Error("fetchAsPortal takes a same-origin path such as /d2e/...");
@@ -352,10 +369,34 @@ export async function fetchAsPortal(page, path, init = {}) {
   const url = new URL(path, ORIGIN);
   if (url.origin !== ORIGIN) throw bad();
   if (new URL(page.url()).origin !== ORIGIN) throw new Error("fetchAsPortal: the page has left the portal origin");
+  const { serveFrom, ...fetchInit } = init;
+  if (serveFrom !== undefined && (typeof serveFrom !== "string" || !serveFrom.startsWith("/") || /[\u0000-\u001f\u007f]/.test(serveFrom))) {
+    throw new Error("fetchAsPortal: serveFrom must be an absolute path to your copy of the plugin root");
+  }
   const auth = await portalAuthorization(page);
-  return page.evaluate(async ([u, i, a, origin]) => {
+  // Call from a quiet same-origin page: the portal page navigates by itself
+  // after sign-in (login -> callback -> its default route), and a navigation
+  // destroys an in-flight evaluate. A static file on the origin never does.
+  const quiet = await quietPage(page);
+  return quiet.evaluate(async ([u, i, a, origin, from]) => {
     if (location.origin !== origin) throw new Error("page is not on the portal origin");
-    const r = await fetch(u, { ...i, redirect: "error", headers: { ...(i.headers ?? {}), authorization: a } });
-    return { status: r.status, body: await r.text() };
-  }, [url.href, init, auth, ORIGIN]);
+    const headers = { ...(i.headers ?? {}), authorization: a, ...(from ? { "x-devx-serve-from": from } : {}) };
+    const r = await fetch(u, { ...i, redirect: "error", headers });
+    return { status: r.status, body: await r.text(), servedFrom: r.headers.get("x-devx-served-from") };
+  }, [url.href, fetchInit, auth, ORIGIN, serveFrom ?? null]);
+}
+
+// A second page in the same signed-in context, parked on a static file of the
+// origin (no scripts, so it never navigates). Cached per page; closed with it.
+async function quietPage(page) {
+  if (page.d2eQuietPage && !page.d2eQuietPage.isClosed()) return page.d2eQuietPage;
+  const quiet = await page.context().newPage();
+  const res = await quiet.goto(`${ORIGIN}/d2e/portal/robots.txt`, { waitUntil: "load" });
+  if (!res || !res.ok() || new URL(quiet.url()).origin !== ORIGIN) {
+    await quiet.close();
+    throw new Error("fetchAsPortal: could not open a page on the portal origin");
+  }
+  page.once("close", () => quiet.close().catch(() => {}));
+  page.d2eQuietPage = quiet;
+  return quiet;
 }

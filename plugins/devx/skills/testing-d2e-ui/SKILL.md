@@ -140,7 +140,7 @@ need to read its source):
 | `launch()` / `newWatchedPage(browser)` | a pinned browser and page, signed out |
 | `signIn(browser, page, url)` | sign an existing page in |
 | `portalAuthorization(page)` | the portal's `Bearer …` header, in memory only |
-| `fetchAsPortal(page, "/same-origin/path", init?)` → `{ status, body }` | call an authenticated route as the portal |
+| `fetchAsPortal(page, "/same-origin/path", init?)` → `{ status, body, servedFrom }` | call an authenticated route as the portal; `init.serveFrom` runs it on your copy (see testing-d2e-functions) |
 | `ORIGIN` | `https://localhost:41100` |
 
 You do not need to set `D2E_*` or `PLAYWRIGHT_BROWSERS_PATH` before running it.

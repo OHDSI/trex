@@ -1,6 +1,6 @@
 ---
 name: testing-d2e-functions
-description: Use when running or testing a Data2Evidence (d2e) function locally — what you can test from inside trex (pure-logic unit tests, live route smoke tests over verified TLS), what you cannot (serving your edited copy), and how to reach the local stack.
+description: Use when running or testing a Data2Evidence (d2e) function locally — pure-logic unit tests, and running YOUR edited copy on the live route (serveFrom) signed in over verified TLS, without touching the code everyone else is served.
 ---
 
 # Testing d2e functions locally
@@ -28,24 +28,15 @@ can do — report it instead of trying.
 ## What the served code is
 trex serves the d2e functions from the d2e checkout bind-mounted at
 `/usr/src/bundled-plugins/d2e-functions` (also visible at `/usr/src/plugins/d2ef`).
-**That is the user's checkout, not your worktree.** Your isolated worktree
-(`/tmp/devx-worktrees/...`) is never what trex serves.
+**That is the user's checkout, not your worktree** — and it is what everyone else using
+the stack gets. Your edits live in your task worktree (your current directory, e.g.
+`/tmp/devx-workspaces/<user>/<app>/.worktrees/<task>`).
 
-Consequences:
-- **Do not edit `/usr/src/bundled-plugins/d2e-functions` or `/usr/src/plugins/d2ef`** to
-  test a change — that edits the user's working tree.
-- **You cannot currently serve your edited copy** of an existing function. Per the trex
-  source (`core/server/plugin/plugin.ts`, `function.ts` — this image ships a bundle, so
-  you can't read them here):
-  - platform functions are pooled and cached, and you cannot restart trex;
-  - `POST /trex/api/plugins/register` only accepts paths under `/tmp/devx-workspaces`
-    (not your worktree), needs a trex platform admin, and is a silent no-op for a
-    package name that is already active — and a second copy under another name would
-    not win the route anyway (routes match in registration order, and a function sees
-    its full original URL, so a different prefix breaks its routing).
-  So for an edit to an existing function, test the logic (below) and **say plainly in
-  your report that the served route was not exercised with your change**, rather than
-  claiming it was.
+- **Never edit `/usr/src/bundled-plugins/d2e-functions` or `/usr/src/plugins/d2ef`** to
+  test a change — that edits the user's working tree and everyone's stack.
+- **To run your edit on the live route, use `serveFrom`** (§3): trex runs that one
+  request of yours on your worktree copy, starts a fresh worker so your latest save is
+  used, and leaves every other request on the deployed code.
 
 ## What you can test
 
@@ -55,9 +46,8 @@ d2e functions don't run faithfully under plain `deno run` (they need trex's edge
 use Deno only for **pure-logic unit tests** on `*.test.ts` in your worktree. This is the
 primary check for a function change.
 
-### 2. The live route — smoke test what is currently served
-Useful to confirm a route, its contract and its data before or after a change lands in
-the served checkout.
+### 2. The live route — what is currently deployed
+Useful to see a route's contract and data, and as the "before" for your change.
 
 - **Token-free routes** (`D2E_PUBLIC_URL_PATTERNS`, applied in
   `core/server/middleware/plugin-authz.ts`), e.g.
@@ -90,12 +80,38 @@ the served checkout.
     (`--ignore-certificate-errors-spki-list`); any other certificate is still refused.
     That is the only exception — never add `-k`, `ignoreHTTPSErrors` or a global bypass.
 
+### 3. Your edit on the live route — `serveFrom`
+Pass your copy of the plugin's **root** (the dir holding its `package.json`; for the d2e
+functions that is `<worktree>/plugins/functions`) and check `servedFrom`:
+```js
+const ROOT = `${process.cwd()}/plugins/functions`;   // run from your worktree root
+const r = await fetchAsPortal(page, "/d2e/d2e-webapi/conceptset/webapi:42", {
+  serveFrom: ROOT,
+  headers: { datasetid: "<dataset id>" },
+});
+if (r.servedFrom !== ROOT) throw new Error(`not served from my copy (${r.servedFrom ?? "deployed code"})`);
+console.log(r.status, r.body.slice(0, 200));
+```
+- **`servedFrom` is the proof.** Only count a result as testing your edit when it equals
+  your path. Show it in your report next to the status.
+- **Pick a route that exercises your change** (one whose input reaches the code you
+  edited). A route that merely responds proves nothing about the edit — run it on both
+  the deployed code (no `serveFrom`) and your copy, and compare.
+- **Refusals are explicit**: `400` (path outside the devx workspace, a different
+  package, or the function missing in your copy) or `403` (not signed in). trex never
+  silently falls back to the deployed code. If the header is ignored entirely
+  (`servedFrom` is `null` on every call), the stack does not have the feature
+  (`DEVX_HOT_RELOAD` off or an older trex): say so and report that the live route was
+  not exercised with your change.
+- Each overridden request starts a fresh worker from your files, so save, call again —
+  no restart. Dependencies come from your copy's `deno.json`/import map.
+
 To find a function's route prefix, read the `trex.functions.api` array in the served
 manifest **`/usr/src/plugins/d2ef/package.json`** (the user's checkout of
 `plugins/functions/package.json`) — it maps URL prefix → function dir for every route.
 Your worktree's copy shows your branch, which may differ from what is served.
 
-## Hot-reload — the exact gate (for reference)
+## Hot-reload — the exact gate (for reference; `serveFrom` builds on it)
 `DEVX_HOT_RELOAD=true` is **necessary but not sufficient**. In the trex source,
 `core/server/plugin/function.ts` (not readable in this image):
 ```ts
