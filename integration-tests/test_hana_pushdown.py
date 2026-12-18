@@ -3,21 +3,40 @@
 Statements reach the pool's session path through pgwire, the way clients send them. A node started with
 TREX_HANA_PUSHDOWN=strict fails any read it cannot push down, so a passing strict query ran on HANA.
 
+The differential suite runs every query of hana_pushdown_queries.sql under off (the DuckDB path) and strict (pushed
+down) over the tables of fixtures/hana_pushdown_seed.sql and compares them, and checks that statements the pool or
+the rewriter declines still return the off result under on.
+
 Start HANA before running:  make hana-up
 """
 
+import ctypes
+import multiprocessing as mp
 import os
+import queue
+import re
 import socket
+import statistics
+import tempfile
+import time
 
 import psycopg2
 import pytest
+
+from conftest import HANA_EXT, POOL_EXT, REPO_ROOT
 
 HANA_TEST_URL = os.environ.get(
     "HANA_TEST_URL",
     "hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check",
 )
 
-SCHEMA = "TREX_TEST_PUSHDOWN_T7"
+HERE = os.path.dirname(os.path.abspath(__file__))
+SEED_FILE = os.path.join(HERE, "fixtures", "hana_pushdown_seed.sql")
+QUERIES_FILE = os.path.join(HERE, "hana_pushdown_queries.sql")
+
+SCHEMA = "TREX_TEST_PD"
+CDM_SCHEMA = "TREX_TEST_PD_CDM"
+TWIN_SCHEMA = "TREX_TEST_PD_TWIN"
 
 
 def _hana_reachable(host="localhost", port=39041, timeout=2):
@@ -31,18 +50,48 @@ def _hana_reachable(host="localhost", port=39041, timeout=2):
 pytestmark = pytest.mark.skipif(not _hana_reachable(), reason="HANA not reachable on localhost:39041")
 
 
+def _redact(text):
+    """Keep the connection URL (it holds the password) out of test output."""
+    return str(text).replace(HANA_TEST_URL, "<hana url>")
+
+
 def _hana_exec(node, sql, ignore_errors=False):
     escaped = sql.replace("'", "''")
     try:
         node.execute(f"SELECT trex_hana_execute('{HANA_TEST_URL}', '{escaped}')")
-    except RuntimeError:
+    except RuntimeError as e:
         if not ignore_errors:
-            raise
+            raise RuntimeError(_redact(e)) from None
+
+
+def _seed_statements():
+    with open(SEED_FILE, encoding="utf-8") as f:
+        lines = [line for line in f if not line.lstrip().startswith("--")]
+    return [s.strip() for s in "".join(lines).split(";\n") if s.strip()]
+
+
+def _load_queries():
+    """(name, ordered, sql) for each query of hana_pushdown_queries.sql."""
+    with open(QUERIES_FILE, encoding="utf-8") as f:
+        text = f.read()
+    pattern = re.compile(r"^-- name: (\S+)( ordered)?\n(.*?);\s*$", re.M | re.S)
+    return [(m.group(1), bool(m.group(2)), m.group(3).strip()) for m in pattern.finditer(text)]
+
+
+PUSHED_QUERIES = _load_queries()
+CDM_JOIN_AGGREGATE = next(sql for name, _, sql in PUSHED_QUERIES if name == "cdm-join-aggregate")
+
+
+def _drop_schemas(node, *schemas):
+    for schema in schemas:
+        _hana_exec(node, f"DROP SCHEMA {schema} CASCADE", ignore_errors=True)
 
 
 def _seed(node):
-    _hana_exec(node, f"DROP SCHEMA {SCHEMA} CASCADE", ignore_errors=True)
+    """Task 7's table T plus the seed file, in SCHEMA and CDM_SCHEMA."""
+    _drop_schemas(node, SCHEMA, CDM_SCHEMA)
     _hana_exec(node, f"CREATE SCHEMA {SCHEMA}")
+    _hana_exec(node, f"CREATE SCHEMA {CDM_SCHEMA}")
     _hana_exec(node, f"CREATE TABLE {SCHEMA}.T (ID INT, NAME NVARCHAR(20), AMOUNT DECIMAL(10,2), D DATE)")
     for row in [
         "1, 'a', 1.50, '2024-01-01'",
@@ -51,6 +100,8 @@ def _seed(node):
         "4, NULL, 10.00, '2024-03-01'",
     ]:
         _hana_exec(node, f"INSERT INTO {SCHEMA}.T VALUES ({row})")
+    for statement in _seed_statements():
+        _hana_exec(node, statement)
 
 
 def _node(node_factory, monkeypatch, mode):
@@ -69,33 +120,93 @@ def _node(node_factory, monkeypatch, mode):
 
 
 def _attach(*nodes):
-    # After seeding, so the catalog lists the seeded table.
+    # After seeding, so the catalog lists the seeded tables.
     for node in nodes:
         node.execute(f"ATTACH '{HANA_TEST_URL}' AS h (TYPE hana)")
 
 
-def _close(*nodes):
+def _close(*nodes, schemas=(SCHEMA, CDM_SCHEMA)):
     for node in nodes:
         node.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {node.pgwire_port})")
-    _hana_exec(nodes[0], f"DROP SCHEMA {SCHEMA} CASCADE", ignore_errors=True)
+    _drop_schemas(nodes[0], *schemas)
+
+
+STAT_COLUMNS = ["pushed", "declined", "fell_back", "failed", "mode", "rewriter_loaded"]
+COUNTERS = ("pushed", "declined", "fell_back", "failed")
 
 
 def _stats(node):
-    cols = ["pushed", "declined", "fell_back", "failed", "mode", "rewriter_loaded"]
-    return dict(zip(cols, node.execute("SELECT * FROM trex_hana_pushdown_stats()")[0]))
+    return dict(zip(STAT_COLUMNS, node.execute("SELECT * FROM trex_hana_pushdown_stats()")[0]))
+
+
+def _delta(before, after):
+    return {k: after[k] - before[k] for k in COUNTERS}
+
+
+def _report_stats(label, node):
+    stats = _stats(node)
+    print(f"{label} stats: " + ", ".join(f"{k} {stats[k]}" for k in COUNTERS))
+
+
+def _connect(node):
+    return psycopg2.connect(host="127.0.0.1", port=node.pgwire_port, user="any", password="test", dbname="memory")
+
+
+def _fetch(cur, sql):
+    cur.execute(sql)
+    return [(c.name, c.type_code) for c in cur.description], cur.fetchall()
 
 
 def _query(node, sql):
     """Run sql over pgwire (the pool's session path): column names, wire types and rows."""
-    conn = psycopg2.connect(host="127.0.0.1", port=node.pgwire_port, user="any", password="test", dbname="memory")
+    conn = _connect(node)
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute(sql)
-            described = [(c.name, c.type_code) for c in cur.description]
-            return described, cur.fetchall()
+            return _fetch(cur, sql)
     finally:
         conn.close()
+
+
+def _session(node, statements):
+    """Run statements in order on one pgwire session (autocommit): the last one's result."""
+    conn = _connect(node)
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            for sql in statements[:-1]:
+                cur.execute(sql)
+            return _fetch(cur, statements[-1])
+    finally:
+        conn.close()
+
+
+def _in_transaction(node, sql):
+    """Run sql between BEGIN and COMMIT (psycopg2 sends BEGIN before the first statement)."""
+    conn = _connect(node)
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            result = _fetch(cur, sql)
+        conn.commit()
+        return result
+    finally:
+        conn.close()
+
+
+def _outcome(node, sql):
+    """('rows', described, rows) or ('error', first line of the message) for sql over pgwire."""
+    try:
+        described, rows = _query(node, sql)
+        return ("rows", described, rows)
+    except psycopg2.Error as e:
+        message = (e.pgerror or str(e)).strip()
+        return ("error", _redact(message.splitlines()[0] if message else repr(e)))
+
+
+def _comparable(result, ordered):
+    described, rows = result
+    return described, (rows if ordered else sorted(rows, key=repr))
 
 
 QUERIES = [
@@ -121,14 +232,15 @@ def test_hook_keeps_duckdb_results_when_on(node_factory, monkeypatch):
         for sql in QUERIES:
             assert _query(on, sql) == expected[sql], sql
         after = _stats(on)
-        offered = sum(after[k] - before[k] for k in ("pushed", "declined", "fell_back", "failed"))
+        offered = sum(after[k] - before[k] for k in COUNTERS)
         assert offered >= len(QUERIES) + 1
         assert after["declined"] > before["declined"]
         if not after["rewriter_loaded"]:
             assert after["pushed"] == before["pushed"]
         # The off node never offers a statement.
         assert _stats(off)["mode"] == "off"
-        assert sum(_stats(off)[k] for k in ("pushed", "declined", "fell_back", "failed")) == 0
+        assert sum(_stats(off)[k] for k in COUNTERS) == 0
+        _report_stats("on", on)
     finally:
         _close(off, on)
 
@@ -138,8 +250,8 @@ def test_output_schema_matches_duckdb(node_factory, monkeypatch):
     off = _node(node_factory, monkeypatch, "off")
     strict = _node(node_factory, monkeypatch, "strict")
     try:
-        if not _stats(strict)["rewriter_loaded"]:
-            pytest.skip("hana_scan does not export trex_hana_pushdown_rewrite (Task 6)")
+        # hana_scan exports trex_hana_pushdown_rewrite, so the pool must find it.
+        assert _stats(strict)["rewriter_loaded"]
         _seed(off)
         _attach(off, strict)
         for sql in QUERIES:
@@ -150,6 +262,303 @@ def test_output_schema_matches_duckdb(node_factory, monkeypatch):
         # The pushed names are DuckDB's own (e.g. count_star()), as DESCRIBE reports them.
         names = [row[0] for row in off.execute(f"DESCRIBE {QUERIES[1]}")]
         assert [name for name, _ in _query(strict, QUERIES[1])[0]] == names
+        _report_stats("strict", strict)
     finally:
         _close(off, strict)
 
+
+def test_pushed_queries_equal_duckdb(node_factory, monkeypatch):
+    """Every query of hana_pushdown_queries.sql runs on HANA under strict and returns the off result."""
+    off = _node(node_factory, monkeypatch, "off")
+    strict = _node(node_factory, monkeypatch, "strict")
+    try:
+        assert _stats(strict)["rewriter_loaded"]
+        _seed(off)
+        _attach(off, strict)
+        not_pushed = []
+        for name, ordered, sql in PUSHED_QUERIES:
+            expected = _comparable(_query(off, sql), ordered)
+            before = _stats(strict)
+            outcome = _outcome(strict, sql)
+            delta = _delta(before, _stats(strict))
+            if outcome[0] == "error":
+                # Collected, so one run names every query that did not push down.
+                not_pushed.append(f"{name}: {outcome[1]} {delta}")
+                continue
+            assert delta["pushed"] == 1, (name, delta)
+            assert _comparable(outcome[1:], ordered) == expected, name
+            if name.startswith("empty-result"):
+                assert expected[1] == [], name
+        assert not not_pushed, "\n".join(not_pushed)
+        print(f"pushed under strict and equal to off: {len(PUSHED_QUERIES)} of {len(PUSHED_QUERIES)} queries")
+        _report_stats("strict", strict)
+    finally:
+        _close(off, strict)
+
+
+def test_declines_keep_duckdb_results_when_on(node_factory, monkeypatch):
+    """A temp-table join, QUALIFY and a read inside BEGIN … COMMIT are declined and return the off result."""
+    off = _node(node_factory, monkeypatch, "off")
+    on = _node(node_factory, monkeypatch, "on")
+    try:
+        _seed(off)
+        _attach(off, on)
+        temp_join = [
+            "CREATE TEMP TABLE wanted AS SELECT 7 AS i",
+            f"SELECT n.id, n.f FROM h.{SCHEMA}.nums AS n INNER JOIN wanted AS w ON n.i = w.i ORDER BY n.id",
+        ]
+        qualify = f"SELECT id, i FROM h.{SCHEMA}.nums QUALIFY row_number() OVER (PARTITION BY i ORDER BY id) = 1"
+        in_transaction = f"SELECT id, s FROM h.{SCHEMA}.texts WHERE s LIKE '%e%' ORDER BY id NULLS LAST"
+        cases = [
+            ("temp-table-join", lambda node: _session(node, temp_join), True),
+            ("qualify", lambda node: _query(node, qualify), False),
+            ("explicit-transaction", lambda node: _in_transaction(node, in_transaction), True),
+        ]
+        for name, run, ordered in cases:
+            expected = _comparable(run(off), ordered)
+            assert expected[1], name
+            before = _stats(on)
+            assert _comparable(run(on), ordered) == expected, name
+            delta = _delta(before, _stats(on))
+            assert delta == {"pushed": 0, "declined": 1, "fell_back": 0, "failed": 0}, (name, delta)
+        # The same read pushes down outside the transaction: the decline above was the transaction's.
+        before = _stats(on)
+        assert _query(on, in_transaction) == _query(off, in_transaction)
+        assert _delta(before, _stats(on))["pushed"] == 1
+        _report_stats("on", on)
+    finally:
+        _close(off, on)
+
+
+# ---------------------------------------------------------------------------
+# Parameters and multi-statement input reach the pool only through its session API: pgwire neither forwards
+# parameters nor hands the pool more than one statement. A process of its own calls that API through ctypes.
+# ---------------------------------------------------------------------------
+
+
+def _bind_pool(pool):
+    pool.trex_pool_session_create.restype = ctypes.c_uint64
+    pool.trex_pool_session_destroy.argtypes = [ctypes.c_uint64]
+    pool.trex_pool_session_execute_params_arrow.restype = ctypes.c_void_p
+    pool.trex_pool_session_execute_params_arrow.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
+    ]
+    pool.trex_pool_arrow_result_is_error.argtypes = [ctypes.c_void_p]
+    pool.trex_pool_arrow_result_data.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    pool.trex_pool_arrow_result_error.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    pool.trex_pool_arrow_result_free.argtypes = [ctypes.c_void_p]
+
+
+def _pool_execute(pool, session_id, sql, params):
+    """('ok', Arrow IPC bytes) or ('error', first line of the message)."""
+    raw_sql = sql.encode()
+    buffers = [p.encode() for p in params]
+    ptrs = (ctypes.c_char_p * len(buffers))(*buffers) if buffers else None
+    lens = (ctypes.c_size_t * len(buffers))(*[len(b) for b in buffers]) if buffers else None
+    result = pool.trex_pool_session_execute_params_arrow(session_id, raw_sql, len(raw_sql), ptrs, lens, len(buffers))
+    try:
+        out_ptr, out_len = ctypes.c_void_p(), ctypes.c_size_t()
+        if pool.trex_pool_arrow_result_is_error(result):
+            pool.trex_pool_arrow_result_error(result, ctypes.byref(out_ptr), ctypes.byref(out_len))
+            message = ctypes.string_at(out_ptr, out_len.value).decode("utf-8", "replace") if out_ptr.value else ""
+            return ("error", message.splitlines()[0] if message else "")
+        if pool.trex_pool_arrow_result_data(result, ctypes.byref(out_ptr), ctypes.byref(out_len)) != 0:
+            return ("ok", b"")
+        return ("ok", ctypes.string_at(out_ptr, out_len.value))
+    finally:
+        pool.trex_pool_arrow_result_free(result)
+
+
+def _session_worker(mode, url, statements, out):
+    """Child process: pool and hana under TREX_HANA_PUSHDOWN=mode, running (sql, params) pairs on one pool session.
+
+    Puts ('ok', outcomes, stats before, stats after) or ('error', message).
+    """
+    try:
+        import trexsql_capi
+
+        os.environ["TREX_HANA_PUSHDOWN"] = mode
+        os.environ.setdefault("TREX_EXTENSIONS", "none")
+        base = os.path.join(REPO_ROOT, "tmp", "fhir-test-dbs")
+        os.makedirs(base, exist_ok=True)
+        db_dir = tempfile.mkdtemp(dir=base)
+        conn = trexsql_capi.Connection(
+            os.environ["TREXSQL_LIB"],
+            os.path.join(db_dir, "session.db"),
+            {"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"},
+        )
+        for path in (POOL_EXT, HANA_EXT):
+            conn.execute(f"LOAD '{path}'")
+        conn.execute(f"ATTACH '{url}' AS h (TYPE hana)")
+        # The copy DuckDB loaded; RTLD_NOLOAD fails rather than load a second one.
+        pool = ctypes.CDLL(POOL_EXT, mode=os.RTLD_NOLOAD | os.RTLD_NOW)
+        _bind_pool(pool)
+
+        def stats():
+            return dict(zip(STAT_COLUMNS, conn.execute("SELECT * FROM trex_hana_pushdown_stats()")[0]))
+
+        before = stats()
+        session_id = pool.trex_pool_session_create()
+        if not session_id:
+            raise RuntimeError("trex_pool_session_create failed")
+        outcomes = [_pool_execute(pool, session_id, sql, params) for sql, params in statements]
+        pool.trex_pool_session_destroy(session_id)
+        out.put(("ok", outcomes, before, stats()))
+    except Exception as e:  # reported to the parent, which fails the test
+        out.put(("error", str(e).replace(url, "<hana url>")))
+
+
+def _run_session(mode, statements):
+    ctx = mp.get_context("spawn")
+    out = ctx.Queue()
+    process = ctx.Process(target=_session_worker, args=(mode, HANA_TEST_URL, statements, out))
+    process.start()
+    try:
+        result = out.get(timeout=180)
+    except queue.Empty:
+        result = ("error", "session worker timed out")
+    process.join(timeout=10)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=5)
+    assert result[0] == "ok", result[1]
+    return result[1:]
+
+
+def test_parameters_and_multiple_statements_keep_duckdb_results_when_on(node_factory, monkeypatch):
+    """A parameterized statement and a two-statement input are declined by the pool and return the off result."""
+    if not os.environ.get("TREXSQL_LIB"):
+        pytest.skip("needs libtrexsql (TREXSQL_LIB) for ATTACH ... (TYPE hana)")
+    seeder = _node(node_factory, monkeypatch, "off")
+    try:
+        _seed(seeder)
+        parameterized = (f"SELECT id, s FROM h.{SCHEMA}.texts WHERE s = $1 OR s2 = $2 ORDER BY id", ["apple", "x"])
+        multiple = (
+            f"SELECT count(*) FROM h.{SCHEMA}.nums; SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id",
+            [],
+        )
+        # A single parameterless read: this path does push down.
+        single = (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST", [])
+        statements = [parameterized, multiple, single]
+        off_outcomes, off_before, off_after = _run_session("off", statements)
+        on_outcomes, on_before, on_after = _run_session("on", statements)
+        for (sql, _), off_result in zip(statements, off_outcomes):
+            assert off_result[0] == "ok" and off_result[1], (sql, off_result)
+        assert _delta(off_before, off_after) == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 0}
+        assert on_before["mode"] == "on" and on_before["rewriter_loaded"]
+        # A declined statement runs unchanged, so its Arrow result is byte for byte the off one.
+        assert on_outcomes[0] == off_outcomes[0], "parameterized"
+        assert on_outcomes[1] == off_outcomes[1], "multiple statements"
+        assert on_outcomes[2][0] == "ok", on_outcomes[2]
+        on_delta = _delta(on_before, on_after)
+        assert on_delta == {"pushed": 1, "declined": 2, "fell_back": 0, "failed": 0}, on_delta
+        print(f"session API under on: {on_delta}")
+    finally:
+        seeder.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {seeder.pgwire_port})")
+        _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)
+
+
+def test_join_aggregate_wall_time(node_factory, monkeypatch):
+    """Wall time of the CDM join + aggregate under off and on (reported, not asserted)."""
+    off = _node(node_factory, monkeypatch, "off")
+    on = _node(node_factory, monkeypatch, "on")
+    runs = 5
+    try:
+        _seed(off)
+        _attach(off, on)
+        # Warm both: the attached catalog and the rewriter's catalog cache.
+        expected = _query(off, CDM_JOIN_AGGREGATE)
+        assert _query(on, CDM_JOIN_AGGREGATE) == expected
+        timings = {}
+        for label, node in (("off", off), ("on", on)):
+            conn = _connect(node)
+            try:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    before = _stats(node)
+                    seconds = []
+                    for _ in range(runs):
+                        start = time.perf_counter()
+                        assert _fetch(cur, CDM_JOIN_AGGREGATE) == expected
+                        seconds.append(time.perf_counter() - start)
+                    timings[label] = (seconds, _delta(before, _stats(node)))
+            finally:
+                conn.close()
+        assert timings["on"][1]["pushed"] == runs
+        for label, (seconds, delta) in timings.items():
+            print(
+                f"cdm-join-aggregate wall time {label}: median {statistics.median(seconds) * 1000:.1f} ms, "
+                f"min {min(seconds) * 1000:.1f} ms, max {max(seconds) * 1000:.1f} ms over {runs} runs "
+                f"(pushed {delta['pushed']}, declined {delta['declined']})"
+            )
+    finally:
+        _close(off, on)
+
+
+def test_row_cap_fails_alike(node_factory, monkeypatch):
+    """With HANA_MAX_ROWS below a result's size, off and strict both fail with the row cap error."""
+    # The nodes are processes of their own that read HANA_MAX_ROWS per scan: only this test's nodes see the cap.
+    monkeypatch.setenv("HANA_MAX_ROWS", "3")
+    off = _node(node_factory, monkeypatch, "off")
+    strict = _node(node_factory, monkeypatch, "strict")
+    try:
+        _seed(off)
+        _attach(off, strict)
+        capped = f"SELECT id, i FROM h.{SCHEMA}.nums ORDER BY id NULLS LAST"
+        off_outcome = _outcome(off, capped)
+        before = _stats(strict)
+        strict_outcome = _outcome(strict, capped)
+        delta = _delta(before, _stats(strict))
+        assert off_outcome[0] == "error" and "HANA_MAX_ROWS" in off_outcome[1], off_outcome
+        assert strict_outcome[0] == "error" and "HANA_MAX_ROWS" in strict_outcome[1], strict_outcome
+        # The pushed statement ran on HANA and stopped at the cap; strict returns that error.
+        assert delta == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 1}, delta
+        # Under the cap both return the rows.
+        small = f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST"
+        assert _query(strict, small) == _query(off, small)
+        # Observation, not asserted: an aggregate over more rows than the cap. The DuckDB path streams every row
+        # into the engine; the pushed statement returns one row.
+        aggregate = f"SELECT count(*), sum(i) FROM h.{SCHEMA}.nums"
+        print(f"row cap 3, aggregate over 6 rows: off {_outcome(off, aggregate)}")
+        print(f"row cap 3, aggregate over 6 rows: strict {_outcome(strict, aggregate)}")
+    finally:
+        _close(off, strict)
+
+
+def test_case_twin_objects(node_factory, monkeypatch):
+    """HANA tables "PERSON" and "person" in one schema: what the DuckDB path, the rewriter (strict) and on make of
+    them. The outcomes are printed; on must return what off returns."""
+    off = _node(node_factory, monkeypatch, "off")
+    on = _node(node_factory, monkeypatch, "on")
+    strict = _node(node_factory, monkeypatch, "strict")
+    try:
+        _drop_schemas(off, TWIN_SCHEMA)
+        _hana_exec(off, f"CREATE SCHEMA {TWIN_SCHEMA}")
+        _hana_exec(off, f'CREATE TABLE {TWIN_SCHEMA}."PERSON" (ID INTEGER, ORIGIN NVARCHAR(10))')
+        _hana_exec(off, f'CREATE TABLE {TWIN_SCHEMA}."person" (ID INTEGER, ORIGIN NVARCHAR(10))')
+        for row in ("1, 'UPPER'", "2, 'UPPER'"):
+            _hana_exec(off, f'INSERT INTO {TWIN_SCHEMA}."PERSON" VALUES ({row})')
+        _hana_exec(off, f"INSERT INTO {TWIN_SCHEMA}.\"person\" VALUES (100, 'lower')")
+        _attach(off, on, strict)
+        mismatches = []
+        for name in ["person", '"person"', '"PERSON"', "PERSON"]:
+            sql = f"SELECT ID, ORIGIN FROM h.{TWIN_SCHEMA}.{name} ORDER BY ID NULLS LAST"
+            off_outcome = _outcome(off, sql)
+            before = _stats(on)
+            on_outcome = _outcome(on, sql)
+            on_delta = _delta(before, _stats(on))
+            strict_outcome = _outcome(strict, sql)
+            print(f"case twin h.{TWIN_SCHEMA}.{name}:")
+            print(f"  off:    {off_outcome}")
+            print(f"  on:     {on_outcome} (stats delta {on_delta})")
+            print(f"  strict: {strict_outcome}")
+            if off_outcome[0] != on_outcome[0] or (off_outcome[0] == "rows" and off_outcome != on_outcome):
+                mismatches.append(name)
+        assert not mismatches, f"on differs from off for {mismatches}"
+    finally:
+        _close(off, on, strict, schemas=(TWIN_SCHEMA,))

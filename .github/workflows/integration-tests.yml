@@ -225,6 +225,7 @@ jobs:
   #   service-down   — shell command to tear down services (runs always())
   #   libtrexsql     — true to run the nodes on libtrexsql instead of the duckdb
   #                    wheel (needed for engine APIs the wheel lacks, e.g. ATTACH ... TYPE)
+  #   pytest-args    — extra pytest arguments for every file in tests
   #
   # pg_trex is intentionally NOT in this matrix — it has unique needs
   # (different artifact paths, extra submodules, packages: write) and
@@ -291,6 +292,8 @@ jobs:
           - name: hana
             exts: pool hana pgwire
             tests: test_hana_standalone.py test_hana_pushdown.py
+            # -rP: show what passing tests print (the pushdown suite's counts, wall times and case-twin outcomes).
+            pytest-args: -rP
             libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |
@@ -394,7 +397,7 @@ jobs:
         run: |
           for t in ${{ matrix.tests }}; do
             echo "::group::pytest $t"
-            venv/bin/pytest -v "$t"
+            venv/bin/pytest -v ${{ matrix.pytest-args }} "$t"
             echo "::endgroup::"
           done
         working-directory: integration-tests
