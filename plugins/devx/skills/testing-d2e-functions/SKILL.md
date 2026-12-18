@@ -1,80 +1,124 @@
 ---
 name: testing-d2e-functions
-description: Use when running or testing a Data2Evidence (d2e) function locally — how to exercise an edge function against a full d2e stack running in the same trex (edge runtime, register, hot-reload, real Postgres), plus pure-logic unit tests.
+description: Use when running or testing a Data2Evidence (d2e) function locally — pure-logic unit tests, and running YOUR edited copy on the live route (serveFrom) signed in over verified TLS, without touching the code everyone else is served.
 ---
 
 # Testing d2e functions locally
 
 For what a function IS (location, runtime, routing, auth, data access), see the
-`d2e` skill. This covers how to **run and test** one against a full d2e stack
-running locally in the same trex container (the facilitated / claw case) — the
-backend, Postgres, and Logto are all local and live.
+`d2e` skill. This covers how to **test** one against the local d2e stack.
 
-Confirm the local stack once — **from inside the container**
-(`docker exec alp-trex …`; both fail silently on the host): `env | grep '^PG__'` and
-`curl -s -o /dev/null -w '%{http_code}' http://localhost:33001/` (expect `302`).
-From the host, go through Caddy instead: `curl -sk https://localhost:41100/…`
-(`-k` — the cert is self-signed). What's local:
-- **Postgres** at `PG__HOST:PG__PORT` (e.g. `alp-minerva-postgres-1:5432`, db
-  `alp`); `PG__*` is exported, so a function's `_shared` `PostgresConnection`
-  reaches **real local data**.
-- **trex gateway** on `:33001` serves every function by path.
+## Where you are
+You run **inside the trex container** (`d2e-trex`). There is no `docker` CLI or socket
+here, so any step that says "restart trex" or "docker exec into X" is not something you
+can do — report it instead of trying.
 
-## Exercise a function
-d2e functions do NOT run under plain `deno run` — they execute in trex's embedded
-**edge runtime** (`EdgeRuntime.userWorkers`), which gives them `EdgeRuntime`, the
-worker/`envVars` model, decorator metadata, and `_shared` resolution. `deno run
-index.ts` lacks all of that, so it is NOT a faithful test — use it only for
-**pure-logic unit tests** (`deno test` on `*.test.ts`), never to validate a route.
+- **trex gateway**: `http://localhost:33001` serves every function by path. Check:
+  `curl -s -o /dev/null -w '%{http_code}' http://localhost:33001/` → `302`.
+- **Public origin**: `https://localhost:41100`. Nothing listens on it inside this
+  container — the gateway is `alp-caddy:443`. Keep the hostname and route the
+  connection, and keep TLS verification on (the local CAs are in the system store):
+  `curl https://localhost:41100/... --connect-to localhost:41100:alp-caddy:443`.
+  Never use `-k`.
+- **Postgres**: `PG__HOST:PG__PORT` (`d2e-minerva-postgres-1:5432`, db `alp`). `PG__*` is
+  exported to functions, so a function's `_shared` `PostgresConnection` reaches **real
+  local data**. These variables are set on trex but are NOT passed into your shell.
+- **Sign-in** is trex's own identity provider (Better Auth). There is no Logto.
 
-To exercise a function for real it must be **served by trex** (an edge worker). Which
-recipe you use depends on **where the function lives** — this distinction decides
-everything below, so establish it first:
+## What the served code is
+trex serves the d2e functions from the d2e checkout bind-mounted at
+`/usr/src/bundled-plugins/d2e-functions` (also visible at `/usr/src/plugins/d2ef`).
+**That is the user's checkout, not your worktree** — and it is what everyone else using
+the stack gets. Your edits live in your task worktree (your current directory, e.g.
+`/tmp/devx-workspaces/<user>/<app>/.worktrees/<task>`).
 
-- **Platform function** — bind-mounted from the d2e repo into the container, e.g. host
-  `plugins/functions/<name>` → `/usr/src/plugins/d2ef/<name>`. This is the common case
-  in a local/facilitated stack.
-- **Workspace function** — under `/tmp/devx-workspaces` (`DEVX_WORKSPACE_DIR`), i.e. a
-  devx sub-app you registered.
+- **Never edit `/usr/src/bundled-plugins/d2e-functions` or `/usr/src/plugins/d2ef`** to
+  test a change — that edits the user's working tree and everyone's stack.
+- **To run your edit on the live route, use `serveFrom`** (§3): trex runs that one
+  request of yours on your worktree copy, starts a fresh worker so your latest save is
+  used, and leaves every other request on the deployed code.
 
-### Platform function (the usual case)
-1. Edit it in `plugins/functions/<name>/` (bind-mounted, so the edit is visible to trex
-   immediately — no copy needed).
-2. **`docker restart alp-trex`** (~15s to healthy). Platform functions are pooled and
-   cached: **hot-reload does NOT apply to them** (see below). Without the restart your
-   edit is invisible and you will misdiagnose it as "the edit didn't land".
-3. Call the route and assert the change.
-4. **Revert the edit, then restart again.** The running edge worker still holds your
-   modified code, so reverting the file alone leaves the endpoint serving it. Re-request
-   afterwards to confirm the change is gone. `git status` must be clean.
+## What you can test
 
-### Workspace function
-Register it: `POST http://localhost:33001${BASE_PATH:-/trex}/api/plugins/register` body
-`{"path":"<abs dir under /tmp/devx-workspaces>"}` (needs an **admin JWT**). Then hit its
-real route. Here **hot-reload does apply**: with `DEVX_HOT_RELOAD=true`, an edit is picked
-up on the **next request** — a fresh, module-cache-bypassing edge worker re-reads source,
-and concurrent requests to the same function are serialized so they don't clobber each
-other's rebuild.
+### 1. Pure logic — `deno test`
+d2e functions don't run faithfully under plain `deno run` (they need trex's edge runtime:
+`EdgeRuntime`, the worker/`envVars` model, decorator metadata, `_shared` resolution), so
+use Deno only for **pure-logic unit tests** on `*.test.ts` in your worktree. This is the
+primary check for a function change.
 
-### Hot-reload — the exact gate
-`DEVX_HOT_RELOAD=true` is **necessary but not sufficient**. `core/server/plugin/function.ts`:
-```ts
-const _hotReload = Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
-  (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir));   // _wsDir = DEVX_WORKSPACE_DIR
+### 2. The live route — what is currently deployed
+Useful to see a route's contract and data, and as the "before" for your change.
+
+- **Token-free routes** (`D2E_PUBLIC_URL_PATTERNS`, applied in
+  `core/server/middleware/plugin-authz.ts`), e.g.
+  `GET /d2e/system-portal/feature/list` and `GET /d2e/system-portal/dataset/public/list`
+  → `200` with no token.
+- **Authenticated routes**: sign in as the provisioned test user with the
+  `testing-d2e-ui` helper — never ask for a credential in chat, never read or print the
+  password yourself (the helper reads the provisioned file under `/run/secrets/d2e-ui-test/`
+  in-process and never returns it; that is the intended boundary) — and call the route with `fetchAsPortal`. The portal attaches its `Bearer`
+  token in JavaScript, so a plain `fetch` from the page gets `401`; `fetchAsPortal`
+  takes the portal's own header and calls a **same-origin path** with it:
+  ```js
+  // save as check.mjs, run: node check.mjs
+  import { openSignedIn, fetchAsPortal } from "/usr/src/plugins-dx/devx/skills/testing-d2e-ui/signed-in.mjs";
+  const { browser, page } = await openSignedIn("https://localhost:41100/d2e/portal/");
+  try {
+    const { status, body } = await fetchAsPortal(page, "/d2e/system-portal/dataset/list");
+    console.log(status, Object.keys(JSON.parse(body)));
+  } finally {
+    await browser.close();
+  }
+  ```
+  Report the status and the shape of the response; never print the token or cookies.
+  - The helper finds Chromium itself (`/usr/lib/playwright-browsers`) even when your
+    shell lacks `PLAYWRIGHT_BROWSERS_PATH`. If launch still fails, stop and report it —
+    don't install browsers or write your own launch.
+  - **TLS, precisely**: the sign-in request is made from Node with full verification
+    (local CA, `localhost` hostname, and a pinned gateway key). Chromium can't use the
+    local CA, so it gets a certificate exception for **that one verified key only**
+    (`--ignore-certificate-errors-spki-list`); any other certificate is still refused.
+    That is the only exception — never add `-k`, `ignoreHTTPSErrors` or a global bypass.
+
+### 3. Your edit on the live route — `serveFrom`
+Pass your copy of the plugin's **root** (the dir holding its `package.json`; for the d2e
+functions that is `<worktree>/plugins/functions`) and check `servedFrom`:
+```js
+const ROOT = `${process.cwd()}/plugins/functions`;   // run from your worktree root
+const r = await fetchAsPortal(page, "/d2e/d2e-webapi/conceptset/webapi:42", {
+  serveFrom: ROOT,
+  headers: { datasetid: "<dataset id>" },
+});
+if (r.servedFrom !== ROOT) throw new Error(`not served from my copy (${r.servedFrom ?? "deployed code"})`);
+console.log(r.status, r.body.slice(0, 200));
 ```
-So it is scoped to the **workspace dir** — the baked/bind-mounted platform functions are
-deliberately excluded ("pooled, cached"). An eszip-bundled function needs a rebuild
-regardless; check with `find <dir> -name '*.eszip'`.
+- **`servedFrom` is the proof.** Only count a result as testing your edit when it equals
+  your path. Show it in your report next to the status.
+- **Pick a route that exercises your change** (one whose input reaches the code you
+  edited). A route that merely responds proves nothing about the edit — run it on both
+  the deployed code (no `serveFrom`) and your copy, and compare.
+- **Refusals are explicit**: `400` (path outside the devx workspace, a different
+  package, or the function missing in your copy) or `403` (not signed in). trex never
+  silently falls back to the deployed code. If the header is ignored entirely
+  (`servedFrom` is `null` on every call), the stack does not have the feature
+  (`DEVX_HOT_RELOAD` off or an older trex): say so and report that the live route was
+  not exercised with your change.
+- Each overridden request starts a fresh worker from your files, so save, call again —
+  no restart. Dependencies come from your copy's `deno.json`/import map.
 
-Iterate logic with `deno test`; use the served route for the real integration check.
+To find a function's route prefix, read the `trex.functions.api` array in the served
+manifest **`/usr/src/plugins/d2ef/package.json`** (the user's checkout of
+`plugins/functions/package.json`) — it maps URL prefix → function dir for every route.
+Your worktree's copy shows your branch, which may differ from what is served.
 
-## Reaching a route without a token
-Most routes require a Logto JWT and will `401`; a client-credentials service token gets
-you to `403 insufficient scopes`, not through. The exception is the public-URL allowlist
-(`D2E_PUBLIC_URL_PATTERNS`, applied in `core/server/middleware/plugin-authz.ts`). Known
-token-free targets, ideal for a smoke test:
-- `GET /system-portal/feature/list`
-- `GET /system-portal/dataset/public/list`
-
-To find a function's route prefix, read the `trex.functions.api` array in the **parent**
-`plugins/functions/package.json` — it maps URL prefix → function dir for all 40+ routes.
+## Hot-reload — the exact gate (for reference; `serveFrom` builds on it)
+`DEVX_HOT_RELOAD=true` is **necessary but not sufficient**. In the trex source,
+`core/server/plugin/function.ts` (not readable in this image):
+```ts
+const _wsDir = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
+const _hotReload = Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
+  (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir));
+```
+It applies to source-served functions under the **workspace dir** only (a devx sub-app's
+functions), never to the bind-mounted d2e functions, and an eszip-bundled function needs a
+rebuild regardless (`find <dir> -name '*.eszip'`).
