@@ -89,6 +89,12 @@ pub(crate) static STATS: Stats = Stats::new();
 /// `hana_scan` extension (UTF-8, not NUL-terminated, may be null when its
 /// length is 0) and released by `trex_hana_pushdown_free`, which the pool calls
 /// exactly once after every rewrite call, whatever it returned.
+///
+/// Both functions must be thread-safe: every pool session calls them from its
+/// own thread, concurrently and without a lock. The pool keeps the resolved
+/// function pointers for the life of the process; that is sound because
+/// DuckDB never unloads (dlcloses) a loaded extension, and the RTLD_NOLOAD
+/// handle the pool opens adds a reference that it never releases.
 #[repr(C)]
 pub struct TrexHanaPushdown {
     pub alias_ptr: *mut u8,
@@ -293,7 +299,66 @@ pub(crate) fn is_candidate(sql: &str) -> bool {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect::<String>()
         .to_ascii_uppercase();
-    matches!(word.as_str(), "SELECT" | "WITH" | "FROM")
+    match word.as_str() {
+        "SELECT" | "FROM" => true,
+        "WITH" => !top_level_words(rest).iter().any(|w| {
+            matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "CREATE")
+        }),
+        _ => false,
+    }
+}
+
+/// Upper-cased words outside parentheses, quotes, strings and comments: for
+/// `WITH a AS (…) INSERT …` the main statement's keyword is among them.
+fn top_level_words(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let (mut i, mut depth) = (0usize, 0usize);
+    let mut words = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' || c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '(' {
+            depth += 1;
+            i += 1;
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+        } else if is_ident_char(c) {
+            let start = i;
+            while i < chars.len() && is_ident_char(chars[i]) {
+                i += 1;
+            }
+            if depth == 0 {
+                words.push(chars[start..i].iter().collect::<String>().to_uppercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    words
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -385,6 +450,11 @@ pub(crate) trait Session {
     fn describe(&self, sql: &str) -> Result<Vec<DescribedColumn>, String>;
     fn alias_attached(&self, alias: &str) -> Result<bool, String>;
     fn temp_relations(&self) -> Result<Vec<String>, String>;
+    /// Number of statements DuckDB's parser finds in `sql`.
+    fn statement_count(&self, sql: &str) -> Result<usize, String>;
+    /// True when the session is inside an explicit transaction (or the check
+    /// failed): a failing pushed statement would abort the user's transaction.
+    fn in_explicit_transaction(&self) -> bool;
     /// False when the connection cannot run a statement any more (e.g. the
     /// failed pushed statement aborted an explicit transaction).
     fn usable(&self) -> bool;
@@ -430,6 +500,14 @@ pub(crate) fn execute<S: Session>(
     let reject = |reason: &str| decline(mode, stats, session, sql, params, reason, &hash);
     if !params.is_empty() {
         return reject("statement has parameters");
+    }
+    // duckdb-rs `prepare` executes every statement but the last: DESCRIBE of
+    // `SELECT 1; INSERT …` would run the INSERT, and a fallback would run it again.
+    if !matches!(session.statement_count(sql), Ok(1)) {
+        return reject("not exactly one statement");
+    }
+    if session.in_explicit_transaction() {
+        return reject("explicit transaction");
     }
     let Some(rewriter) = rewriter else {
         return reject("hana_scan rewriter not loaded");
@@ -511,10 +589,14 @@ where
     }
 
     fn alias_attached(&self, alias: &str) -> Result<bool, String> {
-        // DuckDB matches catalog names case-insensitively, so compare that way.
+        // DuckDB matches catalog names case-insensitively, so compare that way. `type` is the
+        // storage extension name hana_scan registers ("hana"), so an alias re-attached to
+        // another kind of database does not pass.
         let mut stmt = self
             .conn
-            .prepare("SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?)")
+            .prepare(
+                "SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?) AND type = 'hana'",
+            )
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query(duckdb::params![alias]).map_err(|e| e.to_string())?;
         Ok(rows.next().map_err(|e| e.to_string())?.is_some())
@@ -537,6 +619,57 @@ where
     fn usable(&self) -> bool {
         self.conn.execute_batch("SELECT 1").is_ok()
     }
+
+    fn statement_count(&self, sql: &str) -> Result<usize, String> {
+        parser_statement_count(self.conn, sql)
+    }
+
+    fn in_explicit_transaction(&self) -> bool {
+        // duckdb-rs `Connection::is_autocommit()` always returns true (it is not
+        // backed by the C API), so ask DuckDB: in autocommit every statement gets
+        // a new global transaction id; inside BEGIN … COMMIT both reads agree.
+        let read = || -> Result<Option<u64>, String> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT current_transaction_id()")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row(duckdb::params![], |row| row.get::<_, Option<u64>>(0))
+                .map_err(|e| e.to_string())
+        };
+        match (read(), read()) {
+            (Ok(Some(a)), Ok(Some(b))) => a == b,
+            (Ok(None), Ok(None)) => false,
+            _ => true,
+        }
+    }
+}
+
+/// A connection that only parses: `duckdb_extract_statements` needs a
+/// `duckdb_connection`, and duckdb-rs keeps the session's private. Created
+/// once on the session's database and never closed (the database lives as
+/// long as the process).
+struct ParserConn(duckdb::ffi::duckdb_connection);
+// SAFETY: used only under PARSER's mutex.
+unsafe impl Send for ParserConn {}
+static PARSER: Mutex<Option<ParserConn>> = Mutex::new(None);
+
+fn parser_statement_count(conn: &Connection, sql: &str) -> Result<usize, String> {
+    use duckdb::ffi;
+    let c_sql = std::ffi::CString::new(sql).map_err(|_| "statement contains NUL".to_string())?;
+    let mut guard = PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let mut con: ffi::duckdb_connection = std::ptr::null_mut();
+        let rc = unsafe { ffi::duckdb_connect(conn.raw_database(), &mut con) };
+        if rc != ffi::DuckDBSuccess || con.is_null() {
+            return Err("parser connection failed".into());
+        }
+        *guard = Some(ParserConn(con));
+    }
+    let con = guard.as_ref().map(|c| c.0).unwrap_or(std::ptr::null_mut());
+    let mut extracted: ffi::duckdb_extracted_statements = std::ptr::null_mut();
+    let n = unsafe { ffi::duckdb_extract_statements(con, c_sql.as_ptr(), &mut extracted) };
+    unsafe { ffi::duckdb_destroy_extracted(&mut extracted) };
+    Ok(n as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +805,9 @@ mod tests {
         described: Result<Vec<DescribedColumn>, String>,
         wrapper_fails: bool,
         usable: bool,
+        statements: usize,
+        in_transaction: bool,
+        described_called: Cell<bool>,
     }
 
     impl Fake {
@@ -686,6 +822,9 @@ mod tests {
                 ]),
                 wrapper_fails: false,
                 usable: true,
+                statements: 1,
+                in_transaction: false,
+                described_called: Cell::new(false),
             }
         }
         fn ran(&self) -> Vec<String> {
@@ -703,7 +842,14 @@ mod tests {
             Ok(sql.to_string())
         }
         fn describe(&self, _sql: &str) -> Result<Vec<DescribedColumn>, String> {
+            self.described_called.set(true);
             self.described.clone()
+        }
+        fn statement_count(&self, _sql: &str) -> Result<usize, String> {
+            Ok(self.statements)
+        }
+        fn in_explicit_transaction(&self) -> bool {
+            self.in_transaction
         }
         fn alias_attached(&self, _alias: &str) -> Result<bool, String> {
             Ok(self.attached)
@@ -851,6 +997,39 @@ mod tests {
     }
 
     #[test]
+    fn multi_statement_declines_before_describe() {
+        let stats = Stats::new();
+        for (n, mode, expected) in [
+            (2, Mode::On, Ok(SQL.to_string())),
+            (0, Mode::Strict, Err("HANA pushdown declined: not exactly one statement".to_string())),
+        ] {
+            let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+            let s = Fake { statements: n, ..Fake::new() };
+            assert_eq!(run(mode, Some(rw), &s, &[], &stats), expected);
+            assert!(!s.described_called.get(), "DESCRIBE must not run on {n} statements");
+            assert_eq!(rewrite_calls(), 0);
+            // `on` runs the original exactly once.
+            assert_eq!(s.ran().len(), usize::from(mode == Mode::On));
+        }
+    }
+
+    #[test]
+    fn explicit_transaction_declines() {
+        let stats = Stats::new();
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+        let s = Fake { in_transaction: true, wrapper_fails: true, ..Fake::new() };
+        assert_eq!(run(Mode::On, Some(rw), &s, &[], &stats), Ok(SQL.to_string()));
+        assert_eq!(s.ran(), vec![SQL.to_string()], "the wrapper never runs inside a transaction");
+        assert!(!s.described_called.get());
+        assert_eq!(stats.declined.load(Ordering::Relaxed), 1);
+        let s = Fake { in_transaction: true, ..Fake::new() };
+        assert_eq!(
+            run(Mode::Strict, Some(rw), &s, &[], &stats),
+            Err("HANA pushdown declined: explicit transaction".to_string())
+        );
+    }
+
+    #[test]
     fn non_queries_are_not_offered() {
         let stats = Stats::new();
         let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 1, "");
@@ -865,10 +1044,15 @@ mod tests {
     #[test]
     fn candidates_are_queries() {
         for sql in ["SELECT 1", "  select 1", "WITH a AS (SELECT 1) SELECT * FROM a", "FROM t", "((SELECT 1))",
-                    "-- c\nSELECT 1", "/* c */ select 1"] {
+                    "-- c\nSELECT 1", "/* c */ select 1",
+                    "WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
+                    "WITH \"update\" AS (SELECT 'insert' AS x) SELECT * FROM \"update\""] {
             assert!(is_candidate(sql), "{sql}");
         }
-        for sql in ["", "INSERT INTO t SELECT 1", "-- only a comment", "/* open", "SELECTX 1", "UPDATE t SET a = 1"] {
+        for sql in ["", "INSERT INTO t SELECT 1", "-- only a comment", "/* open", "SELECTX 1", "UPDATE t SET a = 1",
+                    "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a",
+                    "with a as (select 1), b as (select ')' x) delete from t where x in (select * from a)",
+                    "WITH a AS (SELECT 1) UPDATE t SET x = 1", "WITH a AS (SELECT 1) /* c */ MERGE INTO t USING a ON true"] {
             assert!(!is_candidate(sql), "{sql}");
         }
     }
