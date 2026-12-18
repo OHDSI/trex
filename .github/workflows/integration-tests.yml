@@ -289,8 +289,8 @@ jobs:
             tests: test_fhir_standalone.py
 
           - name: hana
-            exts: pool hana
-            tests: test_hana_standalone.py
+            exts: pool hana pgwire
+            tests: test_hana_standalone.py test_hana_pushdown.py
             libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |

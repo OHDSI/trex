@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::warn;
 
+mod hana_pushdown;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolBackend {
     Local,
@@ -223,7 +225,18 @@ pub fn session_execute_params_local(
     if sql_may_dirty_session(sql) {
         dirty.store(true, Ordering::Relaxed);
     }
-    let result = panic::catch_unwind(AssertUnwindSafe(|| run_query(&conn, sql, params)));
+    // With TREX_HANA_PUSHDOWN on/strict, a read over one attached HANA catalog
+    // may run on HANA instead; otherwise this is run_query(&conn, sql, params).
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mode = hana_pushdown::mode();
+        let rewriter = if mode == hana_pushdown::Mode::Off {
+            None
+        } else {
+            hana_pushdown::rewriter()
+        };
+        let session = hana_pushdown::DuckSession { conn: &conn, run: run_query };
+        hana_pushdown::execute(mode, rewriter, &hana_pushdown::STATS, &session, session_id, sql, params)
+    }));
     // A failed statement can leave the leased DuckDB connection in an aborted
     // transaction; without clearing it, every later statement on this session
     // fails with "Current transaction is aborted (please ROLLBACK)". That turns
@@ -495,6 +508,13 @@ pub unsafe fn extension_entrypoint(con: Connection) -> std::result::Result<(), B
     // This is a stub, not real regclass: there is no name<->OID resolution.
     if let Err(e) = con.execute_batch("CREATE TYPE IF NOT EXISTS regclass AS VARCHAR") {
         warn!(error = %e, "failed to register regclass pg-compat stub");
+    }
+
+    // Registered before the pool clones the connection, like regclass above.
+    if let Err(e) = con.register_table_function::<hana_pushdown::stats_vtab::StatsVTab>(
+        "trex_hana_pushdown_stats",
+    ) {
+        warn!(error = %e, "failed to register trex_hana_pushdown_stats");
     }
 
     init_from_connection(&con, pool_size)
