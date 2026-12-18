@@ -808,7 +808,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "polyglot-sql"
 version = "0.14.4"
-source = "git+https://github.com/p-hoffmann/polyglot?rev=7d3ea413b7c9971be2dd1a487908b92a4d08a8c4#7d3ea413b7c9971be2dd1a487908b92a4d08a8c4"
+source = "git+https://github.com/p-hoffmann/polyglot?rev=995a3cbeb9a606886b2e5c9a0230ddf595cd09ef#995a3cbeb9a606886b2e5c9a0230ddf595cd09ef"
 dependencies = [
  "polyglot-sql-ast-derive",
  "serde",
@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "polyglot-sql-ast-derive"
 version = "0.14.4"
-source = "git+https://github.com/p-hoffmann/polyglot?rev=7d3ea413b7c9971be2dd1a487908b92a4d08a8c4#7d3ea413b7c9971be2dd1a487908b92a4d08a8c4"
+source = "git+https://github.com/p-hoffmann/polyglot?rev=995a3cbeb9a606886b2e5c9a0230ddf595cd09ef#995a3cbeb9a606886b2e5c9a0230ddf595cd09ef"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1125,7 +1125,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 [[package]]
 name = "sqlrender-core"
 version = "0.1.0"
-source = "git+https://github.com/p-hoffmann/sqlrender-rs?rev=841de40#841de404e3c477f3ee66b18e276859b93da13942"
+source = "git+https://github.com/p-hoffmann/sqlrender-rs?rev=2dc699be548e#2dc699be548e84923dffeaaa62313acc92b301a3"
 dependencies = [
  "polyglot-sql",
  "stacker",
