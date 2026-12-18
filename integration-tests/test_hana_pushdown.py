@@ -115,10 +115,11 @@ def test_hook_keeps_duckdb_results_when_on(node_factory, monkeypatch):
         _attach(off, on)
         before = _stats(on)
         assert before["mode"] == "on"
-        for sql in QUERIES:
-            assert _query(on, sql) == _query(off, sql), sql
+        expected = {sql: _query(off, sql) for sql in QUERIES}
         # A read without HANA tables is offered too, and declined.
         assert _query(on, "SELECT 42 AS x")[1] == [(42,)]
+        for sql in QUERIES:
+            assert _query(on, sql) == expected[sql], sql
         after = _stats(on)
         offered = sum(after[k] - before[k] for k in ("pushed", "declined", "fell_back", "failed"))
         assert offered >= len(QUERIES) + 1
