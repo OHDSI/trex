@@ -288,6 +288,10 @@ fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSour
         return declined(Some(alias), failure);
     }
     match translated {
+        // The pool relies on a rewrite carrying an alias, SQL and at least one column.
+        Ok(pushdown) if alias.is_empty() || pushdown.sql.is_empty() || pushdown.columns == 0 => {
+            declined(Some(alias).filter(|a| !a.is_empty()), "translator returned an empty statement")
+        }
         Ok(pushdown) => Rewrite::Rewritten { alias: alias.to_owned(), sql: pushdown.sql, columns: pushdown.columns },
         Err(error) => declined(Some(alias), reason_of(&error)),
     }
@@ -590,6 +594,24 @@ mod tests {
     }
 
     #[test]
+    fn trex_hana_scan_wraps_decline_without_url_or_literals() {
+        register("rw_wrap", "hdbsql://u:p@h:30015/HDB", None, None);
+        let url = "hdbsql://SYSTEM:TopSecret1@hana.example:30015/HDB";
+        let inner = r#"SELECT * FROM "CDM"."PERSON" WHERE "NAME" = 'LiteralValue'"#.replace('\'', "''");
+        for sql in [
+            format!("SELECT * FROM trex_hana_scan('{inner}', '{url}')"),
+            format!("SELECT * FROM rw_wrap.cdm.person p, trex_hana_scan('{inner}', '{url}') s"),
+            format!("SELECT * FROM rw_wrap.cdm.person WHERE person_id IN (SELECT * FROM trex_hana_scan('{inner}', '{url}'))"),
+        ] {
+            let outcome = rewrite_fake(&sql, FakeSource::cdm());
+            let reason = reason(&outcome);
+            for secret in ["hdbsql", "TopSecret1", "hana.example", "SYSTEM", "LiteralValue", "PERSON\"", "trex_hana_scan"] {
+                assert!(!reason.contains(secret), "{sql}: {reason}");
+            }
+        }
+    }
+
+    #[test]
     fn catalog_lookups_are_cached_per_generation() {
         let sql = "SELECT person_id FROM rw_cache.cdm.person";
         let source = FakeSource::cdm();
@@ -672,6 +694,9 @@ mod tests {
         assert!(out.hana_sql_ptr.is_null());
         unsafe { trex_hana_pushdown_free(&mut out) };
         assert!(out.alias_ptr.is_null() && out.reason_ptr.is_null());
+        unsafe { trex_hana_pushdown_free(&mut out) };
+
+        // A zeroed result, as the pool passes it, frees as a no-op.
         unsafe { trex_hana_pushdown_free(&mut out) };
 
         // Not UTF-8, null input, null output.
