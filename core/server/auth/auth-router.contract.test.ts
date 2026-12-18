@@ -1042,6 +1042,44 @@ contractTest("POST /token refresh grant consumes an expired token as it rejects 
   assertEquals((await refreshTokenRow(pool, token)).revoked, true);
 });
 
+contractTest("POST /token refresh grant rejects a token idle past SESSION_IDLE_TIMEOUT_MINUTES", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - INTERVAL '31 minutes' WHERE token_hash = $1`,
+    [await hashRefreshToken(token)],
+  );
+
+  Deno.env.set("SESSION_IDLE_TIMEOUT_MINUTES", "30");
+  try {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 400);
+    assertEquals(await res.json(), { error: "invalid_grant", error_description: "Session expired" });
+  } finally {
+    Deno.env.delete("SESSION_IDLE_TIMEOUT_MINUTES");
+  }
+});
+
+contractTest("POST /token refresh grant rejects a session past SESSION_MAX_LIFETIME_HOURS", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const sessionId = crypto.randomUUID();
+  const first = await insertRefreshToken(pool, user.id, sessionId);
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - INTERVAL '13 hours', revoked = true WHERE token_hash = $1`,
+    [await hashRefreshToken(first.token)],
+  );
+  const { token } = await insertRefreshToken(pool, user.id, sessionId);
+
+  Deno.env.set("SESSION_MAX_LIFETIME_HOURS", "12");
+  try {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 400);
+    assertEquals(await res.json(), { error: "invalid_grant", error_description: "Session expired" });
+  } finally {
+    Deno.env.delete("SESSION_MAX_LIFETIME_HOURS");
+  }
+});
+
 contractTest("POST /token refresh grant is 400 invalid_grant for a banned user", async ({ url, pool }) => {
   const user = await createUser(pool, { banned: true });
   const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
