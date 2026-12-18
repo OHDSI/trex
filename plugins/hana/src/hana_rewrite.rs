@@ -362,7 +362,9 @@ unsafe fn release(ptr: *mut u8, len: usize) {
 
 /// Rewrites the DuckDB statement `sql` (`sql_len` bytes of UTF-8) into HANA SQL. Returns 1 when rewritten (alias,
 /// SQL and column count set), 0 when declined (reason set, alias when known), including for invalid input. `out` is
-/// overwritten without freeing what it held; free it with [`trex_hana_pushdown_free`]. Never unwinds.
+/// overwritten without freeing what it held; free it with [`trex_hana_pushdown_free`]. Never unwinds. Safe to call
+/// from many threads at once: the registry and the catalog caches are behind locks, and each call reads HANA over its
+/// own connection. Input holding more than one statement is declined.
 ///
 /// # Safety
 /// `sql` points to `sql_len` readable bytes (or is null), and `out` to a writable [`TrexHanaPushdown`] (or is null).
@@ -609,6 +611,46 @@ mod tests {
                 assert!(!reason.contains(secret), "{sql}: {reason}");
             }
         }
+    }
+
+    #[test]
+    fn more_than_one_statement_declines() {
+        register("rw_multi", "hdbsql://u:p@h:30015/HDB", None, None);
+        let one = "SELECT person_id FROM rw_multi.cdm.person";
+        assert!(matches!(rewrite_fake(one, FakeSource::cdm()), Rewrite::Rewritten { .. }));
+        for sql in [
+            format!("{one}; {one}"),
+            format!("{one}; {one};"),
+            format!("{one}; DELETE FROM rw_multi.cdm.person"),
+            format!("{one}; SELECT 1"),
+        ] {
+            assert_eq!(rewrite_fake(&sql, FakeSource::cdm()), declined(None, "input of other than one statement"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn concurrent_rewrites_share_one_cache() {
+        register("rw_threads", "hdbsql://u:p@h:30015/HDB", None, None);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let reads = reads.clone();
+                std::thread::spawn(move || {
+                    let source = FakeSource { reads, ..FakeSource::cdm() };
+                    let sources = sources(source);
+                    for _ in 0..50 {
+                        let outcome = rewrite_with("SELECT * FROM rw_threads.cdm.person", &sources, start);
+                        assert!(matches!(outcome, Rewrite::Rewritten { columns: 2, .. }), "{outcome:?}");
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("no panic");
+        }
+        // Concurrent first reads may each fill the cache, but never once per statement.
+        assert!(reads.load(Ordering::SeqCst) <= 2 * 8, "{}", reads.load(Ordering::SeqCst));
     }
 
     #[test]
