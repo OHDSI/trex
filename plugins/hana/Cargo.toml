@@ -7,7 +7,8 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [profile.release]
-lto = true
+# Thin, not fat: polyglot-sql (through sqlrender-core) gets OOM-killed under fat LTO.
+lto = "thin"
 strip = true
 
 [[example]]

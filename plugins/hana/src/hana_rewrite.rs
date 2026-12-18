@@ -27,7 +27,7 @@ use polyglot_sql::{Dialect, DialectType, Expression, ExpressionWalk};
 use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTable, TranslateError};
 
 use crate::hana_attach_registry::{self, AttachedHana};
-use crate::hana_catalog::{list_schemas_query, schema_columns_query};
+use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
 use crate::hana_scan::{safe_hana_connect, HanaLogger};
 use crate::HanaConnection;
 
@@ -81,12 +81,16 @@ trait CatalogSource {
     fn objects(&self, schema: &str) -> Result<Vec<HanaTable>, String>;
 }
 
-/// The catalog of one registration as read so far.
+/// The catalog of one registration as read so far, each part with the time it was read.
 struct CatalogCache {
     generation: u64,
-    read_at: Instant,
-    schemas: Option<Arc<Vec<String>>>,
-    objects: HashMap<String, Arc<Vec<HanaTable>>>,
+    schemas: Option<(Arc<Vec<String>>, Instant)>,
+    objects: HashMap<String, (Arc<Vec<HanaTable>>, Instant)>,
+}
+
+/// `entry` if it was read less than [`CATALOG_TTL`] before `now`.
+fn fresh<T: Clone>(entry: Option<&(T, Instant)>, now: Instant) -> Option<T> {
+    entry.filter(|(_, read_at)| now.saturating_duration_since(*read_at) < CATALOG_TTL).map(|(value, _)| value.clone())
 }
 
 /// The catalog cache of each alias (by the registry's key), for its newest registration only.
@@ -96,23 +100,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The cache for `attached`, registered as `alias`: a new one when there is none, when it belongs to another
-/// registration of the alias, or when it is older than [`CATALOG_TTL`] at `now`.
-fn cache_for(alias: &str, attached: &AttachedHana, now: Instant) -> Arc<Mutex<CatalogCache>> {
+/// The cache for `attached`, registered as `alias`: a new one when there is none or when it belongs to another
+/// registration of the alias.
+fn cache_for(alias: &str, attached: &AttachedHana) -> Arc<Mutex<CatalogCache>> {
     let mut caches = lock(CACHES.get_or_init(Default::default));
-    let entry = caches.entry(alias.to_lowercase()).or_insert_with(|| fresh_cache(attached.generation, now));
-    let current = {
-        let cache = lock(entry);
-        cache.generation == attached.generation && now.saturating_duration_since(cache.read_at) < CATALOG_TTL
-    };
-    if !current {
-        *entry = fresh_cache(attached.generation, now);
+    let entry = caches.entry(alias.to_lowercase()).or_insert_with(|| empty_cache(attached.generation));
+    if lock(entry).generation != attached.generation {
+        *entry = empty_cache(attached.generation);
     }
     entry.clone()
 }
 
-fn fresh_cache(generation: u64, now: Instant) -> Arc<Mutex<CatalogCache>> {
-    Arc::new(Mutex::new(CatalogCache { generation, read_at: now, schemas: None, objects: HashMap::new() }))
+fn empty_cache(generation: u64) -> Arc<Mutex<CatalogCache>> {
+    Arc::new(Mutex::new(CatalogCache { generation, schemas: None, objects: HashMap::new() }))
 }
 
 /// DuckDB's name match, as the translator makes it: ASCII case ignored.
@@ -128,10 +128,13 @@ fn unique<'a, T>(items: impl IntoIterator<Item = &'a T>, name: &str, item_name: 
     matches.next().is_none().then_some(first)
 }
 
-/// The [`HanaCatalog`] the translator reads: the cache, filled from `source` on a miss. A failed read is not cached;
-/// it is remembered so the statement is declined for it rather than for a missing table.
+/// The [`HanaCatalog`] the translator reads at `now`: the cache, filled from `source` on a miss or once an entry is
+/// older than [`CATALOG_TTL`] (the schema list and each schema's objects expire on their own, as the attached
+/// catalog's column cache does). A failed read is not cached; it is remembered so the statement is declined for it
+/// rather than for a missing table.
 struct CachedCatalog<'a> {
     cache: &'a Mutex<CatalogCache>,
+    now: Instant,
     source: &'a dyn CatalogSource,
     failure: RefCell<Option<String>>,
 }
@@ -143,22 +146,28 @@ impl CachedCatalog<'_> {
     }
 
     fn schemas(&self) -> Option<Arc<Vec<String>>> {
-        if let Some(schemas) = lock(self.cache).schemas.clone() {
+        if let Some(schemas) = fresh(lock(self.cache).schemas.as_ref(), self.now) {
             return Some(schemas);
         }
         match self.source.schemas() {
-            Ok(schemas) => Some(lock(self.cache).schemas.get_or_insert(Arc::new(schemas)).clone()),
+            Ok(schemas) => {
+                let schemas = Arc::new(schemas);
+                lock(self.cache).schemas = Some((schemas.clone(), self.now));
+                Some(schemas)
+            }
             Err(e) => self.fail(e),
         }
     }
 
     fn objects(&self, schema: &str) -> Option<Arc<Vec<HanaTable>>> {
-        if let Some(objects) = lock(self.cache).objects.get(schema).cloned() {
+        if let Some(objects) = fresh(lock(self.cache).objects.get(schema), self.now) {
             return Some(objects);
         }
         match self.source.objects(schema) {
             Ok(objects) => {
-                Some(lock(self.cache).objects.entry(schema.to_owned()).or_insert(Arc::new(objects)).clone())
+                let objects = Arc::new(objects);
+                lock(self.cache).objects.insert(schema.to_owned(), (objects.clone(), self.now));
+                Some(objects)
             }
             Err(e) => self.fail(e),
         }
@@ -182,9 +191,6 @@ struct HanaSource {
     attached: AttachedHana,
     connection: RefCell<Option<HanaConnection>>,
 }
-
-/// One row of a schema's catalog: object, column, position, `DATA_TYPE_NAME`.
-type CatalogRow = (Option<String>, Option<String>, Option<i64>, Option<String>);
 
 impl HanaSource {
     /// The rows of `query`, each read by `read`. Errors name what failed, never the URL.
@@ -217,26 +223,36 @@ impl CatalogSource for HanaSource {
 
     fn objects(&self, schema: &str) -> Result<Vec<HanaTable>, String> {
         // One row per column, or one with NULL columns for an object without column rows.
+        let int = |row: &hdbconnect::Row, i: usize| row[i].clone().try_into::<Option<i32>>().ok().flatten();
         let rows = self.rows(&schema_columns_query(schema), |row| {
-            (text(row, 0), text(row, 1), row[2].clone().try_into::<Option<i64>>().ok().flatten(), text(row, 3))
+            text(row, 0).map(|object| CatalogRow {
+                object,
+                column: text(row, 1),
+                position: int(row, 2),
+                type_name: text(row, 3),
+                length: int(row, 4),
+                scale: int(row, 5),
+            })
         })?;
-        Ok(objects_from_rows(rows))
+        Ok(objects_from_rows(rows.into_iter().flatten()))
     }
 }
 
 /// Groups catalog rows into tables, columns in position order. An object with a column whose position or type is
-/// unknown gets no columns, so it is not pushed down.
-fn objects_from_rows(rows: Vec<CatalogRow>) -> Vec<HanaTable> {
-    let mut objects: Vec<(String, Option<Vec<(i64, HanaColumn)>>)> = Vec::new();
+/// unknown, or of a type the attached catalog does not declare (see `catalog_engine_type`), gets no columns, so it is
+/// not pushed down: the engine reads such a table through the scan's own bind, whose types the translation was not
+/// checked against.
+fn objects_from_rows(rows: impl IntoIterator<Item = CatalogRow>) -> Vec<HanaTable> {
+    let mut objects: Vec<(String, Option<Vec<(i32, HanaColumn)>>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    for (object, column, position, data_type) in rows {
-        let Some(object) = object else { continue };
+    for CatalogRow { object, column, position, type_name, length, scale } in rows {
         let slot = *index.entry(object.clone()).or_insert_with(|| {
             objects.push((object, Some(Vec::new())));
             objects.len() - 1
         });
         let Some(name) = column else { continue };
         let entry = &mut objects[slot].1;
+        let data_type = type_name.filter(|type_name| catalog_engine_type(type_name, length, scale).is_some());
         match (entry.as_mut(), position, data_type) {
             (Some(columns), Some(position), Some(data_type)) => columns.push((position, HanaColumn { name, data_type })),
             _ => *entry = None,
@@ -279,9 +295,9 @@ fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSour
     if catalogs.len() > 1 {
         return declined(Some(alias), "reads tables of an attached HANA database and of another catalog");
     }
-    let cache = cache_for(alias, &attached, now);
+    let cache = cache_for(alias, &attached);
     let source = source(&attached);
-    let catalog = CachedCatalog { cache: &cache, source: source.as_ref(), failure: RefCell::new(None) };
+    let catalog = CachedCatalog { cache: &cache, now, source: source.as_ref(), failure: RefCell::new(None) };
     // No default schema: only `alias.schema.table` names are HANA tables (see the module documentation).
     let translated = translate_duckdb_to_hana(sql, alias, None, &catalog);
     if let Some(failure) = catalog.failure.into_inner() {
@@ -679,6 +695,30 @@ mod tests {
     }
 
     #[test]
+    fn each_cached_part_expires_on_its_own() {
+        let mut source = FakeSource::cdm();
+        source.schemas.push("VOCAB".to_owned());
+        let concept = HanaTable { name: "CONCEPT".to_owned(), columns: vec![column("CONCEPT_ID", "INTEGER")] };
+        source.objects.insert("VOCAB".to_owned(), vec![concept]);
+        let reads = source.reads.clone();
+        let sources = sources(source);
+        let start = Instant::now();
+        let person = "SELECT person_id FROM rw_expiry.cdm.person";
+        let concept = "SELECT concept_id FROM rw_expiry.vocab.concept";
+        let rewritten = |sql: &str, at: Duration| matches!(rewrite_with(sql, &sources, start + at), Rewrite::Rewritten { .. });
+
+        register("rw_expiry", "hdbsql://u:p@h:30015/HDB", None, None);
+        assert!(rewritten(person, Duration::ZERO));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "the schemas and CDM's objects");
+        assert!(rewritten(concept, CATALOG_TTL / 2));
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "VOCAB's objects; the schemas are cached");
+        assert!(rewritten(concept, CATALOG_TTL + CATALOG_TTL / 4));
+        assert_eq!(reads.load(Ordering::SeqCst), 4, "the expired schemas only; VOCAB's objects are still fresh");
+        assert!(rewritten(person, CATALOG_TTL + CATALOG_TTL / 4));
+        assert_eq!(reads.load(Ordering::SeqCst), 5, "CDM's expired objects");
+    }
+
+    #[test]
     fn failed_catalog_read_declines_and_is_not_cached() {
         struct Failing(Arc<AtomicUsize>);
         impl CatalogSource for Failing {
@@ -702,19 +742,30 @@ mod tests {
 
     #[test]
     fn objects_from_rows_orders_columns_and_drops_unknown_types() {
-        let row = |object: &str, column: Option<&str>, position: Option<i64>, data_type: Option<&str>| {
-            (Some(object.to_owned()), column.map(str::to_owned), position, data_type.map(str::to_owned))
+        let row = |object: &str, column: Option<&str>, position: Option<i32>, data_type: Option<&str>| CatalogRow {
+            object: object.to_owned(),
+            column: column.map(str::to_owned),
+            position,
+            type_name: data_type.map(str::to_owned),
+            length: None,
+            scale: None,
         };
         let tables = objects_from_rows(vec![
             row("T", Some("B"), Some(2), Some("NVARCHAR")),
             row("T", Some("A"), Some(1), Some("INTEGER")),
             row("EMPTY", None, None, None),
             row("BAD", Some("X"), Some(1), None),
+            // Types the attached catalog does not declare: the engine binds these through the scan instead.
+            row("GEO", Some("ID"), Some(1), Some("INTEGER")),
+            row("GEO", Some("SHAPE"), Some(2), Some("ST_GEOMETRY")),
+            row("VEC", Some("V"), Some(1), Some("REAL_VECTOR")),
         ]);
         let by_name = |name: &str| tables.iter().find(|t| t.name == name).unwrap().columns.clone();
         assert_eq!(by_name("T"), vec![column("A", "INTEGER"), column("B", "NVARCHAR")]);
         assert!(by_name("EMPTY").is_empty());
         assert!(by_name("BAD").is_empty());
+        assert!(by_name("GEO").is_empty());
+        assert!(by_name("VEC").is_empty());
     }
 
     #[test]
