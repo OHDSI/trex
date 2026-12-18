@@ -312,7 +312,8 @@ jobs:
             service-down: docker compose -f integration-tests/docker-compose.hana.yml down -v
             # The plugin's own tests against the live HANA (pushdown rewriter).
             cargo-test-dir: plugins/hana
-            cargo-test: cargo test --test hana_integration test_pushdown_rewrite -- --nocapture
+            # Bounded, so a hang fails the step with its log instead of cancelling the job.
+            cargo-test: timeout --signal=INT --kill-after=1m 20m cargo test --test hana_integration test_pushdown_rewrite -- --nocapture
             cargo-test-env-url: hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check
     steps:
       - uses: actions/checkout@v4

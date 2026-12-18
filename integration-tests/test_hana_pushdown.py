@@ -521,11 +521,12 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
         # Under the cap both return the rows.
         small = f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST"
         assert _query(strict, small) == _query(off, small)
-        # Observation, not asserted: an aggregate over more rows than the cap. The DuckDB path streams every row
-        # into the engine; the pushed statement returns one row.
+        # Accepted difference, not asserted: HANA_MAX_ROWS caps the rows transferred from HANA; it is not query
+        # semantics. An aggregate over more rows than the cap fails on the DuckDB path (which streams every row
+        # into the engine) but succeeds pushed down (HANA returns one row).
         aggregate = f"SELECT count(*), sum(i) FROM h.{SCHEMA}.nums"
-        print(f"row cap 3, aggregate over 6 rows: off {_outcome(off, aggregate)}")
-        print(f"row cap 3, aggregate over 6 rows: strict {_outcome(strict, aggregate)}")
+        print(f"row cap 3, aggregate over 6 rows (accepted difference): off {_outcome(off, aggregate)}")
+        print(f"row cap 3, aggregate over 6 rows (accepted difference): strict {_outcome(strict, aggregate)}")
     finally:
         _close(off, strict)
 
