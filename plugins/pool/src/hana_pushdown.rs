@@ -621,7 +621,7 @@ where
     }
 
     fn statement_count(&self, sql: &str) -> Result<usize, String> {
-        parser_statement_count(self.conn, sql)
+        parser_statement_count(sql)
     }
 
     fn in_explicit_transaction(&self) -> bool {
@@ -645,27 +645,37 @@ where
 }
 
 /// A connection that only parses: `duckdb_extract_statements` needs a
-/// `duckdb_connection`, and duckdb-rs keeps the session's private. Created
-/// once on the session's database and never closed (the database lives as
-/// long as the process).
+/// `duckdb_connection`, and duckdb-rs keeps the session's private. Opened in
+/// the extension entrypoint (`init_parser`) and never closed: the
+/// `duckdb_database` handle a loadable extension receives is only valid while
+/// LOAD runs, so it cannot be opened lazily from a session later.
 struct ParserConn(duckdb::ffi::duckdb_connection);
 // SAFETY: used only under PARSER's mutex.
 unsafe impl Send for ParserConn {}
 static PARSER: Mutex<Option<ParserConn>> = Mutex::new(None);
 
-fn parser_statement_count(conn: &Connection, sql: &str) -> Result<usize, String> {
+/// Open the parser connection. Call only while `conn`'s database handle is
+/// valid (the extension entrypoint). Without it every candidate declines.
+pub(crate) fn init_parser(conn: &Connection) -> Result<(), String> {
+    use duckdb::ffi;
+    let mut guard = PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+    let mut con: ffi::duckdb_connection = std::ptr::null_mut();
+    let rc = unsafe { ffi::duckdb_connect(conn.raw_database(), &mut con) };
+    if rc != ffi::DuckDBSuccess || con.is_null() {
+        return Err("parser connection failed".into());
+    }
+    *guard = Some(ParserConn(con));
+    Ok(())
+}
+
+fn parser_statement_count(sql: &str) -> Result<usize, String> {
     use duckdb::ffi;
     let c_sql = std::ffi::CString::new(sql).map_err(|_| "statement contains NUL".to_string())?;
-    let mut guard = PARSER.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        let mut con: ffi::duckdb_connection = std::ptr::null_mut();
-        let rc = unsafe { ffi::duckdb_connect(conn.raw_database(), &mut con) };
-        if rc != ffi::DuckDBSuccess || con.is_null() {
-            return Err("parser connection failed".into());
-        }
-        *guard = Some(ParserConn(con));
-    }
-    let con = guard.as_ref().map(|c| c.0).unwrap_or(std::ptr::null_mut());
+    let guard = PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    let con = guard.as_ref().map(|c| c.0).ok_or_else(|| "no parser connection".to_string())?;
     let mut extracted: ffi::duckdb_extracted_statements = std::ptr::null_mut();
     let n = unsafe { ffi::duckdb_extract_statements(con, c_sql.as_ptr(), &mut extracted) };
     unsafe { ffi::duckdb_destroy_extracted(&mut extracted) };

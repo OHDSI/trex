@@ -153,14 +153,3 @@ def test_output_schema_matches_duckdb(node_factory, monkeypatch):
     finally:
         _close(off, strict)
 
-
-@pytest.mark.parametrize("mode", ["off", "on", "off", "on", "off", "on"])
-def test_diag_fresh_node_first_query(node_factory, monkeypatch, mode):
-    """TEMPORARY diagnostic: does a fresh node's first pgwire query survive, per mode?"""
-    node = _node(node_factory, monkeypatch, mode)
-    try:
-        _stats(node)
-        assert _query(node, "SELECT 42 AS x")[1] == [(42,)]
-        assert _query(node, "SELECT 43 AS x")[1] == [(43,)]
-    finally:
-        node.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {node.pgwire_port})")

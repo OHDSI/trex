@@ -510,6 +510,11 @@ pub unsafe fn extension_entrypoint(con: Connection) -> std::result::Result<(), B
         warn!(error = %e, "failed to register regclass pg-compat stub");
     }
 
+    // The database handle is only valid during LOAD, so open the parser now.
+    if let Err(e) = hana_pushdown::init_parser(&con) {
+        warn!(error = %e, "HANA pushdown parser connection unavailable; pushdown will decline");
+    }
+
     // Registered before the pool clones the connection, like regclass above.
     if let Err(e) = con.register_table_function::<hana_pushdown::stats_vtab::StatsVTab>(
         "trex_hana_pushdown_stats",
