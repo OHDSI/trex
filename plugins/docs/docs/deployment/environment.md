@@ -42,6 +42,7 @@ plugin loaders.
 | `ENABLE_GRAPHIQL` | `false` | Enables `${BASE_PATH}/graphiql`. |
 | `FUNCTIONS_DIR` | `./functions` | Directory scanned for built-in edge functions. |
 | `DEVX_WORKSPACE_DIR` | `/tmp/devx-workspaces` | Workspace root for the devx plugin. |
+| `DEVX_HOT_RELOAD` | — | Dev stacks only; never set in production. When `true`, plugin functions served from under `DEVX_WORKSPACE_DIR` get a fresh, uncached worker per request, and an authenticated request may send `x-devx-serve-from: <abs path to a copy of the plugin root under DEVX_WORKSPACE_DIR>` to run that one request against the copy (same route, same package name required; `400` on any mismatch, `403` if unauthenticated). Overridden responses carry `x-devx-served-from`. Unset, the header is ignored and stripped. See `core/server/plugin/serve-from.ts`. |
 | `DEVX_ENCRYPTION_KEY` | — | AES-256 key (64 hex chars) encrypting stored devx integration tokens (e.g. GitHub). Derived from `TREX_ROOT_KEY` under the `trex.devx.token.aes.v1` label by `trex-init`; supplied via `./secrets/derived.env` (`docker-compose.dx.yml:174`). |
 | `TREX_POOL_SIZE` | `1024` | Shared DuckDB session pool size (pgwire + the function runtime's `sql()`). Must not exceed `TREX_PG_CONNECTION_LIMIT`. |
 | `TREX_PG_CONNECTION_LIMIT` | `1024` | Cap on real Postgres connections the DuckDB postgres extension opens per attached catalog (e.g. `_config`). Must be `>=` `TREX_POOL_SIZE` and `<=` Postgres `max_connections`. Extension default is 64. |
