@@ -23,6 +23,8 @@ pub(crate) struct AttachedHana {
     pub url: String,
     /// The `SCHEMA` ATTACH option, if given.
     pub default_schema: Option<String>,
+    /// The `SCHEMAS` ATTACH option, if given: the only schemas the attached catalog shows.
+    pub schemas: Option<Vec<String>>,
     /// Distinct for every registration, increasing.
     pub generation: u64,
 }
@@ -44,11 +46,12 @@ fn key(alias: &str) -> String {
 
 /// Records that `alias` is attached to the HANA system at `url`. It is what [`lookup`] returns for the alias until it
 /// is unregistered or the alias is registered again. Returns the new registration's generation.
-pub(crate) fn register(alias: &str, url: &str, default_schema: Option<&str>) -> u64 {
+pub(crate) fn register(alias: &str, url: &str, default_schema: Option<&str>, schemas: Option<&[String]>) -> u64 {
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     attached().entry(key(alias)).or_default().push(AttachedHana {
         url: url.to_owned(),
         default_schema: default_schema.map(str::to_owned),
+        schemas: schemas.map(<[String]>::to_vec),
         generation,
     });
     generation
@@ -89,21 +92,21 @@ mod tests {
 
     #[test]
     fn register_then_lookup() {
-        register("Reg_Lookup", "hdbsql://u:secret@h:30015/HDB", Some("CDM"));
+        register("Reg_Lookup", "hdbsql://u:secret@h:30015/HDB", Some("CDM"), None);
         let found = lookup("reg_lookup").expect("registered alias");
         assert_eq!(found.url, "hdbsql://u:secret@h:30015/HDB");
         assert_eq!(found.default_schema.as_deref(), Some("CDM"));
         assert_eq!(lookup("REG_LOOKUP"), Some(found));
-        register("reg_lookup_no_schema", "hdbsql://u:p@h:30015/HDB", None);
+        register("reg_lookup_no_schema", "hdbsql://u:p@h:30015/HDB", None, None);
         assert_eq!(lookup("reg_lookup_no_schema").unwrap().default_schema, None);
         assert_eq!(lookup("reg_lookup_other"), None);
     }
 
     #[test]
     fn reattach_replaces_url_and_bumps_generation() {
-        register("reattach", "hdbsql://u:p@old:30015/HDB", Some("A"));
+        register("reattach", "hdbsql://u:p@old:30015/HDB", Some("A"), None);
         let first = lookup("reattach").unwrap();
-        register("REATTACH", "hdbsql://u:p@new:30015/HDB", None);
+        register("REATTACH", "hdbsql://u:p@new:30015/HDB", None, None);
         let second = lookup("reattach").unwrap();
         assert_eq!(second.url, "hdbsql://u:p@new:30015/HDB");
         assert_eq!(second.default_schema, None);
@@ -112,8 +115,8 @@ mod tests {
 
     #[test]
     fn unregister_removes_only_its_own_generation() {
-        let old = register("unreg", "hdbsql://u:p@old:30015/HDB", None);
-        let new = register("unreg", "hdbsql://u:p@new:30015/HDB", None);
+        let old = register("unreg", "hdbsql://u:p@old:30015/HDB", None, None);
+        let new = register("unreg", "hdbsql://u:p@new:30015/HDB", None, None);
         // The replaced registration's catalog going away leaves the new one in place.
         unregister("unreg", old);
         assert_eq!(lookup("unreg").unwrap().generation, new);
@@ -125,8 +128,8 @@ mod tests {
     fn rejected_attach_keeps_the_live_registration() {
         // ATTACH ... AS dup (A) succeeds; a second ATTACH ... AS dup (B, no OR REPLACE) runs the storage callback,
         // then the engine rejects the name and drops B's catalog state.
-        let a = register("dup", "hdbsql://u:p@a:30015/HDB", Some("A"));
-        let b = register("dup", "hdbsql://u:p@b:30015/HDB", None);
+        let a = register("dup", "hdbsql://u:p@a:30015/HDB", Some("A"), None);
+        let b = register("dup", "hdbsql://u:p@b:30015/HDB", None, None);
         assert!(b > a);
         unregister("dup", b);
         let live = lookup("dup").expect("A is still attached");
@@ -138,7 +141,7 @@ mod tests {
 
     #[test]
     fn unknown_alias_errors_without_url_in_message() {
-        let generation = register("known_alias", "hdbsql://SYSTEM:TopSecret1@hana.example:30015/HDB", None);
+        let generation = register("known_alias", "hdbsql://SYSTEM:TopSecret1@hana.example:30015/HDB", None, None);
         let message = resolve("unknown_alias").unwrap_err().to_string();
         assert!(message.contains("No HANA database is attached as \"unknown_alias\""), "{message}");
         // Neither the URL, the password nor the host of any attached database leaks into the error.

@@ -13,6 +13,7 @@ mod hana_materialize;
 mod hana_catalog;
 mod hana_passthrough;
 mod hana_pushdown;
+mod hana_rewrite;
 mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
@@ -24,6 +25,7 @@ pub use hana_scan::{
 };
 pub use hana_execute::{execute_hana_statement, HanaExecuteScalar};
 pub use hana_session_pool::HanaEvictSessionScalar;
+pub use hana_rewrite::{trex_hana_pushdown_free, trex_hana_pushdown_rewrite, TrexHanaPushdown};
 pub use hana_materialize::{run_materialize, HanaMaterializeCohortScalar};
 pub use hana_write::{delete_rows, HanaInsert};
 pub use hdbconnect::Connection as HanaConnection;
@@ -34,6 +36,21 @@ pub use hdbconnect::Connection as HanaConnection;
 pub mod catalog_parity {
     pub use crate::hana_catalog::{load_schema_columns, scan_query, SchemaColumns, TableColumns};
     pub use crate::hana_scan::scan_columns;
+}
+
+/// The attach registry, for checking the pushdown rewriter against a live HANA without an engine. Not a stable
+/// interface.
+#[doc(hidden)]
+pub mod attach_registry {
+    /// Registers `url` under `alias` as `ATTACH url AS alias (TYPE hana)` does; returns the registration's generation.
+    pub fn register(alias: &str, url: &str) -> u64 {
+        crate::hana_attach_registry::register(alias, url, None, None)
+    }
+
+    /// Ends the registration of `alias` made with `generation`, as DETACH does.
+    pub fn unregister(alias: &str, generation: u64) {
+        crate::hana_attach_registry::unregister(alias, generation)
+    }
 }
 
 fn scan_builder(name: &str) -> TableFunctionBuilder<HanaScanVTab> {

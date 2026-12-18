@@ -27,6 +27,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
+# DuckDB to HANA pushdown (hana_rewrite.rs): the translator, and its parser to find the statement's catalog.
+sqlrender-core = { git = "https://github.com/p-hoffmann/sqlrender-rs", rev = "841de40" }
+polyglot-sql = { version = "=0.14.4", default-features = false, features = ["dialect-duckdb", "ast-tools"] }
 
 [dev-dependencies]
 env_logger = "0.10"
+
+# The polyglot-sql sqlrender-core is built and tested against (its workspace patch does not reach dependents).
+[patch.crates-io]
+polyglot-sql = { git = "https://github.com/p-hoffmann/polyglot", rev = "7d3ea413b7c9971be2dd1a487908b92a4d08a8c4" }

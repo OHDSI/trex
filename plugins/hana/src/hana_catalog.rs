@@ -329,7 +329,7 @@ fn parse_schemas(value: &str) -> Result<Vec<String>> {
 }
 
 /// The query listing the catalog's schemas: the listed ones the user can read, or every non-system one.
-fn list_schemas_query(schemas: Option<&[String]>) -> String {
+pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
     match schemas {
         None => LIST_SCHEMAS_QUERY.to_owned(),
         Some(names) => format!(
@@ -401,7 +401,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
         let alias = info.name()?.to_owned();
-        let generation = crate::hana_attach_registry::register(&alias, &url, default_schema.as_deref());
+        let generation = crate::hana_attach_registry::register(&alias, &url, default_schema.as_deref(), schemas.as_deref());
         Ok(HanaCatalog {
             url,
             columns: ColumnCache::default(),
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn dropping_a_catalog_ends_only_its_own_registration() {
         let catalog = |alias: &str, url: &str| {
-            let generation = crate::hana_attach_registry::register(alias, url, None);
+            let generation = crate::hana_attach_registry::register(alias, url, None, None);
             HanaCatalog {
                 url: url.to_owned(),
                 columns: ColumnCache::default(),
