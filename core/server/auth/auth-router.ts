@@ -17,6 +17,7 @@ import {
 import { hashPassword, validatePasswordLength } from "./password.ts";
 import { authLimiter, apiLimiter } from "../middleware/rate-limit.ts";
 import { isRefreshTokenExpired } from "./refresh-token-ttl.ts";
+import { accessTokenTtlSeconds, isPastIdleTimeout, isPastMaxLifetime, sessionMaxLifetimeSeconds } from "./session-timeout.ts";
 import { loadExternalProviders } from "./settings-providers.ts";
 import { nativePasswordLoginEnabled } from "./federation/flags.ts";
 import { requireAdmin } from "./require-admin.ts";
@@ -125,7 +126,8 @@ export async function createTokenResponse(user: DbUser, sessionId?: string, res?
     [tokenHash, user.id, sid, engineSessionId],
   );
 
-  const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  const ttl = accessTokenTtlSeconds();
+  const expiresAt = Math.floor(Date.now() / 1000) + ttl;
 
   // sb-access-token cookie lets same-origin iframes (Studio) pick up auth.
   // CSRF: SameSite=Lax is the only protection — adding SameSite=None requires an anti-CSRF token first.
@@ -141,14 +143,14 @@ export async function createTokenResponse(user: DbUser, sessionId?: string, res?
       sameSite: "lax",
       secure,
       path: "/",
-      maxAge: 3600 * 1000,
+      maxAge: ttl * 1000,
     });
   }
 
   return {
     access_token: accessToken,
     token_type: "bearer",
-    expires_in: 3600,
+    expires_in: ttl,
     expires_at: expiresAt,
     refresh_token: refreshToken,
     user: toGoTrueUser(user),
@@ -728,6 +730,14 @@ async function handlePasswordGrant(req: any, res: any) {
   }
 }
 
+async function sessionSignedInAt(sessionId: string): Promise<Date> {
+  const { rows } = await pool.query(
+    `SELECT MIN("createdAt") AS "signedInAt" FROM trexdb.refresh_token WHERE session_id = $1`,
+    [sessionId],
+  );
+  return rows[0]?.signedInAt;
+}
+
 async function handleRefreshGrant(req: any, res: any) {
   try {
     const { refresh_token: refreshToken } = req.body;
@@ -759,6 +769,11 @@ async function handleRefreshGrant(req: any, res: any) {
     // expired token is consumed and rejected in one shot.
     if (isRefreshTokenExpired(createdAt)) {
       res.status(400).json({ error: "invalid_grant", error_description: "Refresh token expired" });
+      return;
+    }
+    // Each rotation inserts a new row, so the presented row's createdAt is the last refresh.
+    if (isPastIdleTimeout(createdAt) || (sessionMaxLifetimeSeconds() !== null && isPastMaxLifetime(await sessionSignedInAt(sessionId)))) {
+      res.status(400).json({ error: "invalid_grant", error_description: "Session expired" });
       return;
     }
     const user = await fetchUserById(userId);

@@ -4,8 +4,11 @@
 // endpoints: `runPluginInit` rebuilds `context.internalAdapter` after every
 // plugin's init (better-auth@1.7.5 context/helpers.ts), and there is no
 // read-side database hook.
-import { createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
+import { encodeBase64Url } from "jsr:@std/encoding@^1.0/base64url";
+import { pool } from "../../db.ts";
 import { oidcIssuer } from "./config.ts";
+import { isPastMaxLifetime, sessionIdleTimeoutSeconds, sessionMaxLifetimeSeconds } from "../session-timeout.ts";
 
 /**
  * Gives a `client_credentials` token request the RFC 8707 resource it cannot
@@ -35,10 +38,8 @@ function namesAResource(resource: unknown): boolean {
   return false;
 }
 
-export const defaultServiceResource = createAuthMiddleware(async (ctx) => {
-  if (ctx.path !== "/oauth2/token") return;
-  const body = ctx.body as Record<string, unknown> | undefined;
-  if (!body || body.grant_type !== "client_credentials") return;
+function defaultServiceResource(body: Record<string, unknown>) {
+  if (body.grant_type !== "client_credentials") return;
   // Normalized the way the plugin does before deciding the caller named one:
   // `resource` may arrive repeated, and `normalizeResourceParam` discards an
   // array with no non-empty string in it (dist/introspect-njKASm3q.mjs:394-401).
@@ -47,7 +48,58 @@ export const defaultServiceResource = createAuthMiddleware(async (ctx) => {
   // exact failure this hook exists to prevent, reached by a caller that tried.
   if (namesAResource(body.resource)) return;
   return { context: { body: { ...body, resource: oidcIssuer() } } };
+}
+
+// The plugin's default storeTokens: unpadded base64url SHA-256.
+async function storedRefreshToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return encodeBase64Url(new Uint8Array(digest));
+}
+
+async function refreshGrantSession(body: Record<string, unknown>) {
+  if (body.grant_type !== "refresh_token" || typeof body.refresh_token !== "string") return null;
+  const { rows } = await pool.query(
+    `SELECT rt."sessionId" AS "sessionId", COALESCE(rt."authTime", s."createdAt", rt."createdAt") AS "signedInAt"
+       FROM trexdb."oauthRefreshToken" rt
+       LEFT JOIN trexdb.session s ON s.id = rt."sessionId"
+      WHERE rt.token = $1`,
+    [await storedRefreshToken(body.refresh_token)],
+  );
+  return rows[0] as { sessionId: string | null; signedInAt: Date } | undefined ?? null;
+}
+
+// The plugin checks only the refresh token's own rolling expiry, never how long ago the user signed in.
+async function refuseRefreshPastMaxLifetime(body: Record<string, unknown>) {
+  if (sessionMaxLifetimeSeconds() === null) return;
+  const found = await refreshGrantSession(body);
+  if (found && isPastMaxLifetime(found.signedInAt)) {
+    throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "session expired" });
+  }
+}
+
+export const beforeOAuthToken = createAuthMiddleware(async (ctx) => {
+  if (ctx.path !== "/oauth2/token") return;
+  const body = ctx.body as Record<string, unknown> | undefined;
+  if (!body) return;
+  await refuseRefreshPastMaxLifetime(body);
+  return defaultServiceResource(body);
 });
+
+// A refresh grant never touches the engine session, so without this an active
+// user's engine session would count as idle after one idle window.
+async function slideEngineSessionOnRefresh(ctx: { path: string; body?: unknown; context: { returned?: unknown } }) {
+  const idle = sessionIdleTimeoutSeconds();
+  if (idle === null || ctx.path !== "/oauth2/token") return;
+  const returned = ctx.context.returned as Record<string, unknown> | undefined;
+  if (!returned || typeof returned.access_token !== "string") return;
+  const found = await refreshGrantSession((ctx.body ?? {}) as Record<string, unknown>);
+  if (!found?.sessionId) return;
+  await pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW()
+      WHERE id = $1 AND "expiresAt" > NOW() AND "updatedAt" > NOW() - make_interval(secs => $2)`,
+    [found.sessionId, idle],
+  );
+}
 
 /**
  * Refuses introspection of a token whose subject no longer resolves to a live
@@ -79,7 +131,7 @@ export const defaultServiceResource = createAuthMiddleware(async (ctx) => {
  * This only tightens: every response it changes is one the deleted router.ts
  * could not have produced, because it served no introspection endpoint.
  */
-export const refuseRetiredSubject = createAuthMiddleware(async (ctx) => {
+async function refuseRetiredSubject(ctx: Parameters<Parameters<typeof createAuthMiddleware>[0]>[0]) {
   if (ctx.path !== "/oauth2/introspect") return;
   const payload = ctx.context.returned as Record<string, unknown> | undefined;
   if (!payload || payload.active !== true) return;
@@ -91,4 +143,9 @@ export const refuseRetiredSubject = createAuthMiddleware(async (ctx) => {
     if (await ctx.context.internalAdapter.findUserById(sub)) return;
   }
   return ctx.json({ active: false });
+}
+
+export const afterOAuth = createAuthMiddleware(async (ctx) => {
+  await slideEngineSessionOnRefresh(ctx);
+  return refuseRetiredSubject(ctx);
 });

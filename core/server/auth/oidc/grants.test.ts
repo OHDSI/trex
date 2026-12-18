@@ -359,6 +359,83 @@ test("refresh cannot widen the granted scopes", async (_m, flow) => {
   assertEquals(typeof renewed.body.access_token, "string");
 });
 
+test("a refresh is refused once the session is past SESSION_MAX_LIFETIME_HOURS", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  assertEquals(typeof first.body.refresh_token, "string");
+  await m.db.pool.query(
+    `UPDATE trexdb."oauthRefreshToken" SET "authTime" = NOW() - interval '13 hours' WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  Deno.env.set("SESSION_MAX_LIFETIME_HOURS", "12");
+  try {
+    const refused = await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(refused.status, 400);
+    assertEquals(refused.body.error, "invalid_grant");
+  } finally {
+    Deno.env.delete("SESSION_MAX_LIFETIME_HOURS");
+  }
+});
+
+test("a refresh keeps the engine session active when SESSION_IDLE_TIMEOUT_MINUTES is set", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  const { rows: [{ sessionId }] } = await m.db.pool.query(
+    `SELECT "sessionId" FROM trexdb."oauthRefreshToken" WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW() - interval '20 minutes' WHERE id = $1`,
+    [sessionId],
+  );
+  Deno.env.set("SESSION_IDLE_TIMEOUT_MINUTES", "30");
+  try {
+    const renewed = await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(renewed.status, 200);
+    const { rows: [{ idle }] } = await m.db.pool.query(
+      `SELECT EXTRACT(EPOCH FROM NOW() - "updatedAt") AS idle FROM trexdb.session WHERE id = $1`,
+      [sessionId],
+    );
+    assertEquals(Number(idle) < 60, true);
+  } finally {
+    Deno.env.delete("SESSION_IDLE_TIMEOUT_MINUTES");
+  }
+});
+
+test("an engine session idle past SESSION_IDLE_TIMEOUT_MINUTES no longer authorizes", async (m, flow) => {
+  assertNotEquals((await authorize(flow)).code, null);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW() - interval '31 minutes' WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  Deno.env.set("SESSION_IDLE_TIMEOUT_MINUTES", "30");
+  try {
+    assertEquals((await authorize(flow)).code, null);
+  } finally {
+    Deno.env.delete("SESSION_IDLE_TIMEOUT_MINUTES");
+  }
+});
+
+test("an engine session past SESSION_MAX_LIFETIME_HOURS no longer authorizes", async (m, flow) => {
+  assertNotEquals((await authorize(flow)).code, null);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "createdAt" = NOW() - interval '13 hours' WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  Deno.env.set("SESSION_MAX_LIFETIME_HOURS", "12");
+  try {
+    assertEquals((await authorize(flow)).code, null);
+  } finally {
+    Deno.env.delete("SESSION_MAX_LIFETIME_HOURS");
+  }
+});
+
 // ── client_credentials ──────────────────────────────────────────────────────
 
 test("a client_credentials token names the client as its own subject", async (_m, flow) => {
