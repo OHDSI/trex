@@ -143,6 +143,11 @@ impl TrexHanaPushdown {
     }
 }
 
+/// The ABI version this pool speaks; `trex_hana_pushdown_abi_version` of the
+/// loaded `hana_scan` must return the same, or the pool uses no rewriter.
+pub(crate) const ABI_VERSION: u32 = 1;
+
+pub(crate) type AbiVersionFn = unsafe extern "C" fn() -> u32;
 pub(crate) type RewriteFn = unsafe extern "C" fn(*const u8, usize, *mut TrexHanaPushdown) -> i32;
 pub(crate) type FreeFn = unsafe extern "C" fn(*mut TrexHanaPushdown);
 /// `trex_hana_pushdown_classify`: 0 names no HANA table, 1 names one (or
@@ -260,12 +265,45 @@ pub(crate) fn rewriter() -> Option<Rewriter> {
     if let Some(r) = FOUND.get() {
         return Some(*r);
     }
-    if !lookup_due(&LOOKUP_DUE_MS, elapsed_ms()) {
+    if ABI_MISMATCH.load(Ordering::Relaxed) || !lookup_due(&LOOKUP_DUE_MS, elapsed_ms()) {
         return None;
     }
     match unsafe { discover_rewriter() } {
-        Some(r) => Some(*FOUND.get_or_init(|| r)),
-        None => None,
+        Lookup::Found(r) => Some(*FOUND.get_or_init(|| r)),
+        Lookup::Missing => None,
+        Lookup::Mismatch(found) => {
+            // Logged once: the flag also ends the lookups, as the loaded
+            // hana_scan does not change.
+            if !ABI_MISMATCH.swap(true, Ordering::Relaxed) {
+                warn!(
+                    expected = ABI_VERSION,
+                    found = ?found,
+                    "hana_scan's pushdown ABI does not match the pool's; HANA pushdown is off"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Set once a loaded `hana_scan` turned out to speak another ABI version.
+static ABI_MISMATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a rewriter lookup found.
+enum Lookup {
+    Found(Rewriter),
+    /// No `hana_scan` with the rewriter is loaded (yet).
+    Missing,
+    /// A `hana_scan` with the rewriter is loaded, but its ABI version is not
+    /// [`ABI_VERSION`] (`None`: it exports no version).
+    Mismatch(Option<u32>),
+}
+
+/// Accept the rewriter's entry points only when `version` is [`ABI_VERSION`].
+fn check_abi(version: Option<u32>, rewriter: Rewriter) -> Lookup {
+    match version {
+        Some(v) if v == ABI_VERSION => Lookup::Found(rewriter),
+        other => Lookup::Mismatch(other),
     }
 }
 
@@ -310,31 +348,44 @@ fn lookup_due(due: &AtomicU64, now_ms: u64) -> bool {
 }
 
 /// Same strategy as trex-pool-client: RTLD_DEFAULT first, then the loaded
-/// `hana_scan` library (DuckDB loads extensions with RTLD_LOCAL).
-unsafe fn discover_rewriter() -> Option<Rewriter> {
+/// `hana_scan` library (DuckDB loads extensions with RTLD_LOCAL). The entry
+/// points are used only when `trex_hana_pushdown_abi_version` matches.
+unsafe fn discover_rewriter() -> Lookup {
     const REWRITE: &[u8] = b"trex_hana_pushdown_rewrite\0";
     const FREE: &[u8] = b"trex_hana_pushdown_free\0";
     const CLASSIFY: &[u8] = b"trex_hana_pushdown_classify\0";
     const RELEASE: &[u8] = b"trex_hana_pushdown_release_session\0";
-    let lookup = |handle: *mut libc::c_void| -> Option<Rewriter> {
+    const ABI: &[u8] = b"trex_hana_pushdown_abi_version\0";
+    let lookup = |handle: *mut libc::c_void| -> Lookup {
         let rewrite = libc::dlsym(handle, REWRITE.as_ptr() as *const _);
         let free = libc::dlsym(handle, FREE.as_ptr() as *const _);
         let classify = libc::dlsym(handle, CLASSIFY.as_ptr() as *const _);
         let release = libc::dlsym(handle, RELEASE.as_ptr() as *const _);
-        if rewrite.is_null() || free.is_null() || classify.is_null() || release.is_null() {
-            return None;
+        if rewrite.is_null() {
+            return Lookup::Missing;
         }
-        Some(Rewriter::new(
+        // Read the version before trusting any other symbol's signature.
+        let abi = libc::dlsym(handle, ABI.as_ptr() as *const _);
+        let version = (!abi.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, AbiVersionFn>(abi)());
+        if version != Some(ABI_VERSION) || free.is_null() || classify.is_null() || release.is_null() {
+            // Another ABI: the other symbols' signatures are not known.
+            return Lookup::Mismatch(version);
+        }
+        let rewriter = Rewriter::new(
             std::mem::transmute::<*mut libc::c_void, RewriteFn>(rewrite),
             std::mem::transmute::<*mut libc::c_void, FreeFn>(free),
             std::mem::transmute::<*mut libc::c_void, ClassifyFn>(classify),
             std::mem::transmute::<*mut libc::c_void, ReleaseFn>(release),
-        ))
+        );
+        check_abi(version, rewriter)
     };
-    if let Some(r) = lookup(libc::RTLD_DEFAULT) {
-        return Some(r);
+    match lookup(libc::RTLD_DEFAULT) {
+        Lookup::Missing => {}
+        found => return found,
     }
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return Lookup::Missing;
+    };
     for line in maps.lines() {
         let Some(start) = line.find('/') else { continue };
         let path = &line[start..];
@@ -349,11 +400,12 @@ unsafe fn discover_rewriter() -> Option<Rewriter> {
         if handle.is_null() {
             continue;
         }
-        if let Some(r) = lookup(handle) {
-            return Some(r);
+        match lookup(handle) {
+            Lookup::Missing => {}
+            found => return found,
         }
     }
-    None
+    Lookup::Missing
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,6 +1362,14 @@ mod tests {
             assert_eq!(rewrite_calls(), 0);
             assert_eq!(stats.declined.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn rewriter_needs_the_same_abi_version() {
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 1, "");
+        assert!(matches!(check_abi(Some(ABI_VERSION), rw), Lookup::Found(_)));
+        assert!(matches!(check_abi(Some(ABI_VERSION + 1), rw), Lookup::Mismatch(Some(v)) if v == ABI_VERSION + 1));
+        assert!(matches!(check_abi(None, rw), Lookup::Mismatch(None)));
     }
 
     #[test]

@@ -415,6 +415,17 @@ fn statement_hash(sql: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// The version of the C ABI below ([`TrexHanaPushdown`] and the `trex_hana_pushdown_*` functions). The pool uses the
+/// rewriter only when its own version is the same, so a pool and a `hana_scan` built from different sources never read
+/// each other's structs. Bump it with any change to a signature, to [`TrexHanaPushdown`] or to a function's contract.
+pub const TREX_HANA_PUSHDOWN_ABI_VERSION: u32 = 1;
+
+/// Returns [`TREX_HANA_PUSHDOWN_ABI_VERSION`].
+#[no_mangle]
+pub extern "C" fn trex_hana_pushdown_abi_version() -> u32 {
+    TREX_HANA_PUSHDOWN_ABI_VERSION
+}
+
 /// The result of [`trex_hana_pushdown_rewrite`]. Every pointer is null or owns `len` bytes of UTF-8 (not
 /// NUL-terminated) allocated by this extension; [`trex_hana_pushdown_free`] frees them.
 #[repr(C)]

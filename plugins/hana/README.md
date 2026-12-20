@@ -89,7 +89,7 @@ One row of process-wide counters since start:
 | `fell_back` | Pushed statements that failed on HANA and then ran on the DuckDB path (`on`). |
 | `failed` | Pushed statements that failed and returned the error (`strict`, or the session could not run the fallback). |
 | `mode` | `off`, `on` or `strict`. |
-| `rewriter_loaded` | Whether the pool found the rewriter in the loaded `hana_scan`. |
+| `rewriter_loaded` | Whether the pool found the rewriter in the loaded `hana_scan`. The pool uses it only when both speak the same pushdown ABI version; on a mismatch it logs one warning and pushes nothing down. |
 
 ### HANA connections
 
