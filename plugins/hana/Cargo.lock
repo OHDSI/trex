@@ -1125,7 +1125,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 [[package]]
 name = "sqlrender-core"
 version = "0.1.0"
-source = "git+https://github.com/p-hoffmann/sqlrender-rs?rev=8c45768#8c45768af556b1ac66d209b113ba0be4722f0bc5"
+source = "git+https://github.com/p-hoffmann/sqlrender-rs?rev=9643c94#9643c940c1733303775814aad9c52e4871345940"
 dependencies = [
  "polyglot-sql",
  "stacker",
