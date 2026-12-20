@@ -166,6 +166,60 @@ class GitOps {
     await this.runGit(repoRoot, `git fetch ${remote} ${ref}`);
   }
 
+  // Fetch one branch INTO its remote-tracking ref. A bare `git fetch origin
+  // develop` moves refs/remotes/origin/develop only when the remote's
+  // configured refspec covers it — a single-branch clone of some feature
+  // branch does not, so the fetch "succeeds" while origin/develop stays where
+  // it was (or never exists). The explicit refspec always moves it.
+  async fetchBranch(repoRoot: string, remote: string, branch: string): Promise<void> {
+    validateBranchName(branch);
+    await this.runGit(repoRoot, `git fetch ${remote} +refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+  }
+
+  // Is a remote of this name configured at all? A repo created locally has
+  // none, and then there is no remote default branch to base work on.
+  async hasRemote(repoRoot: string, remote: string): Promise<boolean> {
+    try {
+      const out = await this.runGit(repoRoot, `git remote`);
+      return out.split("\n").map((r) => r.trim()).includes(remote);
+    } catch {
+      return false;
+    }
+  }
+
+  // Short hash and committer date (ISO 8601) of a commit, or null when the ref
+  // does not resolve. Tells the coder which code it is building on.
+  async commitSummary(repoRoot: string, ref: string): Promise<{ commit: string; date: string } | null> {
+    try {
+      const out = (await this.runGit(repoRoot, `git log -1 --format=%h|%cI ${ref}`)).trim();
+      const [commit, date] = out.split("|");
+      return commit && date ? { commit, date } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The best common ancestor of two refs, or null (unrelated histories, or a
+  // ref that does not resolve).
+  async mergeBase(repoRoot: string, a: string, b: string): Promise<string | null> {
+    try {
+      return (await this.runGit(repoRoot, `git merge-base ${a} ${b}`)).trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  // How many commits `to` has that `from` does not, or null when unknown.
+  async countCommits(repoRoot: string, from: string, to: string): Promise<number | null> {
+    try {
+      const out = (await this.runGit(repoRoot, `git rev-list --count ${from}..${to}`)).trim();
+      const n = Number(out);
+      return out !== "" && Number.isInteger(n) ? n : null;
+    } catch {
+      return null;
+    }
+  }
+
   // Does this ref resolve in the repo? Used to tell "the fetch failed but we
   // still have a previously fetched copy of the base branch" from "there is no
   // base branch here at all" — the two need very different handling.
@@ -203,6 +257,17 @@ class GitOps {
     for (const candidate of ["develop", "main", "master"]) {
       if (await this.refExists(repoRoot, `refs/remotes/origin/${candidate}`)) return candidate;
     }
+    // Last resort, and the only network round trip here: a single-branch clone
+    // of a feature branch has neither origin/HEAD nor any of the candidates
+    // locally, but the remote itself still knows its default.
+    try {
+      const out = await this.runGit(repoRoot, `git ls-remote --symref origin HEAD`);
+      const m = out.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD$/m);
+      if (m) {
+        validateBranchName(m[1]);
+        return m[1];
+      }
+    } catch { /* no remote, or unreachable — fall through to the error */ }
     throw new Error(`could not determine the default branch of ${repoRoot} (no origin/HEAD and no origin/develop|main|master)`);
   }
 

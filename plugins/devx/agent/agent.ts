@@ -28,6 +28,7 @@ import { DEFERRED_TOOLS } from "./lib/deferred_tools.ts";
 // core/server/agents/connections/mcp.ts import above it.
 import { capHookOutput } from "eve/core/service/context/hook-output.ts";
 import { acceptDeclaredWorkspace, loadSessionScope, peekSessionScope, peekSessionScopeForCtx } from "./lib/session_scope.ts";
+import { ensureTaskWorkspace, taskWorkspacePath } from "./lib/task_worktree.ts";
 
 // Port of functions/tools/registry.ts's buildToolSet PLAN_MODE_TOOLS
 // (registry.ts:197-205) — legacy names map 1:1 to the eve wrapper names
@@ -488,13 +489,23 @@ export async function buildInstructions(base: string, ctx: HookCtx): Promise<str
 
   // Project instruction files from the session's workspace, resolved exactly
   // like the tools' workspace (lib/context.ts's toDevxCtx): a declared run
-  // worktree, else the app tree, else the user workspace. The tools run at
-  // that workspace's root, so root and working directory coincide today;
-  // readLayeredProjectInstructions walks root -> cwd when they differ.
+  // worktree, else a channel task's own worktree, else the app tree, else the
+  // user workspace. The tools run at that workspace's root, so root and
+  // working directory coincide today; readLayeredProjectInstructions walks
+  // root -> cwd when they differ.
+  //
+  // This is where a channel task's worktree is created or reused (this hook is
+  // core's last async point before the tools are built), and described for
+  // the prompt: its path, branch and the upstream commit it is built on.
+  let taskWorkspace;
   if (userId) {
     const { appId } = readMetadata(ctx.metadata);
     const declared = acceptDeclaredWorkspace(peekSessionScopeForCtx(ctx, ctx.sessionId)?.workspace, userId);
-    const root = declared ?? (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
+    if (!declared) {
+      taskWorkspace = await ensureTaskWorkspace({ sessionId: ctx.sessionId, userId, appId, metadata: ctx.metadata, sql: ctx.sql }, ctx);
+    }
+    const root = declared ?? taskWorkspace?.path ??
+      (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
     const project = await readLayeredProjectInstructions(root, root);
     if (project !== undefined) rules = rules ? `${rules}\n\n${project}` : project;
   }
@@ -536,6 +547,7 @@ export async function buildInstructions(base: string, ctx: HookCtx): Promise<str
     askToolAvailable: false,
     settings: { max_steps: undefined },
     skills,
+    taskWorkspace,
   });
   return `${systemPrompt}\n\n${DEFERRED_TOOLS_NOTE}`;
 }
@@ -558,6 +570,10 @@ export async function resolveWorkspace(
   // tree. A rejected or unloaded one falls back instead of re-pointing consents.
   const declared = acceptDeclaredWorkspace(peekSessionScope(info.sessionId)?.workspace, info.userId);
   if (declared) return declared;
+  // A channel task's own worktree (lib/task_worktree.ts) — the same tree
+  // toDevxCtx hands the tools, so consents and diffs are keyed on it too.
+  const task = await taskWorkspacePath({ sessionId: info.sessionId, userId: info.userId, appId, metadata: info.metadata });
+  if (task) return task;
   return appId ? await ensureAppWorkspace(info.userId, appId) : await ensureWorkspace(info.userId);
 }
 
@@ -712,7 +728,10 @@ export async function buildUserMessage(base: string, ctx: HookCtx): Promise<stri
       .filter((a) => a && typeof a.url === "string" && typeof a.name === "string")
       .slice(0, 10);
     if (safe.length > 0) {
-      const workspacePath = await ensureAppWorkspace(ctx.userId, appId);
+      // Into the tree the coder actually runs in: a channel task's worktree
+      // when it has one (set up here if this hook runs first), else the app.
+      const task = await ensureTaskWorkspace({ sessionId: ctx.sessionId, userId: ctx.userId, appId, metadata: ctx.metadata, sql: ctx.sql }, ctx);
+      const workspacePath = task?.path ?? await ensureAppWorkspace(ctx.userId, appId);
       const saved = await materializeAttachments(workspacePath, safe);
       // Only paths ever enter the prompt, never file content -- the coder
       // Reads them itself (images render multimodally through Read).

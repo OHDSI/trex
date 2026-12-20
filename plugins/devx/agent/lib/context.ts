@@ -33,6 +33,7 @@ import { defineTool } from "eve/tools";
 import type { QueryFn, ToolContext, ToolDef } from "eve/core/eve-shim/types.ts";
 import { ensureAppWorkspace, ensureWorkspace } from "../../functions/tools/workspace.ts";
 import { acceptDeclaredWorkspace, peekSessionScope } from "./session_scope.ts";
+import { taskWorkspacePath } from "./task_worktree.ts";
 import type { AgentContext as DevxAgentContext, ConsentLevel } from "../../functions/tools/types.ts";
 
 export type { DevxAgentContext };
@@ -162,8 +163,18 @@ export async function toDevxCtx(evectx: ToolContext & { sql: QueryFn }): Promise
   // Same session-declared workspace (V14), acceptance check and snapshot as
   // agent.ts's resolveWorkspace: that one keys the consents, this one decides
   // where the tools write, and a run worktree is isolated only if both agree.
+  // A channel task's own worktree (task_worktree.ts) comes next, for the same
+  // reason: buildInstructions set it up and told the coder it works there.
   const declared = acceptDeclaredWorkspace(peekSessionScope(evectx.sessionId)?.workspace, userId);
-  const workspacePath = declared ?? (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
+  const task = declared ? undefined : await taskWorkspacePath({
+    sessionId: evectx.sessionId,
+    userId,
+    appId,
+    metadata: evectx.metadata,
+    sql: evectx.sql,
+  });
+  const workspacePath = declared ?? task ??
+    (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
   return {
     chatId,
     sessionId: evectx.sessionId || undefined,
