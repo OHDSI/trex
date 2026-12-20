@@ -91,6 +91,13 @@ One row of process-wide counters since start:
 | `mode` | `off`, `on` or `strict`. |
 | `rewriter_loaded` | Whether the pool found the rewriter in the loaded `hana_scan`. |
 
+### HANA connections
+
+A pushed statement runs on the HANA connection pooled for its pool session, so the statements of one session share
+one connection. pgwire and the runtime close it when their session ends (`trex_hana_evict_session`). For every other
+pool caller, the pool closes it when the caller destroys the session. A pushed read never leaves a HANA connection
+open after its session ends.
+
 ### Logs
 
 A decline is logged at debug level with its reason and a statement hash; a fallback or failure is logged as a

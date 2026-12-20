@@ -533,6 +533,119 @@ def test_parameters_and_multiple_statements_keep_duckdb_results_when_on(node_fac
         _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)
 
 
+# HANA connections open for HANA_TEST_URL's user, other than the one that counts them. A closed connection shows as
+# CONNECTION_TYPE 'History (remote)', so it is not counted.
+OPEN_CONNECTIONS = (
+    "SELECT COUNT(*) AS N FROM SYS.M_CONNECTIONS "
+    "WHERE CONNECTION_TYPE = 'Remote' AND OWN = 'FALSE' AND USER_NAME = CURRENT_USER"
+)
+
+
+def _release_worker(url, sessions, out):
+    """Child process: pool and hana under TREX_HANA_PUSHDOWN=on, used the way cache, flight, transform and fhir use
+    the pool: create a session, run a pushed read, destroy the session, and never evict its HANA connection.
+
+    Puts ('ok', {baseline, held, after, evicted, pushed}) or ('error', message).
+    """
+    try:
+        import trexsql_capi
+
+        os.environ["TREX_HANA_PUSHDOWN"] = "on"
+        os.environ.setdefault("TREX_EXTENSIONS", "none")
+        base = os.path.join(REPO_ROOT, "tmp", "fhir-test-dbs")
+        os.makedirs(base, exist_ok=True)
+        db_dir = tempfile.mkdtemp(dir=base)
+        conn = trexsql_capi.Connection(
+            os.environ["TREXSQL_LIB"],
+            os.path.join(db_dir, "release.db"),
+            {"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"},
+        )
+        for path in (POOL_EXT, HANA_EXT):
+            conn.execute(f"LOAD '{path}'")
+        conn.execute(f"ATTACH '{url}' AS h (TYPE hana)")
+        pool = ctypes.CDLL(POOL_EXT, mode=os.RTLD_NOLOAD | os.RTLD_NOW)
+        _bind_pool(pool)
+        read = f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST"
+        escaped_url = url.replace("'", "''")
+        escaped_count = OPEN_CONNECTIONS.replace("'", "''")
+
+        def open_connections():
+            # A connection of its own (no session id), closed when the scan ends.
+            return conn.execute(f"SELECT * FROM trex_hana_scan('{escaped_count}', '{escaped_url}')")[0][0]
+
+        def pushed():
+            return dict(zip(STAT_COLUMNS, conn.execute("SELECT * FROM trex_hana_pushdown_stats()")[0]))["pushed"]
+
+        def create():
+            session_id = pool.trex_pool_session_create()
+            if not session_id:
+                raise RuntimeError("trex_pool_session_create failed")
+            outcome = _pool_execute(pool, session_id, read, [])
+            if outcome[0] != "ok":
+                raise RuntimeError(f"pushed read failed: {outcome[1]}")
+            return session_id
+
+        # Warm up first, so connections the attached catalog keeps are in the baseline.
+        pool.trex_pool_session_destroy(create())
+        time.sleep(1)
+        baseline = open_connections()
+        pushed_before = pushed()
+        session_ids = [create() for _ in range(sessions)]
+        held = open_connections()
+        for session_id in session_ids:
+            pool.trex_pool_session_destroy(session_id)
+        deadline = time.monotonic() + 30
+        after = open_connections()
+        while after > baseline and time.monotonic() < deadline:
+            time.sleep(1)
+            after = open_connections()
+        evicted = [conn.execute(f"SELECT trex_hana_evict_session('{sid}')")[0][0] for sid in session_ids]
+        out.put(("ok", {
+            "baseline": baseline,
+            "held": held,
+            "after": after,
+            "evicted": evicted,
+            "pushed": pushed() - pushed_before,
+        }))
+    except Exception as e:  # reported to the parent, which fails the test
+        out.put(("error", _redact(e, url)))
+
+
+def test_destroyed_sessions_release_hana_connections(node_factory, monkeypatch):
+    """A pushed read borrows a HANA connection pooled for its pool session. A caller that only destroys its sessions
+    (and never runs trex_hana_evict_session) leaves no HANA connection open: the count returns to the baseline."""
+    if not os.environ.get("TREXSQL_LIB"):
+        pytest.skip("needs libtrexsql (TREXSQL_LIB) for ATTACH ... (TYPE hana)")
+    seeder = _node(node_factory, monkeypatch, "off")
+    sessions = 3
+    try:
+        _seed(seeder)
+        ctx = mp.get_context("spawn")
+        out = ctx.Queue()
+        process = ctx.Process(target=_release_worker, args=(HANA_TEST_URL, sessions, out))
+        process.start()
+        try:
+            result = out.get(timeout=240)
+        except queue.Empty:
+            result = ("error", "release worker timed out")
+        process.join(timeout=10)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        assert result[0] == "ok", result[1]
+        counts = result[1]
+        print(f"HANA connections: {counts}")
+        assert counts["pushed"] == sessions, counts
+        # While the sessions live, each holds its HANA connection (reuse within a session).
+        assert counts["held"] >= counts["baseline"] + sessions, counts
+        # Destroying them closed those connections.
+        assert counts["after"] <= counts["baseline"], counts
+        assert counts["evicted"] == ["evicted 0"] * sessions, counts
+    finally:
+        seeder.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {seeder.pgwire_port})")
+        _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)
+
+
 def test_join_aggregate_wall_time(node_factory, monkeypatch):
     """Wall time of the CDM join + aggregate under off and on (reported, not asserted)."""
     off = _node(node_factory, monkeypatch, "off")

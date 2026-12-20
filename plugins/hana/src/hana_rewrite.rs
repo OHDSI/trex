@@ -559,6 +559,15 @@ pub unsafe extern "C" fn trex_hana_pushdown_free(out: *mut TrexHanaPushdown) {
     }));
 }
 
+/// Closes the HANA connections pooled for the pool session `session_id` (the pushed reads of a session borrow its
+/// pooled connection, `session_id => …`), and returns how many it closed. The pool calls it when it destroys the
+/// session, so a caller that never evicts (`trex_hana_evict_session`) does not leave a HANA connection open after the
+/// session ends. Never unwinds; safe to call from many threads at once.
+#[no_mangle]
+pub extern "C" fn trex_hana_pushdown_release_session(session_id: u64) -> usize {
+    catch_unwind(|| crate::hana_session_pool::evict(session_id)).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

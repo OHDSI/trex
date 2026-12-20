@@ -327,6 +327,8 @@ pub fn destroy_local_session(session_id: u64) {
             None => return,
         }
     };
+    // Close the HANA connections the session's pushed reads left pooled.
+    hana_pushdown::release_session(session_id);
     let Some(conn) = conn else { return };
 
     if dirty.load(Ordering::Relaxed) {

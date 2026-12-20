@@ -148,6 +148,9 @@ pub(crate) type FreeFn = unsafe extern "C" fn(*mut TrexHanaPushdown);
 /// `trex_hana_pushdown_classify`: 0 names no HANA table, 1 names one (or
 /// cannot tell), 2 has one- or two-part names only.
 pub(crate) type ClassifyFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+/// `trex_hana_pushdown_release_session`: closes the HANA connections pooled
+/// for a pool session; returns how many.
+pub(crate) type ReleaseFn = unsafe extern "C" fn(u64) -> usize;
 
 /// What a statement's table names say about the attached HANA catalogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,12 +177,13 @@ pub(crate) enum Offer {
     Declined(String),
 }
 
-/// The two `hana_scan` entry points. Tests build it from fake functions.
+/// The `hana_scan` entry points. Tests build it from fake functions.
 #[derive(Clone, Copy)]
 pub(crate) struct Rewriter {
     rewrite: RewriteFn,
     free: FreeFn,
     classify: ClassifyFn,
+    release: ReleaseFn,
 }
 
 unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
@@ -195,8 +199,14 @@ unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
 }
 
 impl Rewriter {
-    pub(crate) fn new(rewrite: RewriteFn, free: FreeFn, classify: ClassifyFn) -> Self {
-        Rewriter { rewrite, free, classify }
+    pub(crate) fn new(rewrite: RewriteFn, free: FreeFn, classify: ClassifyFn, release: ReleaseFn) -> Self {
+        Rewriter { rewrite, free, classify, release }
+    }
+
+    /// Close the HANA connections pooled for `session_id`; returns how many.
+    pub(crate) fn release_session(&self, session_id: u64) -> usize {
+        // SAFETY: the ABI contract above.
+        unsafe { (self.release)(session_id) }
     }
 
     pub(crate) fn classify(&self, sql: &str) -> Names {
@@ -247,7 +257,6 @@ const NEGATIVE_LOOKUP_TTL: Duration = Duration::from_secs(5);
 /// lookup (`dlsym`, then a `/proc/self/maps` scan) per
 /// [`NEGATIVE_LOOKUP_TTL`] across all threads.
 pub(crate) fn rewriter() -> Option<Rewriter> {
-    static FOUND: OnceLock<Rewriter> = OnceLock::new();
     if let Some(r) = FOUND.get() {
         return Some(*r);
     }
@@ -257,6 +266,27 @@ pub(crate) fn rewriter() -> Option<Rewriter> {
     match unsafe { discover_rewriter() } {
         Some(r) => Some(*FOUND.get_or_init(|| r)),
         None => None,
+    }
+}
+
+/// The rewriter, once found.
+static FOUND: OnceLock<Rewriter> = OnceLock::new();
+
+/// Called when the pool destroys session `session_id`. A pushed read runs with
+/// `session_id => '<id>'`, so it borrows (and leaves open) a HANA connection
+/// pooled for the session. pgwire and the runtime evict theirs when their
+/// session ends (`trex_hana_evict_session`) and reuse it until then; every
+/// other pool caller (cache, flight, transform, fhir, etl, …) only destroys
+/// the session, so the pool closes them here. Nothing to do while no rewriter
+/// was found: no statement of this process was pushed down.
+pub(crate) fn release_session(session_id: u64) {
+    release_session_with(FOUND.get().copied(), session_id);
+}
+
+fn release_session_with(rewriter: Option<Rewriter>, session_id: u64) -> usize {
+    match rewriter {
+        Some(r) => r.release_session(session_id),
+        None => 0,
     }
 }
 
@@ -285,17 +315,20 @@ unsafe fn discover_rewriter() -> Option<Rewriter> {
     const REWRITE: &[u8] = b"trex_hana_pushdown_rewrite\0";
     const FREE: &[u8] = b"trex_hana_pushdown_free\0";
     const CLASSIFY: &[u8] = b"trex_hana_pushdown_classify\0";
+    const RELEASE: &[u8] = b"trex_hana_pushdown_release_session\0";
     let lookup = |handle: *mut libc::c_void| -> Option<Rewriter> {
         let rewrite = libc::dlsym(handle, REWRITE.as_ptr() as *const _);
         let free = libc::dlsym(handle, FREE.as_ptr() as *const _);
         let classify = libc::dlsym(handle, CLASSIFY.as_ptr() as *const _);
-        if rewrite.is_null() || free.is_null() || classify.is_null() {
+        let release = libc::dlsym(handle, RELEASE.as_ptr() as *const _);
+        if rewrite.is_null() || free.is_null() || classify.is_null() || release.is_null() {
             return None;
         }
         Some(Rewriter::new(
             std::mem::transmute::<*mut libc::c_void, RewriteFn>(rewrite),
             std::mem::transmute::<*mut libc::c_void, FreeFn>(free),
             std::mem::transmute::<*mut libc::c_void, ClassifyFn>(classify),
+            std::mem::transmute::<*mut libc::c_void, ReleaseFn>(release),
         ))
     };
     if let Some(r) = lookup(libc::RTLD_DEFAULT) {
@@ -919,6 +952,15 @@ mod tests {
         static CLASSIFY_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
+    thread_local! {
+        static RELEASED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn fake_release(session_id: u64) -> usize {
+        RELEASED.with(|r| r.borrow_mut().push(session_id));
+        1
+    }
+
     unsafe extern "C" fn fake_classify(_sql: *const u8, _len: usize) -> i32 {
         CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
         CLASS.with(|c| c.get())
@@ -968,7 +1010,7 @@ mod tests {
         FREE_CALLS.with(|c| c.set(0));
         CLASSIFY_CALLS.with(|c| c.set(0));
         classify_as(1);
-        Rewriter::new(fake_rewrite, fake_free, fake_classify)
+        Rewriter::new(fake_rewrite, fake_free, fake_classify, fake_release)
     }
 
     fn rewrite_calls() -> usize {
@@ -1268,6 +1310,17 @@ mod tests {
             assert_eq!(rewrite_calls(), 0);
             assert_eq!(stats.declined.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn destroyed_sessions_release_their_hana_connections() {
+        // Without a rewriter nothing was pushed, so there is nothing to release.
+        assert_eq!(release_session_with(None, 7), 0);
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 1, "");
+        RELEASED.with(|r| r.borrow_mut().clear());
+        assert_eq!(release_session_with(Some(rw), 7), 1);
+        assert_eq!(release_session_with(Some(rw), 8), 1);
+        assert_eq!(RELEASED.with(|r| r.borrow().clone()), vec![7, 8]);
     }
 
     #[test]
