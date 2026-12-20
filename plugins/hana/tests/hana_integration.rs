@@ -629,6 +629,7 @@ fn test_pushdown_rewrite_runs_on_hana() {
         let name = if name == "NULL" { name.to_string() } else { format!("'{name}'") };
         run_write(&conn, &format!("INSERT INTO {schema}.PERSON VALUES ({id}, {year}, {name})")).expect("insert");
     }
+    run_write(&conn, &format!("INSERT INTO {schema}.PERSON VALUES (5, NULL, 'e')")).expect("insert NULL year");
     run_write(&conn, &format!(r#"CREATE TABLE {schema}."Twin" (ID INTEGER)"#)).expect("create Twin");
     run_write(&conn, &format!(r#"CREATE TABLE {schema}."TWIN" (ID INTEGER)"#)).expect("create TWIN");
 
@@ -639,22 +640,34 @@ fn test_pushdown_rewrite_runs_on_hana() {
     hana_scan::attach_registry::list_and_bind_like_the_engine(&alias, generation, &url, &lower, &["person", "twin"])
         .expect("list and bind");
 
-    let (rewritten_alias, hana_sql, columns) = pushdown(&format!(
-        "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 ORDER BY year_of_birth DESC, person_id DESC"
-    ))
-    .expect("rewritten");
-    assert_eq!(rewritten_alias, alias);
-    assert_eq!(columns, 2);
-    let rows = conn.query(&hana_sql).expect("HANA runs the rewritten statement");
-    let mut got = Vec::new();
-    for row in rows {
-        let row = row.expect("row");
-        let id: i32 = row[0].clone().try_into().expect("id");
-        let name: Option<String> = row[1].clone().try_into().expect("name");
-        got.push((id, name));
+    // The key has a NULL row (person 5); DuckDB sorts NULL last in both directions. Ordering by text is declined
+    // (collation is not proven equal), so the keys are integers.
+    for (direction, expected_ids) in [("DESC", [3, 4, 2, 5]), ("ASC", [2, 3, 4, 5])] {
+        let (rewritten_alias, hana_sql, columns) = pushdown(&format!(
+            "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 OR year_of_birth IS NULL \
+             ORDER BY year_of_birth {direction}, person_id"
+        ))
+        .expect("rewritten");
+        assert_eq!(rewritten_alias, alias);
+        assert_eq!(columns, 2);
+        let rows = conn.query(&hana_sql).expect("HANA runs the rewritten statement");
+        let mut got = Vec::new();
+        for row in rows {
+            let row = row.expect("row");
+            let id: i32 = row[0].clone().try_into().expect("id");
+            let name: Option<String> = row[1].clone().try_into().expect("name");
+            got.push((id, name));
+        }
+        let names = [(2, Some("b")), (3, Some("c")), (4, None), (5, Some("e"))];
+        let expected: Vec<(i32, Option<String>)> = expected_ids
+            .iter()
+            .map(|id| {
+                let (_, name) = names.iter().find(|(i, _)| i == id).expect("known id");
+                (*id, name.map(str::to_string))
+            })
+            .collect();
+        assert_eq!(got, expected, "{direction}");
     }
-    // Ordering by text is declined (collation is not proven equal), so this orders by integers.
-    assert_eq!(got, [(4, None), (3, Some("c".to_string())), (2, Some("b".to_string()))]);
 
     // Case twins: the attached catalog lists "TWIN" before "Twin" and the engine binds every spelling to it.
     // (The schema listing is every schema, as for an ATTACH without SCHEMAS.)

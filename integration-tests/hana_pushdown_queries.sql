@@ -41,7 +41,10 @@ SELECT id FROM h.TREX_TEST_PD.nums WHERE f > d;
 SELECT id FROM h.TREX_TEST_PD.texts WHERE s = 'apple';
 
 -- name: str-col-vs-col
-SELECT id FROM h.TREX_TEST_PD.texts WHERE s = s2 OR s2 IS NULL;
+SELECT id FROM h.TREX_TEST_PD.texts WHERE s = s2 OR s2 IS NULL OR s IS NULL;
+
+-- name: str-col-eq-col
+SELECT id FROM h.TREX_TEST_PD.texts WHERE s = s2;
 
 -- name: like-percent ordered
 SELECT id, s FROM h.TREX_TEST_PD.texts WHERE s LIKE '%e%' ORDER BY id NULLS LAST;
@@ -104,3 +107,9 @@ SELECT g.gender_concept_id, g.persons FROM (SELECT p.gender_concept_id, count(*)
 
 -- name: cdm-limit-total-order ordered
 SELECT co.condition_occurrence_id, co.person_id, co.condition_start_date FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co ORDER BY co.condition_occurrence_id DESC, co.person_id, co.condition_start_date LIMIT 3;
+
+-- name: order-by-null-key-desc ordered
+SELECT person_id, year_of_birth FROM h.TREX_TEST_PD.persons ORDER BY year_of_birth DESC, person_id;
+
+-- name: order-by-null-key-asc ordered
+SELECT person_id, year_of_birth FROM h.TREX_TEST_PD.persons ORDER BY year_of_birth, person_id;

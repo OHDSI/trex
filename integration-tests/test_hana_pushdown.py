@@ -252,7 +252,7 @@ def _comparable(result, ordered):
 QUERIES = [
     f'SELECT ID, NAME, AMOUNT, D FROM h.{SCHEMA}."T" ORDER BY ID',
     f'SELECT count(*), sum(ID), max(AMOUNT) FROM h.{SCHEMA}."T"',
-    f'SELECT ID, count(*) AS n FROM h.{SCHEMA}."T" WHERE ID > 1 GROUP BY ID ORDER BY ID',
+    f'SELECT NAME, count(*) AS n FROM h.{SCHEMA}."T" WHERE ID > 1 GROUP BY NAME ORDER BY count(*), min(ID)',
     f'SELECT ID FROM h.{SCHEMA}."T" WHERE 1 = 0',
 ]
 
@@ -398,6 +398,45 @@ def test_declines_keep_duckdb_results_when_on(node_factory, monkeypatch):
         _report_stats("on", on)
     finally:
         _close(off, on)
+
+
+# Each is declined because DuckDB and HANA are not proven to agree: text order (UTF-8 against UTF-16 code units),
+# the sign of zero, and BOOLEAN min/max. The seed has no TINYINT column, so TINYINT arithmetic has no case here.
+DECLINED_QUERIES = [
+    ("text-order-by", True, f"SELECT id, s FROM h.{SCHEMA}.texts ORDER BY s, id"),
+    ("text-range-comparison", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s < s2"),
+    ("text-between", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s BETWEEN 'a' AND 'z'"),
+    ("text-min-max", False, f"SELECT min(s), max(s) FROM h.{SCHEMA}.texts"),
+    ("double-unary-minus", True, f"SELECT id, -f FROM h.{SCHEMA}.nums ORDER BY id"),
+    ("double-multiply", True, f"SELECT id, f * f FROM h.{SCHEMA}.nums ORDER BY id"),
+    ("double-divide", True, f"SELECT id, f / f FROM h.{SCHEMA}.nums ORDER BY id"),
+    ("boolean-min-max", False, f"SELECT min(flag), max(flag) FROM h.{SCHEMA}.nums"),
+]
+
+
+def test_new_declines_fail_under_strict_and_keep_duckdb_results_when_on(node_factory, monkeypatch):
+    """Statements whose result HANA is not proven to equal are declined: an error under strict, and under on the
+    off result, counted declined and not pushed."""
+    off = _node(node_factory, monkeypatch, "off")
+    strict = _node(node_factory, monkeypatch, "strict")
+    on = _node(node_factory, monkeypatch, "on")
+    try:
+        _seed(off)
+        _attach(off, strict, on)
+        for name, ordered, sql in DECLINED_QUERIES:
+            expected = _comparable(_query(off, sql), ordered)
+            assert expected[1], name
+            before = _stats(strict)
+            outcome = _outcome(strict, sql)
+            delta = _delta(before, _stats(strict))
+            assert outcome[0] == "error" and "declined" in outcome[1], (name, outcome)
+            assert delta == {"pushed": 0, "declined": 1, "fell_back": 0, "failed": 0}, (name, delta)
+            before = _stats(on)
+            assert _comparable(_query(on, sql), ordered) == expected, name
+            delta = _delta(before, _stats(on))
+            assert delta == {"pushed": 0, "declined": 1, "fell_back": 0, "failed": 0}, (name, delta)
+    finally:
+        _close(off, strict, on)
 
 
 # ---------------------------------------------------------------------------
