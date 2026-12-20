@@ -93,3 +93,12 @@ SELECT p.person_id, count(co.condition_occurrence_id) AS conditions FROM h.TREX_
 
 -- name: cdm-in-subquery ordered
 SELECT p.person_id, p.year_of_birth FROM h.TREX_TEST_PD_CDM.person AS p WHERE p.person_id IN (SELECT co.person_id FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co WHERE co.condition_concept_id = 201826) ORDER BY p.person_id NULLS LAST;
+
+-- name: cdm-window-partition ordered
+SELECT co.condition_occurrence_id, co.person_id, count(*) OVER (PARTITION BY co.person_id) AS conditions, rank() OVER (PARTITION BY co.person_id ORDER BY co.condition_start_date) AS condition_rank, sum(co.condition_concept_id) OVER (PARTITION BY co.person_id ORDER BY co.condition_occurrence_id) AS running_concepts FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co ORDER BY co.condition_occurrence_id NULLS LAST;
+
+-- name: cdm-subquery-in-from ordered
+SELECT g.gender_concept_id, g.persons FROM (SELECT p.gender_concept_id, count(*) AS persons FROM h.TREX_TEST_PD_CDM.person AS p GROUP BY p.gender_concept_id) AS g WHERE g.persons >= 1 ORDER BY g.gender_concept_id NULLS LAST;
+
+-- name: cdm-limit-total-order ordered
+SELECT co.condition_occurrence_id, co.person_id, co.condition_start_date FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co ORDER BY co.condition_occurrence_id DESC, co.person_id, co.condition_start_date LIMIT 3;
