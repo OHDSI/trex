@@ -18,9 +18,10 @@
 //! session's default database and search path). Any other statement runs
 //! unchanged and uncounted in every mode, `strict` included.
 //!
-//! Modes: `on` (default) runs the original statement when the rewriter
+//! Modes: `on` (default, also when unset) runs the original statement when the rewriter
 //! declines or the pushed statement fails. `off` never calls the rewriter.
-//! `strict` (tests only) returns the decline or the error instead.
+//! `strict` (tests only) returns the decline or the error instead. Any other
+//! value is `off`, with one warning naming the accepted values.
 //!
 //! Logs carry the decline reason and a statement hash, never SQL text.
 
@@ -38,20 +39,35 @@ pub(crate) enum Mode {
     Strict,
 }
 
-/// `off` (or `0`, `false`, `no`) turns pushdown off and `strict` is for tests;
-/// anything else, unset included, is `on`.
-pub(crate) fn parse_mode(raw: Option<&str>) -> Mode {
+/// The accepted values, as the warning for any other value names them.
+const ACCEPTED_MODES: &str = "off | on | strict";
+
+/// The mode for a `TREX_HANA_PUSHDOWN` value, and whether the value was
+/// recognised. Unset (or blank) is `on`; `off`, `on` and `strict` are accepted
+/// in any case; anything else is `off`, so a typo never turns pushdown on.
+pub(crate) fn parse_mode(raw: Option<&str>) -> (Mode, bool) {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("off" | "0" | "false" | "no") => Mode::Off,
-        Some("strict") => Mode::Strict,
-        _ => Mode::On,
+        None | Some("") | Some("on") => (Mode::On, true),
+        Some("off") => (Mode::Off, true),
+        Some("strict") => (Mode::Strict, true),
+        Some(_) => (Mode::Off, false),
     }
 }
 
-/// `TREX_HANA_PUSHDOWN`, read once per process.
+/// `TREX_HANA_PUSHDOWN`, read once per process; an unrecognised value is
+/// warned about once, without echoing it.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_mode(std::env::var("TREX_HANA_PUSHDOWN").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let (mode, recognised) = parse_mode(std::env::var("TREX_HANA_PUSHDOWN").ok().as_deref());
+        if !recognised {
+            warn!(
+                accepted = ACCEPTED_MODES,
+                "TREX_HANA_PUSHDOWN has an unrecognised value; HANA pushdown is off"
+            );
+        }
+        mode
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,14 +1038,32 @@ mod tests {
         assert_eq!(rewrite_calls(), 0);
         assert_eq!(s.ran(), vec![SQL.to_string()]);
         assert_eq!(stats.declined.load(Ordering::Relaxed), 0);
-        assert_eq!(parse_mode(None), Mode::On);
-        assert_eq!(parse_mode(Some("")), Mode::On);
-        assert_eq!(parse_mode(Some("yes")), Mode::On);
-        assert_eq!(parse_mode(Some(" ON ")), Mode::On);
-        assert_eq!(parse_mode(Some(" Off ")), Mode::Off);
-        assert_eq!(parse_mode(Some("0")), Mode::Off);
-        assert_eq!(parse_mode(Some("false")), Mode::Off);
-        assert_eq!(parse_mode(Some("strict")), Mode::Strict);
+    }
+
+    #[test]
+    fn mode_values() {
+        // Unset or blank: on.
+        assert_eq!(parse_mode(None), (Mode::On, true));
+        assert_eq!(parse_mode(Some("")), (Mode::On, true));
+        assert_eq!(parse_mode(Some("  ")), (Mode::On, true));
+        // Each accepted value, in any case and with surrounding blanks.
+        for (raw, mode) in [
+            ("on", Mode::On),
+            (" ON ", Mode::On),
+            ("On", Mode::On),
+            ("off", Mode::Off),
+            (" Off ", Mode::Off),
+            ("OFF", Mode::Off),
+            ("strict", Mode::Strict),
+            ("STRICT", Mode::Strict),
+            (" Strict ", Mode::Strict),
+        ] {
+            assert_eq!(parse_mode(Some(raw)), (mode, true), "{raw:?}");
+        }
+        // Anything else: off, and not recognised (warned about once).
+        for raw in ["yes", "true", "1", "0", "false", "no", "onn", "stric", "on,strict"] {
+            assert_eq!(parse_mode(Some(raw)), (Mode::Off, false), "{raw:?}");
+        }
     }
 
     #[test]

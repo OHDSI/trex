@@ -19,9 +19,12 @@ Read once when the process starts.
 
 | Value | Behaviour |
 |---|---|
-| `on` (default; also when unset or any other value) | Push down what can be pushed. A declined statement, or a pushed statement that fails on HANA, runs on the DuckDB path as before. |
-| `off` (also `0`, `false`, `no`) | Never offer a statement to the rewriter. Every statement runs on the DuckDB path. |
+| `on` (default; also when unset or blank) | Push down what can be pushed. A declined statement, or a pushed statement that fails on HANA, runs on the DuckDB path as before. |
+| `off` | Never offer a statement to the rewriter. Every statement runs on the DuckDB path. |
 | `strict` | **Tests only.** A declined statement or a failed pushed statement returns an error instead of running on the DuckDB path, so a passing query is known to have run on HANA. Do not use it in production. |
+
+Values are matched ignoring case and surrounding blanks. Any other value (a typo, `true`, `1`, …) turns pushdown
+**off**, and the pool logs one warning per process naming the accepted values (`off | on | strict`).
 
 Only queries (`SELECT`, `WITH … SELECT`, DuckDB's `FROM`-first form) that may name a table of an attached HANA
 catalog are candidates. Any other statement (writes, DDL, `SET`, a query over local tables only) runs unchanged and
