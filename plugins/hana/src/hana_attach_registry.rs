@@ -11,7 +11,7 @@
 //! attached under the alias.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::hana_scan::HanaError;
@@ -32,6 +32,13 @@ pub(crate) struct AttachedHana {
 /// The registrations of each alias, oldest first.
 static ATTACHED: OnceLock<Mutex<HashMap<String, Vec<AttachedHana>>>> = OnceLock::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// How many registrations [`ATTACHED`] holds, changed under its lock, so [`any_attached`] needs no lock.
+static REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// True while any HANA database is registered. Lock-free: the pushdown classifier asks it for every statement.
+pub(crate) fn any_attached() -> bool {
+    REGISTRATIONS.load(Ordering::Acquire) > 0
+}
 
 fn attached() -> std::sync::MutexGuard<'static, HashMap<String, Vec<AttachedHana>>> {
     ATTACHED
@@ -48,12 +55,14 @@ fn key(alias: &str) -> String {
 /// is unregistered or the alias is registered again. Returns the new registration's generation.
 pub(crate) fn register(alias: &str, url: &str, default_schema: Option<&str>, schemas: Option<&[String]>) -> u64 {
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-    attached().entry(key(alias)).or_default().push(AttachedHana {
+    let mut attached = attached();
+    attached.entry(key(alias)).or_default().push(AttachedHana {
         url: url.to_owned(),
         default_schema: default_schema.map(str::to_owned),
         schemas: schemas.map(<[String]>::to_vec),
         generation,
     });
+    REGISTRATIONS.fetch_add(1, Ordering::Release);
     generation
 }
 
@@ -77,7 +86,9 @@ pub(crate) fn unregister(alias: &str, generation: u64) {
     let mut attached = attached();
     let key = key(alias);
     if let Some(entries) = attached.get_mut(&key) {
+        let before = entries.len();
         entries.retain(|entry| entry.generation != generation);
+        REGISTRATIONS.fetch_sub(before - entries.len(), Ordering::Release);
         if entries.is_empty() {
             attached.remove(&key);
         }
@@ -89,6 +100,24 @@ mod tests {
     use super::*;
 
     // The registry is process-wide and tests run in parallel: every test uses its own aliases.
+
+    #[test]
+    fn registrations_are_counted() {
+        // Other tests register in parallel, so only "at least ours" is certain.
+        let generation = register("reg_counted", "hdbsql://u:p@h:30015/HDB", None, None);
+        assert!(any_attached());
+        assert!(REGISTRATIONS.load(Ordering::Acquire) >= 1);
+        // Removing an unknown generation removes nothing.
+        unregister("reg_counted", generation + 1_000_000);
+        assert!(lookup("reg_counted").is_some());
+        unregister("reg_counted", generation);
+        assert!(lookup("reg_counted").is_none());
+        // The count equals the entries held (checked under the lock).
+        let guard = attached();
+        let held: usize = guard.values().map(Vec::len).sum();
+        assert_eq!(REGISTRATIONS.load(Ordering::Acquire), held);
+        drop(guard);
+    }
 
     #[test]
     fn register_then_lookup() {

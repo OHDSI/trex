@@ -241,25 +241,42 @@ const NEGATIVE_LOOKUP_TTL: Duration = Duration::from_secs(5);
 
 /// Resolve the rewriter in the process, or None when `hana_scan` (or a build
 /// of it with the rewriter) is not loaded.
+///
+/// Lock-free on the hot path: once found, one `OnceLock` read; while not
+/// found, one atomic read and a clock read per statement, and at most one
+/// lookup (`dlsym`, then a `/proc/self/maps` scan) per
+/// [`NEGATIVE_LOOKUP_TTL`] across all threads.
 pub(crate) fn rewriter() -> Option<Rewriter> {
     static FOUND: OnceLock<Rewriter> = OnceLock::new();
-    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
     if let Some(r) = FOUND.get() {
         return Some(*r);
     }
-    {
-        let last = LAST_MISS.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*last, Some(t) if t.elapsed() < NEGATIVE_LOOKUP_TTL) {
-            return None;
-        }
+    if !lookup_due(&LOOKUP_DUE_MS, elapsed_ms()) {
+        return None;
     }
     match unsafe { discover_rewriter() } {
         Some(r) => Some(*FOUND.get_or_init(|| r)),
-        None => {
-            *LAST_MISS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            None
-        }
+        None => None,
     }
+}
+
+/// Milliseconds since [`START`] after which the next lookup may run; 0 = now.
+static LOOKUP_DUE_MS: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn elapsed_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// True when a lookup is due at `now_ms`; then the next one is pushed out by
+/// [`NEGATIVE_LOOKUP_TTL`], so of threads racing here only one looks up.
+fn lookup_due(due: &AtomicU64, now_ms: u64) -> bool {
+    let at = due.load(Ordering::Relaxed);
+    if now_ms < at {
+        return false;
+    }
+    let next = now_ms + NEGATIVE_LOOKUP_TTL.as_millis() as u64;
+    due.compare_exchange(at, next, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// Same strategy as trex-pool-client: RTLD_DEFAULT first, then the loaded
@@ -547,17 +564,23 @@ pub(crate) struct HanaAttached {
 
 /// True when `sql` may read a table of an attached HANA catalog, so it is a
 /// pushdown candidate. A failed check counts as may.
-fn names_hana<S: Session>(rewriter: Option<Rewriter>, session: &S, sql: &str) -> bool {
+fn names_hana<S: Session>(mode: Mode, rewriter: Option<Rewriter>, session: &S, sql: &str) -> bool {
     let names = match rewriter {
         Some(rewriter) => rewriter.classify(sql),
-        // Without the rewriter nothing can be classified; only "is any HANA
-        // catalog attached" remains. Conservative: while a HANA catalog is
+        // `strict` without the rewriter: nothing can be classified; only "is
+        // any HANA catalog attached" remains. Conservative: while one is
         // attached, every query (including `SELECT 1` and pgwire's
         // trex_hana_evict_session) is then a candidate, counted as declined
         // ("hana_scan rewriter not loaded"), and `strict` fails it. That only
         // happens with a hana_scan build without the rewriter, and `strict` is
         // for tests.
-        None => return session.hana_attached().map_or(true, |attached| attached.any),
+        None if mode == Mode::Strict => {
+            return session.hana_attached().map_or(true, |attached| attached.any)
+        }
+        // `on`: nothing can be pushed without the rewriter and every statement
+        // runs on the DuckDB path anyway, so none is a candidate and no
+        // catalog is queried (a deployment without hana_scan pays nothing).
+        None => return false,
     };
     match names {
         Names::NoHana => false,
@@ -595,7 +618,7 @@ pub(crate) fn execute<S: Session>(
     sql: &str,
     params: &[String],
 ) -> Result<S::Output, String> {
-    if mode == Mode::Off || !is_candidate(sql) || !names_hana(rewriter, session, sql) {
+    if mode == Mode::Off || !is_candidate(sql) || !names_hana(mode, rewriter, session, sql) {
         return session.run(sql, params);
     }
     let hash = statement_hash(sql);
@@ -965,6 +988,7 @@ mod tests {
         in_transaction: bool,
         described_called: Cell<bool>,
         hana: Result<HanaAttached, String>,
+        hana_attached_calls: Cell<usize>,
     }
 
     impl Fake {
@@ -983,6 +1007,7 @@ mod tests {
                 in_transaction: false,
                 described_called: Cell::new(false),
                 hana: Ok(HanaAttached { any: true, by_default: false }),
+                hana_attached_calls: Cell::new(0),
             }
         }
         fn ran(&self) -> Vec<String> {
@@ -1013,6 +1038,7 @@ mod tests {
             Ok(self.attached)
         }
         fn hana_attached(&self) -> Result<HanaAttached, String> {
+            self.hana_attached_calls.set(self.hana_attached_calls.get() + 1);
             self.hana.clone()
         }
         fn temp_relations(&self) -> Result<Vec<String>, String> {
@@ -1209,10 +1235,79 @@ mod tests {
 
     #[test]
     fn missing_rewriter_declines() {
+        // `on` without hana_scan's rewriter: not a candidate, nothing counted,
+        // and no catalog query on the statement's path.
         let stats = Stats::new();
         let s = Fake::new();
         assert_eq!(run(Mode::On, None, &s, &[], &stats), Ok(SQL.to_string()));
-        assert!(run(Mode::Strict, None, &Fake::new(), &[], &stats).is_err());
+        assert_eq!(s.ran(), vec![SQL.to_string()]);
+        assert_eq!(s.hana_attached_calls.get(), 0);
+        assert!(!s.described_called.get());
+        for counter in [&stats.pushed, &stats.declined, &stats.fell_back, &stats.failed] {
+            assert_eq!(counter.load(Ordering::Relaxed), 0);
+        }
+        // `strict` (tests only) stays conservative while a HANA catalog is attached.
+        let s = Fake::new();
+        assert!(run(Mode::Strict, None, &s, &[], &stats).is_err());
+        assert_eq!(s.hana_attached_calls.get(), 1);
+        assert_eq!(stats.declined.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn no_hana_statements_query_no_catalog() {
+        // hana_scan loaded but no HANA catalog attached: classify says NoHana
+        // (its registry is empty), and the pool asks the session nothing.
+        for mode in [Mode::On, Mode::Strict] {
+            let stats = Stats::new();
+            let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 2, "");
+            classify_as(0);
+            let s = Fake::new();
+            assert_eq!(run(mode, Some(rw), &s, &[], &stats), Ok(SQL.to_string()));
+            assert_eq!(s.hana_attached_calls.get(), 0, "{mode:?}");
+            assert!(!s.described_called.get());
+            assert_eq!(rewrite_calls(), 0);
+            assert_eq!(stats.declined.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn rewriter_lookup_runs_at_most_once_per_ttl() {
+        let ttl = NEGATIVE_LOOKUP_TTL.as_millis() as u64;
+        let due = AtomicU64::new(0);
+        assert!(lookup_due(&due, 1_000));
+        // Within the TTL every caller skips the lookup.
+        assert!(!lookup_due(&due, 1_000));
+        assert!(!lookup_due(&due, 1_000 + ttl - 1));
+        // After it, exactly one caller looks up again.
+        assert!(lookup_due(&due, 1_000 + ttl));
+        assert!(!lookup_due(&due, 1_000 + ttl));
+        // Many threads at once: one lookup.
+        let due = std::sync::Arc::new(AtomicU64::new(0));
+        let winners: usize = (0..16)
+            .map(|_| {
+                let due = due.clone();
+                std::thread::spawn(move || lookup_due(&due, 42) as usize)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn rewriter_miss_is_cheap() {
+        // In the unit test binary hana_scan is not loaded: after the first
+        // miss, a lookup is skipped (no dlsym, no /proc scan) until the TTL.
+        if rewriter().is_some() {
+            return;
+        }
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            assert!(rewriter().is_none());
+        }
+        // 100k skipped lookups are a few ms; one /proc/self/maps scan each would take seconds.
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]

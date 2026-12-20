@@ -94,8 +94,18 @@ pub(crate) enum Names {
     Unqualified,
 }
 
-/// Classifies every statement of `sql` by its table names. Parses only; reads no catalog.
+/// Classifies every statement of `sql` by its table names. Parses only; reads no catalog. While no HANA database
+/// is attached, nothing can name one: `NoHana` without parsing.
 pub(crate) fn classify(sql: &str) -> Names {
+    classify_if_attached(hana_attach_registry::any_attached(), sql)
+}
+
+/// [`classify`] given whether any HANA database is attached. With one attached, input that does not parse is
+/// `Hana` (it cannot be told).
+fn classify_if_attached(any_attached: bool, sql: &str) -> Names {
+    if !any_attached {
+        return Names::NoHana;
+    }
     let parsed = sqlrender_core::guarded(AssertUnwindSafe(|| -> Option<Names> {
         let statements = Dialect::get(DialectType::DuckDB).parse(sql).ok()?;
         let attached = |part: Option<&str>| part.is_some_and(|name| hana_attach_registry::lookup(name).is_some());
@@ -510,6 +520,10 @@ pub unsafe extern "C" fn trex_hana_pushdown_rewrite(sql: *const u8, sql_len: usi
 #[no_mangle]
 pub unsafe extern "C" fn trex_hana_pushdown_classify(sql: *const u8, sql_len: usize) -> i32 {
     let names = catch_unwind(AssertUnwindSafe(|| {
+        // The pool calls this for every query: no attached HANA database, no parse.
+        if !hana_attach_registry::any_attached() {
+            return Names::NoHana;
+        }
         if sql.is_null() {
             return Names::Hana;
         }
@@ -852,6 +866,22 @@ mod tests {
         let bad = [0xffu8, 0xfe];
         assert_eq!(unsafe { trex_hana_pushdown_classify(bad.as_ptr(), bad.len()) }, 1);
         assert_eq!(unsafe { trex_hana_pushdown_classify(std::ptr::null(), 0) }, 1);
+    }
+
+    #[test]
+    fn classify_without_attached_hana_parses_nothing() {
+        for sql in [
+            "SELECT * FROM h.cdm.person",
+            "SELECT * FROM person",
+            "SELECT * FROM (",
+            "not sql at all ((",
+            "SELECT 1",
+        ] {
+            assert_eq!(classify_if_attached(false, sql), Names::NoHana, "{sql}");
+        }
+        // With one attached, unparsable input stays conservative.
+        assert_eq!(classify_if_attached(true, "SELECT * FROM ("), Names::Hana);
+        assert_eq!(classify_if_attached(true, "SELECT 1"), Names::NoHana);
     }
 
     #[test]

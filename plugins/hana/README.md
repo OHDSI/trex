@@ -15,7 +15,7 @@ and casts to them.
 
 ### `TREX_HANA_PUSHDOWN`
 
-Read once when the process starts.
+Read once per process, when the pool runs its first statement; changing it later has no effect until restart.
 
 | Value | Behaviour |
 |---|---|
@@ -26,9 +26,19 @@ Read once when the process starts.
 Values are matched ignoring case and surrounding blanks. Any other value (a typo, `true`, `1`, …) turns pushdown
 **off**, and the pool logs one warning per process naming the accepted values (`off | on | strict`).
 
-Only queries (`SELECT`, `WITH … SELECT`, DuckDB's `FROM`-first form) that may name a table of an attached HANA
-catalog are candidates. Any other statement (writes, DDL, `SET`, a query over local tables only) runs unchanged and
-uncounted in every mode, `strict` included.
+A statement is a candidate (offered to the rewriter and counted) only when all of these hold:
+
+- it starts as a query: `SELECT`, `WITH … SELECT` or DuckDB's `FROM`-first form;
+- a HANA database is attached in this process (a lock-free check; with none attached nothing is parsed and no
+  catalog is queried);
+- its table names may reach an attached HANA catalog: a name qualified with an attached HANA alias, or one- or
+  two-part names while the session's default database or `search_path` is a HANA catalog.
+
+Any other statement (writes, DDL, `SET`, a query over local tables only) runs unchanged and uncounted in every mode,
+`strict` included. Remaining conservative cases: while a HANA database is attached, a statement the translator's
+DuckDB parser cannot parse is treated as a candidate (counted as declined under `on`, an error under `strict`).
+Under `on`, a `hana_scan` without the rewriter (or not loaded) makes no statement a candidate; under `strict` every
+query is then a candidate while a HANA catalog is attached, and fails.
 
 ### What is pushed down
 
@@ -54,8 +64,7 @@ Anything else declines and runs on the DuckDB path (`on`) or fails (`strict`). T
 - a construct the translator has no verified translation for (the reason names the construct);
 - a schema or table the engine has not listed, an object HANA no longer has, columns that differ from the engine's
   binding, or a table whose column names differ only in case;
-- the attached catalog was detached, HANA's catalog could not be read, or `hana_scan` was built without the
-  rewriter.
+- the attached catalog was detached, or HANA's catalog could not be read.
 
 ### Case twins
 
