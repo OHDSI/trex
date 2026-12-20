@@ -328,6 +328,9 @@ fn release_session_with(rewriter: Option<Rewriter>, session_id: u64) -> usize {
     }
 }
 
+/// How many rewriter lookups (`dlsym`, then a `/proc/self/maps` scan) ran.
+static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
 /// Milliseconds since [`START`] after which the next lookup may run; 0 = now.
 static LOOKUP_DUE_MS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -351,6 +354,7 @@ fn lookup_due(due: &AtomicU64, now_ms: u64) -> bool {
 /// `hana_scan` library (DuckDB loads extensions with RTLD_LOCAL). The entry
 /// points are used only when `trex_hana_pushdown_abi_version` matches.
 unsafe fn discover_rewriter() -> Lookup {
+    LOOKUPS.fetch_add(1, Ordering::Relaxed);
     const REWRITE: &[u8] = b"trex_hana_pushdown_rewrite\0";
     const FREE: &[u8] = b"trex_hana_pushdown_free\0";
     const CLASSIFY: &[u8] = b"trex_hana_pushdown_classify\0";
@@ -1415,12 +1419,16 @@ mod tests {
         if rewriter().is_some() {
             return;
         }
+        let calls = 100_000;
+        let before = LOOKUPS.load(Ordering::Relaxed);
         let start = Instant::now();
-        for _ in 0..100_000 {
+        for _ in 0..calls {
             assert!(rewriter().is_none());
         }
-        // 100k skipped lookups are a few ms; one /proc/self/maps scan each would take seconds.
-        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+        let lookups = LOOKUPS.load(Ordering::Relaxed) - before;
+        // At most one lookup per started TTL, however slow the runner: not one per call.
+        let ttls = start.elapsed().as_millis() as u64 / NEGATIVE_LOOKUP_TTL.as_millis() as u64;
+        assert!(lookups <= 1 + ttls, "{lookups} lookups for {calls} calls");
     }
 
     #[test]
