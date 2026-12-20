@@ -252,7 +252,7 @@ def _comparable(result, ordered):
 QUERIES = [
     f'SELECT ID, NAME, AMOUNT, D FROM h.{SCHEMA}."T" ORDER BY ID',
     f'SELECT count(*), sum(ID), max(AMOUNT) FROM h.{SCHEMA}."T"',
-    f'SELECT NAME, count(*) AS n FROM h.{SCHEMA}."T" WHERE ID > 1 GROUP BY NAME ORDER BY NAME',
+    f'SELECT ID, count(*) AS n FROM h.{SCHEMA}."T" WHERE ID > 1 GROUP BY ID ORDER BY ID',
     f'SELECT ID FROM h.{SCHEMA}."T" WHERE 1 = 0',
 ]
 

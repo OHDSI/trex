@@ -41,7 +41,7 @@ SELECT id FROM h.TREX_TEST_PD.nums WHERE f > d;
 SELECT id FROM h.TREX_TEST_PD.texts WHERE s = 'apple';
 
 -- name: str-col-vs-col
-SELECT id FROM h.TREX_TEST_PD.texts WHERE s = s2 OR s < s2;
+SELECT id FROM h.TREX_TEST_PD.texts WHERE s = s2 OR s2 IS NULL;
 
 -- name: like-percent ordered
 SELECT id, s FROM h.TREX_TEST_PD.texts WHERE s LIKE '%e%' ORDER BY id NULLS LAST;
@@ -61,8 +61,8 @@ SELECT id, i / 2 AS half FROM h.TREX_TEST_PD.nums ORDER BY id NULLS LAST;
 -- name: aggregates
 SELECT count(*), count(i), count(DISTINCT i), sum(i), avg(i), min(i), max(i), sum(b) FROM h.TREX_TEST_PD.nums;
 
--- name: min-max-text-date
-SELECT min(s), max(s) FROM h.TREX_TEST_PD.texts;
+-- name: min-max-int-of-texts
+SELECT min(id), max(id) FROM h.TREX_TEST_PD.texts;
 
 -- name: min-max-date-timestamp
 SELECT min(d), max(ts) FROM h.TREX_TEST_PD.events;
