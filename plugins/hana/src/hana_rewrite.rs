@@ -25,7 +25,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,7 +35,7 @@ use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTabl
 use crate::hana_attach_registry::{self, AttachedHana};
 use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
 use crate::hana_engine_listing::{self, BoundColumns, Spelling};
-use crate::hana_scan::{safe_hana_connect, HanaLogger};
+use crate::hana_scan::safe_hana_connect;
 use crate::HanaConnection;
 
 /// How long the catalog read for a registration is used. The attached catalog rereads a schema's columns after the
@@ -408,13 +407,6 @@ pub(crate) fn rewrite(sql: &str) -> Rewrite {
     )
 }
 
-/// A statement's identity for logs, which never carry its text.
-fn statement_hash(sql: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    sql.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// The version of the C ABI below ([`TrexHanaPushdown`] and the `trex_hana_pushdown_*` functions). The pool uses the
 /// rewriter only when its own version is the same, so a pool and a `hana_scan` built from different sources never read
 /// each other's structs. Bump it with any change to a signature, to [`TrexHanaPushdown`] or to a function's contract.
@@ -493,13 +485,8 @@ pub unsafe extern "C" fn trex_hana_pushdown_rewrite(sql: *const u8, sql_len: usi
         }
         let bytes = std::slice::from_raw_parts(sql, sql_len);
         match std::str::from_utf8(bytes) {
-            Ok(text) => {
-                let outcome = rewrite(text);
-                if let Rewrite::Declined { reason, .. } = &outcome {
-                    HanaLogger::debug("PUSHDOWN", &format!("declined statement {:016x}: {reason}", statement_hash(bytes)));
-                }
-                outcome
-            }
+            // Not logged here: the pool logs every decline once, with its reason and the statement's hash.
+            Ok(text) => rewrite(text),
             Err(_) => declined(None, "statement is not UTF-8"),
         }
     }))
