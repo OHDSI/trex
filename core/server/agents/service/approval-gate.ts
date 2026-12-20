@@ -177,7 +177,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
           input,
           scopeKey,
           decision.kind === "allow" ? "approve" : "deny",
-          { risk, authorization, rationale },
+          { risk, authorization, rationale, ...(decision.kind === "allow" && decision.rule ? { rule: decision.rule } : {}) },
         );
         return decision.kind === "allow" ? null : { error: decision.message };
       }
