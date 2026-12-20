@@ -605,6 +605,9 @@ fn test_pushdown_rewrite_runs_on_hana() {
     let alias = format!("pd_it_{}", std::process::id());
     let generation = hana_scan::attach_registry::register(&alias, &url);
     let lower = schema.to_lowercase();
+    // The pool binds a statement before it offers it; without an engine, record what binding tells it.
+    hana_scan::attach_registry::list_and_bind_like_the_engine(&alias, generation, &url, &lower, &["person", "twin"])
+        .expect("list and bind");
 
     let (rewritten_alias, hana_sql, columns) = pushdown(&format!(
         "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 ORDER BY name DESC"
@@ -624,6 +627,7 @@ fn test_pushdown_rewrite_runs_on_hana() {
     assert_eq!(got, [(3, Some("c".to_string())), (2, Some("b".to_string())), (4, None)]);
 
     // Case twins: the attached catalog lists "TWIN" before "Twin" and the engine binds every spelling to it.
+    // (The schema listing is every schema, as for an ATTACH without SCHEMAS.)
     for name in ["twin", "Twin", r#""Twin""#, r#""TWIN""#] {
         let (_, hana_sql, _) = pushdown(&format!("SELECT * FROM {alias}.{lower}.{name}")).expect("rewritten");
         assert!(hana_sql.contains(&format!(r#""{schema}"."TWIN""#)), "{name}: {hana_sql}");

@@ -16,11 +16,12 @@
 //! as the attached catalog trusts its own column cache. The schemas are those the attached catalog shows: its
 //! `SCHEMAS` option, else every non-system schema the user can read.
 //!
-//! HANA names that differ only in case ("PERSON" and "person") resolve as the engine resolves them for the attached
-//! catalog: the engine keeps the first of such names in the catalog's listing order (`list_schemas_query`,
-//! `list_tables_query`) and binds every spelling, quoted or not, to it. The rewriter reads the same listing queries
-//! and takes the first match too. A table whose columns differ only in case cannot be bound by the engine, so it is
-//! declined.
+//! Names resolve to the HANA objects the engine binds them to, as recorded from the attached catalog's own list and
+//! bind callbacks (`hana_engine_listing`): of names that differ only in case ("PERSON" and "person") the engine binds
+//! every spelling, quoted or not, to the one reported first since ATTACH, and keeps a bound table's columns. A name
+//! the engine has not listed, an object HANA no longer has, or columns that differ from the engine's binding decline,
+//! as does a table whose columns differ only in case (the engine cannot bind it). The pool binds the statement
+//! (`DESCRIBE`) before it offers it, so the engine has listed and bound every name the statement reads.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,7 +34,8 @@ use polyglot_sql::{Dialect, DialectType, Expression, ExpressionWalk};
 use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTable, TranslateError};
 
 use crate::hana_attach_registry::{self, AttachedHana};
-use crate::hana_catalog::{catalog_engine_type, list_schemas_query, list_tables_query, schema_columns_query, CatalogRow};
+use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
+use crate::hana_engine_listing::{self, BoundColumns};
 use crate::hana_scan::{safe_hana_connect, HanaLogger};
 use crate::HanaConnection;
 
@@ -163,13 +165,6 @@ fn key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// The first item matching `name` in listing order, as the engine binds it: of HANA names that differ only in case,
-/// the engine keeps the first one the attached catalog lists and resolves every spelling to it.
-fn first<'a, T>(items: impl IntoIterator<Item = &'a T>, name: &str, item_name: impl Fn(&T) -> &str) -> Option<&'a T> {
-    let wanted = key(name);
-    items.into_iter().find(|item| key(item_name(item)) == wanted)
-}
-
 /// True when two of `table`'s columns differ only in case: the engine refuses to bind such a table.
 fn has_case_twin_columns(table: &HanaTable) -> bool {
     let mut seen = std::collections::HashSet::new();
@@ -181,6 +176,9 @@ fn has_case_twin_columns(table: &HanaTable) -> bool {
 /// catalog's column cache does). A failed read is not cached; it is remembered so the statement is declined for it
 /// rather than for a missing table.
 struct CachedCatalog<'a> {
+    /// The registration whose engine record names resolve against.
+    alias: &'a str,
+    generation: u64,
     cache: &'a Mutex<CatalogCache>,
     now: Instant,
     source: &'a dyn CatalogSource,
@@ -225,17 +223,31 @@ impl CachedCatalog<'_> {
 impl HanaCatalog for CachedCatalog<'_> {
     fn schema(&self, name: &str) -> Option<String> {
         let schemas = self.schemas()?;
-        first(schemas.iter(), name, String::as_str).cloned()
+        let Some(bound) = hana_engine_listing::schema(self.alias, self.generation, name) else {
+            return self.fail("schema not listed by the engine".to_owned());
+        };
+        // The engine's spelling, if HANA still has it.
+        schemas.iter().find(|schema| **schema == bound).cloned()
     }
 
     fn table(&self, schema: &str, name: &str) -> Option<HanaTable> {
         let objects = self.objects(schema)?;
-        // Not the next match: the engine binds the first one or fails.
-        let table = first(objects.iter(), name, |table| table.name.as_str())?;
+        let Some(bound) = hana_engine_listing::table(self.alias, self.generation, schema, name) else {
+            return self.fail("table not listed by the engine".to_owned());
+        };
+        // Exactly the object the engine binds, never a case twin of it.
+        let table = objects.iter().find(|table| table.name == bound)?;
         if has_case_twin_columns(table) {
             return self.fail("HANA table with column names that differ only in case".to_owned());
         }
-        Some(table.clone()).filter(|table| !table.columns.is_empty())
+        if table.columns.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = table.columns.iter().map(|column| column.name.clone()).collect();
+        match hana_engine_listing::columns(self.alias, self.generation, schema, &table.name) {
+            Some(BoundColumns::Declared(bound)) if bound == names => Some(table.clone()),
+            _ => self.fail("HANA table columns differ from the engine's binding".to_owned()),
+        }
     }
 }
 
@@ -275,8 +287,6 @@ impl CatalogSource for HanaSource {
     }
 
     fn objects(&self, schema: &str) -> Result<Vec<HanaTable>, String> {
-        // The attached catalog's listing, whose order decides between case twins.
-        let listed: Vec<String> = self.rows(&list_tables_query(schema), |row| text(row, 0))?.into_iter().flatten().collect();
         // One row per column, or one with NULL columns for an object without column rows.
         let int = |row: &hdbconnect::Row, i: usize| row[i].clone().try_into::<Option<i32>>().ok().flatten();
         let rows = self.rows(&schema_columns_query(schema), |row| {
@@ -289,14 +299,8 @@ impl CatalogSource for HanaSource {
                 scale: int(row, 5),
             })
         })?;
-        Ok(in_listing_order(objects_from_rows(rows.into_iter().flatten()), &listed))
+        Ok(objects_from_rows(rows.into_iter().flatten()))
     }
-}
-
-/// `objects` in the order of `listed`, the attached catalog's listing; objects it does not list are left out.
-fn in_listing_order(objects: Vec<HanaTable>, listed: &[String]) -> Vec<HanaTable> {
-    let mut by_name: HashMap<String, HanaTable> = objects.into_iter().map(|table| (table.name.clone(), table)).collect();
-    listed.iter().filter_map(|name| by_name.remove(name)).collect()
 }
 
 /// Groups catalog rows into tables, columns in position order. An object with a column whose position or type is
@@ -358,7 +362,14 @@ fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSour
     }
     let cache = cache_for(alias, &attached);
     let source = source(&attached);
-    let catalog = CachedCatalog { cache: &cache, now, source: source.as_ref(), failure: RefCell::new(None) };
+    let catalog = CachedCatalog {
+        alias,
+        generation: attached.generation,
+        cache: &cache,
+        now,
+        source: source.as_ref(),
+        failure: RefCell::new(None),
+    };
     // No default schema: only `alias.schema.table` names are HANA tables (see the module documentation).
     let translated = translate_duckdb_to_hana(sql, alias, None, &catalog);
     if let Some(failure) = catalog.failure.into_inner() {
@@ -588,7 +599,29 @@ mod tests {
         }
     }
 
+    /// Records what the engine would have been told for `alias` had it listed and bound everything in `source`:
+    /// schemas, tables and columns in the source's order.
+    fn engine_lists(alias: &str, source: &FakeSource) {
+        let generation = hana_attach_registry::lookup(alias).expect("registered").generation;
+        hana_engine_listing::record_schemas(alias, generation, &source.schemas);
+        for schema in &source.schemas {
+            let objects = source.objects.get(schema).cloned().unwrap_or_default();
+            let names: Vec<String> = objects.iter().map(|t| t.name.clone()).collect();
+            hana_engine_listing::record_tables(alias, generation, schema, &names);
+            for table in objects {
+                let columns = table.columns.iter().map(|c| c.name.clone()).collect();
+                hana_engine_listing::record_columns(alias, generation, schema, &table.name, columns);
+            }
+        }
+    }
+
+    /// Rewrites `sql` after the engine listed and bound everything in `source` for every attached alias it names.
     fn rewrite_fake(sql: &str, source: FakeSource) -> Rewrite {
+        for alias in table_catalogs(sql).unwrap_or_default() {
+            if hana_attach_registry::lookup(&alias).is_some() {
+                engine_lists(&alias, &source);
+            }
+        }
         rewrite_with(sql, &sources(source), Instant::now())
     }
 
@@ -669,36 +702,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn case_twins_resolve_to_the_first_listed() {
+    fn twin_source(order: &[&str]) -> FakeSource {
         let upper = FakeSource::cdm().objects["CDM"][0].clone();
-        let lower = HanaTable { name: "person".to_owned(), ..upper.clone() };
+        let mut source = FakeSource::cdm();
+        let tables = order.iter().map(|name| HanaTable { name: (*name).to_owned(), ..upper.clone() }).collect();
+        source.objects.insert("CDM".to_owned(), tables);
+        source
+    }
+
+    #[test]
+    fn case_twins_resolve_to_the_engines_spelling() {
         for (alias, listed, expected) in [
-            ("rw_case_upper", vec![upper.clone(), lower.clone()], r#""CDM"."PERSON""#),
-            ("rw_case_lower", vec![lower.clone(), upper.clone()], r#""CDM"."person""#),
+            ("rw_case_upper", ["PERSON", "person"], r#""CDM"."PERSON""#),
+            ("rw_case_lower", ["person", "PERSON"], r#""CDM"."person""#),
         ] {
             register(alias, "hdbsql://u:p@h:30015/HDB", None, None);
-            // Every spelling, quoted or not, reads the same table, as in the engine.
+            // Every spelling, quoted or not, reads the table the engine listed first.
             for name in ["person", "PERSON", r#""person""#, r#""PERSON""#, r#""Person""#] {
-                let mut source = FakeSource::cdm();
-                source.objects.insert("CDM".to_owned(), listed.clone());
-                let sql = rewritten_sql(rewrite_fake(&format!("SELECT person_id FROM {alias}.cdm.{name}"), source));
+                let sql = rewritten_sql(rewrite_fake(&format!("SELECT person_id FROM {alias}.cdm.{name}"), twin_source(&listed)));
                 assert!(sql.contains(expected), "{alias} {name}: {sql}");
             }
         }
 
         // Schemas too.
         register("rw_case_schema", "hdbsql://u:p@h:30015/HDB", None, None);
+        let person = FakeSource::cdm().objects["CDM"][0].clone();
         let mut source = FakeSource::cdm();
         source.schemas = vec!["cdm".to_owned(), "CDM".to_owned()];
-        source.objects.insert("cdm".to_owned(), vec![HanaTable { name: "PERSON".to_owned(), ..upper.clone() }]);
+        source.objects.insert("cdm".to_owned(), vec![person]);
         let sql = rewritten_sql(rewrite_fake("SELECT person_id FROM rw_case_schema.CDM.person", source));
         assert!(sql.contains(r#""cdm"."PERSON""#), "{sql}");
     }
 
     #[test]
-    fn first_listed_twin_that_cannot_be_read_declines() {
-        // The engine binds the first twin or fails; the rewriter does not fall through to the next one.
+    fn a_twin_created_after_the_engine_listed_does_not_change_the_binding() {
+        register("rw_case_late", "hdbsql://u:p@h:30015/HDB", None, None);
+        // The engine listed and bound "person" only.
+        engine_lists("rw_case_late", &twin_source(&["person"]));
+        // HANA now also has "PERSON", which sorts first; the rewriter's own catalog read sees both.
+        let outcome = rewrite_with("SELECT person_id FROM rw_case_late.cdm.PERSON", &sources(twin_source(&["PERSON", "person"])), Instant::now());
+        assert!(rewritten_sql(outcome).contains(r#""CDM"."person""#));
+        // The engine's table is gone from HANA (seen once the rewriter's catalog read expires): declined, not
+        // resolved to the twin.
+        let later = Instant::now() + CATALOG_TTL * 2;
+        let outcome = rewrite_with("SELECT person_id FROM rw_case_late.cdm.person", &sources(twin_source(&["PERSON"])), later);
+        assert_eq!(reason(&outcome), "DuckDB table unknown to HANA");
+    }
+
+    #[test]
+    fn names_the_engine_has_not_listed_or_bound_decline() {
+        register("rw_unlisted", "hdbsql://u:p@h:30015/HDB", None, None);
+        let sql = "SELECT person_id FROM rw_unlisted.cdm.person";
+        let outcome = rewrite_with(sql, &sources(FakeSource::cdm()), Instant::now());
+        assert_eq!(reason(&outcome), "schema not listed by the engine");
+        let generation = hana_attach_registry::lookup("rw_unlisted").unwrap().generation;
+        hana_engine_listing::record_schemas("rw_unlisted", generation, &["CDM".to_owned()]);
+        let outcome = rewrite_with(sql, &sources(FakeSource::cdm()), Instant::now());
+        assert_eq!(reason(&outcome), "table not listed by the engine");
+        hana_engine_listing::record_tables("rw_unlisted", generation, "CDM", &["PERSON".to_owned()]);
+        let outcome = rewrite_with(sql, &sources(FakeSource::cdm()), Instant::now());
+        assert_eq!(reason(&outcome), "HANA table columns differ from the engine's binding");
+        // Bound with other columns than HANA has now.
+        hana_engine_listing::record_columns("rw_unlisted", generation, "CDM", "PERSON", vec!["PERSON_ID".to_owned()]);
+        let outcome = rewrite_with(sql, &sources(FakeSource::cdm()), Instant::now());
+        assert_eq!(reason(&outcome), "HANA table columns differ from the engine's binding");
+    }
+
+    #[test]
+    fn engine_table_without_columns_declines() {
         register("rw_case_empty", "hdbsql://u:p@h:30015/HDB", None, None);
         let upper = FakeSource::cdm().objects["CDM"][0].clone();
         let mut source = FakeSource::cdm();
@@ -724,16 +795,6 @@ mod tests {
             outcome,
             declined(Some("rw_case_columns"), "HANA table with column names that differ only in case")
         );
-    }
-
-    #[test]
-    fn in_listing_order_follows_the_listing() {
-        let table = |name: &str| HanaTable { name: name.to_owned(), columns: vec![column("ID", "INTEGER")] };
-        let ordered = in_listing_order(
-            vec![table("person"), table("PERSON"), table("UNLISTED")],
-            &["PERSON".to_owned(), "person".to_owned(), "GONE".to_owned()],
-        );
-        assert_eq!(ordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["PERSON", "person"]);
     }
 
     #[test]
@@ -832,6 +893,7 @@ mod tests {
                 let reads = reads.clone();
                 std::thread::spawn(move || {
                     let source = FakeSource { reads, ..FakeSource::cdm() };
+                    engine_lists("rw_threads", &source);
                     let sources = sources(source);
                     for _ in 0..50 {
                         let outcome = rewrite_with("SELECT * FROM rw_threads.cdm.person", &sources, start);
@@ -856,6 +918,7 @@ mod tests {
         let start = Instant::now();
 
         register("rw_cache", "hdbsql://u:p@h:30015/HDB", None, None);
+        engine_lists("rw_cache", &FakeSource::cdm());
         assert!(matches!(rewrite_with(sql, &sources, start), Rewrite::Rewritten { .. }));
         let first = reads.load(Ordering::SeqCst);
         assert_eq!(first, 2, "one read of the schemas and one of the schema's objects");
@@ -864,6 +927,7 @@ mod tests {
 
         // A re-ATTACH under the alias reads HANA's catalog again.
         register("RW_CACHE", "hdbsql://u:p@h:30015/HDB", None, None);
+        engine_lists("rw_cache", &FakeSource::cdm());
         assert!(matches!(rewrite_with(sql, &sources, start + Duration::from_secs(2)), Rewrite::Rewritten { .. }));
         assert_eq!(reads.load(Ordering::SeqCst), 2 * first);
 
@@ -879,13 +943,14 @@ mod tests {
         let concept = HanaTable { name: "CONCEPT".to_owned(), columns: vec![column("CONCEPT_ID", "INTEGER")] };
         source.objects.insert("VOCAB".to_owned(), vec![concept]);
         let reads = source.reads.clone();
+        register("rw_expiry", "hdbsql://u:p@h:30015/HDB", None, None);
+        engine_lists("rw_expiry", &source);
         let sources = sources(source);
         let start = Instant::now();
         let person = "SELECT person_id FROM rw_expiry.cdm.person";
         let concept = "SELECT concept_id FROM rw_expiry.vocab.concept";
         let rewritten = |sql: &str, at: Duration| matches!(rewrite_with(sql, &sources, start + at), Rewrite::Rewritten { .. });
 
-        register("rw_expiry", "hdbsql://u:p@h:30015/HDB", None, None);
         assert!(rewritten(person, Duration::ZERO));
         assert_eq!(reads.load(Ordering::SeqCst), 2, "the schemas and CDM's objects");
         assert!(rewritten(concept, CATALOG_TTL / 2));

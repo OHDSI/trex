@@ -20,6 +20,7 @@ import socket
 import statistics
 import tempfile
 import time
+from urllib.parse import unquote, urlsplit
 
 import psycopg2
 import pytest
@@ -40,6 +41,8 @@ CDM_SCHEMA = "TREX_TEST_PD_CDM"
 TWIN_SCHEMA = "TREX_TEST_PD_TWIN"
 # The lower-case twin of TWIN_SCHEMA, quoted as HANA needs it.
 TWIN_SCHEMA_LOWER = '"trex_test_pd_twin"'
+LATE_SCHEMA = "TREX_TEST_PD_LATE"
+LATE_SCHEMA_LOWER = '"trex_test_pd_late"'
 
 
 def _hana_reachable(host="localhost", port=39041, timeout=2):
@@ -53,9 +56,25 @@ def _hana_reachable(host="localhost", port=39041, timeout=2):
 pytestmark = pytest.mark.skipif(not _hana_reachable(), reason="HANA not reachable on localhost:39041")
 
 
-def _redact(text):
-    """Keep the connection URL (it holds the password) out of test output."""
-    return str(text).replace(HANA_TEST_URL, "<hana url>")
+def _secrets(url):
+    """The forms in which url's credentials can show up in a message: the URL, percent-decoded or not, and its
+    password, percent-decoded or not. Longest first, so a password inside the URL does not leave the rest."""
+    found = {url, unquote(url)}
+    try:
+        password = urlsplit(url).password
+    except ValueError:
+        password = None
+    if password:
+        found |= {password, unquote(password)}
+    return sorted((s for s in found if s), key=len, reverse=True)
+
+
+def _redact(text, url=HANA_TEST_URL):
+    """Keep the connection URL and its password out of test output."""
+    text = str(text)
+    for secret in _secrets(url):
+        text = text.replace(secret, "<redacted>")
+    return text
 
 
 def _hana_exec(node, sql, ignore_errors=False):
@@ -208,6 +227,20 @@ def _outcome(node, sql):
         return ("error", _redact(message.splitlines()[0] if message else repr(e)))
 
 
+def _failure(node, sql):
+    """(SQLSTATE, message) of sql's error over pgwire, the message normalised: the ERROR: tag, the execution phase
+    prefix and the engine's trailing [Context: …] are left out, and credentials redacted."""
+    try:
+        _query(node, sql)
+    except psycopg2.Error as e:
+        message = (e.pgerror or str(e)).strip().splitlines()[0] if (e.pgerror or str(e)).strip() else repr(e)
+        message = re.sub(r"^ERROR:\s*", "", message)
+        message = re.sub(r"^(query exec|prepare|execute): ", "", message)
+        message = re.sub(r"\s*\[Context: [^\]]*\]\s*$", "", message)
+        return e.pgcode, _redact(message)
+    raise AssertionError(f"expected an error from {sql!r}")
+
+
 def _comparable(result, ordered):
     described, rows = result
     return described, (rows if ordered else sorted(rows, key=repr))
@@ -319,6 +352,8 @@ def test_pushed_queries_equal_duckdb(node_factory, monkeypatch):
                 continue
             assert delta["pushed"] == 1, (name, delta)
             assert _comparable(outcome[1:], ordered) == expected, name
+            # DuckDB's own types (DECIMAL precision and scale, TIMESTAMP variants), beyond the wire OIDs.
+            assert strict.execute(f"DESCRIBE {sql}") == off.execute(f"DESCRIBE {sql}"), name
             if name.startswith("empty-result"):
                 assert expected[1] == [], name
         assert not not_pushed, "\n".join(not_pushed)
@@ -442,7 +477,7 @@ def _session_worker(mode, url, statements, out):
         pool.trex_pool_session_destroy(session_id)
         out.put(("ok", outcomes, before, stats()))
     except Exception as e:  # reported to the parent, which fails the test
-        out.put(("error", str(e).replace(url, "<hana url>")))
+        out.put(("error", _redact(e, url)))
 
 
 def _run_session(mode, statements):
@@ -542,12 +577,15 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
         _seed(off)
         _attach(off, strict)
         capped = f"SELECT id, i FROM h.{SCHEMA}.nums ORDER BY id NULLS LAST"
-        off_outcome = _outcome(off, capped)
+        off_failure = _failure(off, capped)
         before = _stats(strict)
-        strict_outcome = _outcome(strict, capped)
+        strict_failure = _failure(strict, capped)
         delta = _delta(before, _stats(strict))
-        assert off_outcome[0] == "error" and "HANA_MAX_ROWS" in off_outcome[1], off_outcome
-        assert strict_outcome[0] == "error" and "HANA_MAX_ROWS" in strict_outcome[1], strict_outcome
+        print(f"row cap 3: off {off_failure}")
+        print(f"row cap 3: strict {strict_failure}")
+        # The same error class and message: both stop in the scan at the cap.
+        assert "HANA_MAX_ROWS" in off_failure[1], off_failure
+        assert strict_failure == off_failure
         # The pushed statement ran on HANA and stopped at the cap; strict returns that error.
         assert delta == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 1}, delta
         # Under the cap both return the rows.
@@ -566,7 +604,8 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
 def test_case_twin_objects(node_factory, monkeypatch):
     """HANA names that differ only in case resolve as the DuckDB path resolves them: tables "PERSON" and "person",
     schemas TREX_TEST_PD_TWIN and "trex_test_pd_twin". Every spelling, quoted or not, is pushed under strict and
-    returns the off result. A table whose columns differ only in case fails on the DuckDB path and is declined."""
+    returns the off result. A table whose columns differ only in case fails on the DuckDB path and is declined (the
+    pool's DESCRIBE fails as the DuckDB path does)."""
     off = _node(node_factory, monkeypatch, "off")
     on = _node(node_factory, monkeypatch, "on")
     strict = _node(node_factory, monkeypatch, "strict")
@@ -623,6 +662,106 @@ def test_case_twin_objects(node_factory, monkeypatch):
         assert on_outcome == off_outcome
         assert on_delta == {**UNCOUNTED, "declined": 1}, on_delta
         assert strict_outcome[0] == "error"
-        assert "HANA table with column names that differ only in case" in strict_outcome[1], strict_outcome
+        # The pool binds before it offers, and the engine cannot bind the table.
+        assert "HANA pushdown declined: DESCRIBE failed" in strict_outcome[1], strict_outcome
     finally:
         _close(off, on, strict, schemas=schemas)
+
+
+def test_case_twins_created_or_dropped_after_binding(node_factory, monkeypatch):
+    """The engine keeps the spelling it listed first for the life of the ATTACH. A case twin created in HANA after
+    the first query (sorting before it), or the bound table dropped, must not make on or strict read anything else
+    than off: each result equals off, pushed or declined."""
+    off = _node(node_factory, monkeypatch, "off")
+    on = _node(node_factory, monkeypatch, "on")
+    strict = _node(node_factory, monkeypatch, "strict")
+    schemas = (LATE_SCHEMA, LATE_SCHEMA_LOWER)
+    try:
+        _drop_schemas(off, *schemas)
+        # Only lower-case names exist when the nodes first read them.
+        _hana_exec(off, f"CREATE SCHEMA {LATE_SCHEMA_LOWER}")
+        _hana_exec(off, f'CREATE TABLE {LATE_SCHEMA_LOWER}."aaa" (ID INTEGER, ORIGIN NVARCHAR(20))')
+        _hana_exec(off, f"INSERT INTO {LATE_SCHEMA_LOWER}.\"aaa\" VALUES (1, 'first')")
+        _attach(off, on, strict)
+        statements = [
+            f"SELECT ID, ORIGIN FROM h.{schema}.{table} ORDER BY ID NULLS LAST"
+            for schema in ["trex_test_pd_late", LATE_SCHEMA]
+            for table in ["aaa", "AAA"]
+        ]
+
+        def compare(stage, expect_pushed):
+            for sql in statements:
+                off_outcome = _outcome(off, sql)
+                before = {node: _stats(node) for node in (on, strict)}
+                on_outcome = _outcome(on, sql)
+                strict_outcome = _outcome(strict, sql)
+                on_delta, strict_delta = (_delta(before[node], _stats(node)) for node in (on, strict))
+                print(f"{stage} {sql}: off {off_outcome}, on delta {on_delta}, strict {strict_outcome[0]} {strict_delta}")
+                assert on_outcome == off_outcome, (stage, sql, on_outcome, off_outcome)
+                if expect_pushed:
+                    assert strict_outcome == off_outcome, (stage, sql, strict_outcome, off_outcome)
+                    assert strict_delta == {**UNCOUNTED, "pushed": 1}, (stage, sql, strict_delta)
+                else:
+                    # Nothing on HANA to push to: on must fall back or decline to return the off error.
+                    assert off_outcome[0] == "error" and strict_outcome[0] == "error", (stage, sql)
+                    assert on_delta["pushed"] == 0, (stage, sql, on_delta)
+
+        compare("before twins", expect_pushed=True)
+        first = _outcome(off, statements[0])
+        assert first[0] == "rows" and first[2] == [(1, "first")], first
+
+        # Twins that sort first: an upper-case schema with an "AAA", and an "AAA" next to "aaa".
+        _hana_exec(off, f"CREATE SCHEMA {LATE_SCHEMA}")
+        for schema in (LATE_SCHEMA, LATE_SCHEMA_LOWER):
+            _hana_exec(off, f'CREATE TABLE {schema}."AAA" (ID INTEGER, ORIGIN NVARCHAR(20))')
+            _hana_exec(off, f"INSERT INTO {schema}.\"AAA\" VALUES (2, 'twin')")
+        _hana_exec(off, f'CREATE TABLE {LATE_SCHEMA}."aaa" (ID INTEGER, ORIGIN NVARCHAR(20))')
+        _hana_exec(off, f"INSERT INTO {LATE_SCHEMA}.\"aaa\" VALUES (3, 'twin schema')")
+        compare("after twins", expect_pushed=True)
+        assert _outcome(off, statements[-1]) == first, "the engine still reads the first-listed objects"
+
+        # The bound table dropped: off fails; on returns the same error.
+        _hana_exec(off, f'DROP TABLE {LATE_SCHEMA_LOWER}."aaa"')
+        compare("after drop", expect_pushed=False)
+    finally:
+        _close(off, on, strict, schemas=schemas)
+
+
+def _arrow_schema(ipc):
+    """The schema message of an Arrow IPC stream: names, types (DECIMAL precision and scale, timestamp unit and time
+    zone) and nullability, as bytes."""
+    if ipc[:4] == b"\xff\xff\xff\xff":
+        length = int.from_bytes(ipc[4:8], "little")
+        return ipc[8 : 8 + length]
+    length = int.from_bytes(ipc[:4], "little")
+    return ipc[4 : 4 + length]
+
+
+def test_pushed_result_types_equal_duckdb(node_factory, monkeypatch):
+    """Every query of hana_pushdown_queries.sql through the pool's session API: the Arrow schema of the strict
+    (pushed) result is byte for byte that of the off result."""
+    if not os.environ.get("TREXSQL_LIB"):
+        pytest.skip("needs libtrexsql (TREXSQL_LIB) for ATTACH ... (TYPE hana)")
+    seeder = _node(node_factory, monkeypatch, "off")
+    try:
+        _seed(seeder)
+        statements = [(sql, []) for _, _, sql in PUSHED_QUERIES]
+        off_outcomes, _, _ = _run_session("off", statements)
+        strict_outcomes, before, after = _run_session("strict", statements)
+        mismatches = []
+        for (name, _, _), off_result, strict_result in zip(PUSHED_QUERIES, off_outcomes, strict_outcomes):
+            assert off_result[0] == "ok", (name, off_result)
+            assert strict_result[0] == "ok", (name, strict_result)
+            # An empty result may come without any Arrow data; then both must.
+            if not off_result[1] or not strict_result[1]:
+                if off_result[1] != strict_result[1]:
+                    mismatches.append(name)
+                continue
+            if _arrow_schema(strict_result[1]) != _arrow_schema(off_result[1]):
+                mismatches.append(name)
+        assert not mismatches, f"Arrow schemas differ for {mismatches}"
+        assert _delta(before, after) == {**UNCOUNTED, "pushed": len(PUSHED_QUERIES)}, _delta(before, after)
+        print(f"session API under strict: {len(PUSHED_QUERIES)} pushed, Arrow schemas equal to off")
+    finally:
+        seeder.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {seeder.pgwire_port})")
+        _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)

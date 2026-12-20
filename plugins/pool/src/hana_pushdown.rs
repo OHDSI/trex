@@ -533,7 +533,12 @@ fn names_hana<S: Session>(rewriter: Option<Rewriter>, session: &S, sql: &str) ->
     let names = match rewriter {
         Some(rewriter) => rewriter.classify(sql),
         // Without the rewriter nothing can be classified; only "is any HANA
-        // catalog attached" remains.
+        // catalog attached" remains. Conservative: while a HANA catalog is
+        // attached, every query (including `SELECT 1` and pgwire's
+        // trex_hana_evict_session) is then a candidate, counted as declined
+        // ("hana_scan rewriter not loaded"), and `strict` fails it. That only
+        // happens with a hana_scan build without the rewriter, and `strict` is
+        // for tests.
         None => return session.hana_attached().map_or(true, |attached| attached.any),
     };
     match names {
@@ -591,6 +596,14 @@ pub(crate) fn execute<S: Session>(
     let Some(rewriter) = rewriter else {
         return reject("hana_scan rewriter not loaded");
     };
+    // Bind first: the engine then has listed and bound every name the
+    // statement reads, and the rewriter resolves names to exactly what it
+    // bound (case twins included; see hana_scan's hana_engine_listing).
+    let described = match session.describe(sql) {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => return reject("DESCRIBE returned no columns"),
+        Err(_) => return reject("DESCRIBE failed"),
+    };
     let rewrite = match rewriter.offer(sql) {
         Offer::Rewritten(r) => r,
         Offer::Declined(reason) => return reject(&reason),
@@ -606,11 +619,6 @@ pub(crate) fn execute<S: Session>(
         Ok(_) => return reject("statement may name a temporary table"),
         Err(_) => return reject("temporary tables could not be listed"),
     }
-    let described = match session.describe(sql) {
-        Ok(d) if !d.is_empty() => d,
-        Ok(_) => return reject("DESCRIBE returned no columns"),
-        Err(_) => return reject("DESCRIBE failed"),
-    };
     if described.len() != rewrite.columns {
         return reject("rewritten column count differs from DESCRIBE");
     }
@@ -1135,6 +1143,24 @@ mod tests {
         assert_eq!(search_path_catalogs(""), Vec::<String>::new());
         assert_eq!(search_path_catalogs("h.cdm, main"), vec!["h", "main"]);
         assert_eq!(search_path_catalogs("\"My.Db\".\"cdm\",x"), vec!["My.Db", "x"]);
+    }
+
+    #[test]
+    fn statement_is_bound_before_it_is_offered() {
+        // The rewriter resolves names to what the engine bound, so DESCRIBE runs first.
+        let stats = Stats::new();
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+        let s = Fake { described: Err("Binder Error".into()), ..Fake::new() };
+        assert_eq!(
+            execute(Mode::Strict, Some(rw), &stats, &s, 1, SQL, &[]),
+            Err("HANA pushdown declined: DESCRIBE failed".to_string())
+        );
+        assert_eq!(rewrite_calls(), 0);
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+        let s = Fake::new();
+        assert!(execute(Mode::Strict, Some(rw), &stats, &s, 1, SQL, &[]).is_ok());
+        assert!(s.described_called.get());
+        assert_eq!(rewrite_calls(), 1);
     }
 
     #[test]

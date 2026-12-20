@@ -11,6 +11,7 @@ mod hana_scan;
 mod hana_execute;
 mod hana_materialize;
 mod hana_catalog;
+mod hana_engine_listing;
 mod hana_passthrough;
 mod hana_pushdown;
 mod hana_rewrite;
@@ -45,6 +46,19 @@ pub mod attach_registry {
     /// Registers `url` under `alias` as `ATTACH url AS alias (TYPE hana)` does; returns the registration's generation.
     pub fn register(alias: &str, url: &str) -> u64 {
         crate::hana_attach_registry::register(alias, url, None, None)
+    }
+
+    /// Records what the attached catalog's callbacks would tell the engine when it binds `schema.table` for each of
+    /// `tables` (the schema and table listings of the live HANA at `url`, and the tables' declared columns), as if an
+    /// engine had run a query over them.
+    pub fn list_and_bind_like_the_engine(
+        alias: &str,
+        generation: u64,
+        url: &str,
+        schema: &str,
+        tables: &[&str],
+    ) -> Result<(), String> {
+        crate::hana_catalog::list_and_bind_like_the_engine(alias, generation, url, schema, tables)
     }
 
     /// Ends the registration of `alias` made with `generation`, as DETACH does.

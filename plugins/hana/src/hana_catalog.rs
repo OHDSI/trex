@@ -45,6 +45,7 @@ impl Drop for HanaCatalog {
     fn drop(&mut self) {
         if let Some((alias, generation)) = &self.registration {
             crate::hana_attach_registry::unregister(alias, *generation);
+            crate::hana_engine_listing::forget(alias, *generation);
         }
     }
 }
@@ -342,7 +343,7 @@ pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
 
 /// The query listing the tables and views of `schema`, in the order the catalog reports them. The engine keeps the
 /// first of names that differ only in case and binds every spelling of the name to it, so this order decides which
-/// of HANA's case twins a DuckDB name reads; the pushdown rewriter resolves names with the same query.
+/// of HANA's case twins a DuckDB name reads (see `hana_engine_listing`).
 pub(crate) fn list_tables_query(schema: &str) -> String {
     let schema = quote_literal(schema);
     format!(
@@ -351,17 +352,55 @@ pub(crate) fn list_tables_query(schema: &str) -> String {
     )
 }
 
-/// Runs a one-column query and reports every non-NULL string it returns.
-fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
+/// Runs a one-column query and reports every non-NULL string it returns; returns them in that order. The engine
+/// takes the names only when the callback succeeds, so they are recorded (`hana_engine_listing`) only then.
+fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<Vec<String>> {
     let connection = safe_hana_connect(url.to_owned()).map_err(neo_error)?;
     let rows = connection
         .query(query)
         .map_err(|e| NeoError::invalid_input(format!("HANA catalog query failed: {e}")))?;
+    let mut reported = Vec::new();
     for row in rows {
         let row = row.map_err(|e| NeoError::invalid_input(format!("HANA catalog row read failed: {e}")))?;
         if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
             names.add(&name)?;
+            reported.push(name);
         }
+    }
+    Ok(reported)
+}
+
+/// What the attached catalog's callbacks tell the engine when it looks up `schema.table` for each of `tables`
+/// (schema listing, table listing, bind), recorded for the registration without an engine. For tests against a live
+/// HANA only.
+pub(crate) fn list_and_bind_like_the_engine(
+    alias: &str,
+    generation: u64,
+    url: &str,
+    schema: &str,
+    tables: &[&str],
+) -> std::result::Result<(), String> {
+    use crate::hana_engine_listing as listing;
+    let connection = safe_hana_connect(url.to_owned()).map_err(|e| e.to_string())?;
+    let names = |query: &str| -> std::result::Result<Vec<String>, String> {
+        let rows = connection.query(query).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    listing::record_schemas(alias, generation, &names(&list_schemas_query(None))?);
+    let schema = listing::schema(alias, generation, schema).ok_or("schema not listed")?;
+    listing::record_tables(alias, generation, &schema, &names(&list_tables_query(&schema))?);
+    let columns = load_schema_columns(&connection, &schema)?;
+    for table in tables {
+        let table = listing::table(alias, generation, &schema, table).ok_or("table not listed")?;
+        let declared = columns.get(&table).cloned().flatten().unwrap_or_default();
+        listing::record_columns(alias, generation, &schema, &table, declared.into_iter().map(|(name, _)| name).collect());
     }
     Ok(())
 }
@@ -423,11 +462,19 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
-        list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)
+        let reported = list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)?;
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_schemas(alias, *generation, &reported);
+        }
+        Ok(())
     }
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
-        list_names(&catalog.url, &list_tables_query(schema), names)
+        let reported = list_names(&catalog.url, &list_tables_query(schema), names)?;
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_tables(alias, *generation, schema, &reported);
+        }
+        Ok(())
     }
 
     fn bind_table(
@@ -445,8 +492,13 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
             let connection = safe_hana_connect(catalog.url.clone()).map_err(|e| e.to_string())?;
             load_schema_columns(&connection, schema)
         });
-        for (name, engine) in columns.unwrap_or_default() {
-            bind.add_column(&name, &context.logical_type_create_from_id(engine, Parameters::None)?)?;
+        let columns = columns.unwrap_or_default();
+        for (name, engine) in &columns {
+            bind.add_column(name, &context.logical_type_create_from_id(*engine, Parameters::None)?)?;
+        }
+        if let Some((alias, generation)) = &catalog.registration {
+            let names = columns.into_iter().map(|(name, _)| name).collect();
+            crate::hana_engine_listing::record_columns(alias, *generation, schema, table, names);
         }
         Ok(())
     }
