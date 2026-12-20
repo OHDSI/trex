@@ -310,10 +310,10 @@ jobs:
               docker logs trex-hana 2>&1 | tail -20
               exit 1
             service-down: docker compose -f integration-tests/docker-compose.hana.yml down -v
-            # The plugin's own tests against the live HANA (pushdown rewriter).
+            # The plugin's own tests against the live HANA (pushdown rewriter, and no password in a rejected login's error).
             cargo-test-dir: plugins/hana
             # Bounded, so a hang fails the step with its log instead of cancelling the job.
-            cargo-test: timeout --signal=INT --kill-after=1m 20m cargo test --test hana_integration test_pushdown_rewrite -- --nocapture
+            cargo-test: timeout --signal=INT --kill-after=1m 20m cargo test --test hana_integration -- test_pushdown_rewrite test_rejected_login --nocapture
             cargo-test-env-url: hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check
     steps:
       - uses: actions/checkout@v4
