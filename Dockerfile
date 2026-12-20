@@ -554,10 +554,13 @@ RUN curl -fsSL https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${
 # start a UI microfrontend dev server. NOTE: fully RUNNING flows also requires
 # adding python/uv/prefect to the devx_ext validate_command allowlist
 # (plugins/devx-ext/src/validation.rs) — until then flows are context-only.
+# bzip2: `bun install` of the d2e-ui monorepo runs phantomjs-prebuilt's
+# postinstall, which unpacks a .tar.bz2 and fails with "bzip2: Cannot exec"
+# when the binary is missing.
 RUN corepack enable
 RUN npm install -g bun
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-pip pipx && \
+        python3 python3-pip pipx bzip2 && \
     rm -rf /var/lib/apt/lists/*
 RUN pipx install uv && \
     (uv tool install prefect || pip3 install --break-system-packages prefect)

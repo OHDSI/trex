@@ -1,5 +1,6 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition } from "./types.ts";
+import { hasChat, noChatMessage } from "./chat_scope.ts";
 
 export const executeSqlTool: ToolDefinition<{ sql: string }> = {
   name: "ExecuteSQL",
@@ -20,6 +21,11 @@ export const executeSqlTool: ToolDefinition<{ sql: string }> = {
   },
 
   async execute(args, ctx) {
+    // The target schema is resolved through the chat's app, so there is no
+    // database to run against without a chat.
+    if (!hasChat(ctx)) {
+      throw new Error(noChatMessage("ExecuteSQL", "The app database is resolved through the chat's app."));
+    }
     // Look up app's schema
     const dbResult = await ctx.sql(
       `SELECT schema_name FROM devx.app_databases
