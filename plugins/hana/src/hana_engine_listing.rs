@@ -9,6 +9,12 @@
 //! rewriter resolves a name to exactly the HANA object the engine reads, whatever HANA has gained or lost since.
 //!
 //! Records are kept per attach registration (alias and generation) and dropped with the attached catalog.
+//!
+//! The order is load-bearing: the list callbacks record a report before they return it, and the engine merges a report
+//! only after its callback returns. So every report the engine has merged is already in the record when a statement
+//! that the engine bound with it is offered for pushdown, and two reports that disagree are seen as ambiguous here
+//! before either can decide a binding. Recording after the engine's merge would open a window in which the engine binds
+//! a spelling this record has not seen, and the rewriter could resolve the name to another object.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

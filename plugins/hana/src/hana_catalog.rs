@@ -467,6 +467,8 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
         let reported = list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
         if let Some((alias, generation)) = &catalog.registration {
             crate::hana_engine_listing::record_schemas(alias, *generation, &reported);
         }
@@ -475,6 +477,8 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
         let reported = list_names(&catalog.url, &list_tables_query(schema), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
         if let Some((alias, generation)) = &catalog.registration {
             crate::hana_engine_listing::record_tables(alias, *generation, schema, &reported);
         }

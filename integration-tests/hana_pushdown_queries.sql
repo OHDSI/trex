@@ -94,6 +94,8 @@ SELECT p.person_id, count(co.condition_occurrence_id) AS conditions FROM h.TREX_
 -- name: cdm-in-subquery ordered
 SELECT p.person_id, p.year_of_birth FROM h.TREX_TEST_PD_CDM.person AS p WHERE p.person_id IN (SELECT co.person_id FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co WHERE co.condition_concept_id = 201826) ORDER BY p.person_id NULLS LAST;
 
+-- condition_occurrence_id is unique in the fixture (hana_pushdown_seed.sql), so ordering by it alone is total: in the
+-- running sum's window and in the final ORDER BY.
 -- name: cdm-window-partition ordered
 SELECT co.condition_occurrence_id, co.person_id, count(*) OVER (PARTITION BY co.person_id) AS conditions, rank() OVER (PARTITION BY co.person_id ORDER BY co.condition_start_date) AS condition_rank, sum(co.condition_concept_id) OVER (PARTITION BY co.person_id ORDER BY co.condition_occurrence_id) AS running_concepts FROM h.TREX_TEST_PD_CDM.condition_occurrence AS co ORDER BY co.condition_occurrence_id NULLS LAST;
 
