@@ -5,7 +5,8 @@ TREX_HANA_PUSHDOWN=strict fails any read it cannot push down, so a passing stric
 
 The differential suite runs every query of hana_pushdown_queries.sql under off (the DuckDB path) and strict (pushed
 down) over the tables of fixtures/hana_pushdown_seed.sql and compares them, and checks that statements the pool or
-the rewriter declines still return the off result under on.
+the rewriter declines still return the off result under on. A statement that names no table of an attached HANA
+catalog is not a candidate: it runs unchanged and uncounted in every mode, strict included.
 
 Start HANA before running:  make hana-up
 """
@@ -37,6 +38,8 @@ QUERIES_FILE = os.path.join(HERE, "hana_pushdown_queries.sql")
 SCHEMA = "TREX_TEST_PD"
 CDM_SCHEMA = "TREX_TEST_PD_CDM"
 TWIN_SCHEMA = "TREX_TEST_PD_TWIN"
+# The lower-case twin of TWIN_SCHEMA, quoted as HANA needs it.
+TWIN_SCHEMA_LOWER = '"trex_test_pd_twin"'
 
 
 def _hana_reachable(host="localhost", port=39041, timeout=2):
@@ -133,6 +136,7 @@ def _close(*nodes, schemas=(SCHEMA, CDM_SCHEMA)):
 
 STAT_COLUMNS = ["pushed", "declined", "fell_back", "failed", "mode", "rewriter_loaded"]
 COUNTERS = ("pushed", "declined", "fell_back", "failed")
+UNCOUNTED = {k: 0 for k in COUNTERS}
 
 
 def _stats(node):
@@ -227,14 +231,14 @@ def test_hook_keeps_duckdb_results_when_on(node_factory, monkeypatch):
         before = _stats(on)
         assert before["mode"] == "on"
         expected = {sql: _query(off, sql) for sql in QUERIES}
-        # A read without HANA tables is offered too, and declined.
+        # A read without HANA tables is not a candidate: not offered, not counted.
         assert _query(on, "SELECT 42 AS x")[1] == [(42,)]
+        assert _delta(before, _stats(on)) == UNCOUNTED
         for sql in QUERIES:
             assert _query(on, sql) == expected[sql], sql
         after = _stats(on)
         offered = sum(after[k] - before[k] for k in COUNTERS)
-        assert offered >= len(QUERIES) + 1
-        assert after["declined"] > before["declined"]
+        assert offered == len(QUERIES)
         if not after["rewriter_loaded"]:
             assert after["pushed"] == before["pushed"]
         # The off node never offers a statement.
@@ -265,6 +269,34 @@ def test_output_schema_matches_duckdb(node_factory, monkeypatch):
         _report_stats("strict", strict)
     finally:
         _close(off, strict)
+
+
+def test_non_hana_statements_pass_uncounted_under_strict(node_factory, monkeypatch):
+    """Statements that name no table of an attached HANA catalog run unchanged under strict and leave the stats as
+    they were: a constant read, a DuckDB table, pgwire's session eviction (run when a connection closes)."""
+    strict = _node(node_factory, monkeypatch, "strict")
+    try:
+        _seed(strict)
+        _attach(strict)
+        before = _stats(strict)
+        assert _query(strict, "SELECT 1 AS x")[1] == [(1,)]
+        assert _query(strict, "SELECT trex_hana_evict_session('999999') AS evicted")[1]
+        # One-part names (a DuckDB table, FROM-first, a CTE) while neither the default database nor the search
+        # path is HANA.
+        create = "CREATE TEMP TABLE local_t AS SELECT 1 AS id"
+        assert _session(strict, [create, "SELECT id FROM local_t"])[1] == [(1,)]
+        assert _session(strict, [create, "FROM local_t"])[1] == [(1,)]
+        assert _query(strict, "WITH x AS (SELECT 2 AS v) SELECT v FROM x")[1] == [(2,)]
+        assert _delta(before, _stats(strict)) == UNCOUNTED
+        # A pushed read on a connection of its own; closing it runs trex_hana_evict_session through the pool,
+        # which used to be declined (and fail) under strict. Only the read is counted, however long we wait.
+        pushed_sql = f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST"
+        assert _query(strict, pushed_sql)[1] == [(1, 7), (4, 7)]
+        time.sleep(2)
+        assert _delta(before, _stats(strict)) == {**UNCOUNTED, "pushed": 1}
+        _report_stats("strict, non-HANA statements and one pushed read", strict)
+    finally:
+        _close(strict)
 
 
 def test_pushed_queries_equal_duckdb(node_factory, monkeypatch):
@@ -532,34 +564,65 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
 
 
 def test_case_twin_objects(node_factory, monkeypatch):
-    """HANA tables "PERSON" and "person" in one schema: what the DuckDB path, the rewriter (strict) and on make of
-    them. The outcomes are printed; on must return what off returns."""
+    """HANA names that differ only in case resolve as the DuckDB path resolves them: tables "PERSON" and "person",
+    schemas TREX_TEST_PD_TWIN and "trex_test_pd_twin". Every spelling, quoted or not, is pushed under strict and
+    returns the off result. A table whose columns differ only in case fails on the DuckDB path and is declined."""
     off = _node(node_factory, monkeypatch, "off")
     on = _node(node_factory, monkeypatch, "on")
     strict = _node(node_factory, monkeypatch, "strict")
+    schemas = (TWIN_SCHEMA, TWIN_SCHEMA_LOWER)
     try:
-        _drop_schemas(off, TWIN_SCHEMA)
-        _hana_exec(off, f"CREATE SCHEMA {TWIN_SCHEMA}")
-        _hana_exec(off, f'CREATE TABLE {TWIN_SCHEMA}."PERSON" (ID INTEGER, ORIGIN NVARCHAR(10))')
-        _hana_exec(off, f'CREATE TABLE {TWIN_SCHEMA}."person" (ID INTEGER, ORIGIN NVARCHAR(10))')
-        for row in ("1, 'UPPER'", "2, 'UPPER'"):
-            _hana_exec(off, f'INSERT INTO {TWIN_SCHEMA}."PERSON" VALUES ({row})')
-        _hana_exec(off, f"INSERT INTO {TWIN_SCHEMA}.\"person\" VALUES (100, 'lower')")
+        _drop_schemas(off, *schemas)
+        for schema in schemas:
+            _hana_exec(off, f"CREATE SCHEMA {schema}")
+        tables = {
+            f'{TWIN_SCHEMA}."PERSON"': ["1, 'UPPER'", "2, 'UPPER'"],
+            f'{TWIN_SCHEMA}."person"': ["100, 'lower'"],
+            f'{TWIN_SCHEMA_LOWER}."PERSON"': ["200, 'lower schema'"],
+        }
+        for table, rows in tables.items():
+            _hana_exec(off, f"CREATE TABLE {table} (ID INTEGER, ORIGIN NVARCHAR(20))")
+            for row in rows:
+                _hana_exec(off, f"INSERT INTO {table} VALUES ({row})")
+        _hana_exec(off, f'CREATE TABLE {TWIN_SCHEMA}."COLS" ("ID" INTEGER, "id" INTEGER)')
+        _hana_exec(off, f'INSERT INTO {TWIN_SCHEMA}."COLS" VALUES (1, 2)')
         _attach(off, on, strict)
-        mismatches = []
-        for name in ["person", '"person"', '"PERSON"', "PERSON"]:
-            sql = f"SELECT ID, ORIGIN FROM h.{TWIN_SCHEMA}.{name} ORDER BY ID NULLS LAST"
+
+        upper = [(1, "UPPER"), (2, "UPPER")]
+        spellings = [
+            (schema, table)
+            for schema in [TWIN_SCHEMA.lower(), f'"{TWIN_SCHEMA.lower()}"', f'"{TWIN_SCHEMA}"', TWIN_SCHEMA]
+            for table in ["person", '"person"', '"PERSON"', "PERSON"]
+        ]
+        for schema, table in spellings:
+            sql = f"SELECT ID, ORIGIN FROM h.{schema}.{table} ORDER BY ID NULLS LAST"
             off_outcome = _outcome(off, sql)
+            before = _stats(strict)
+            strict_outcome = _outcome(strict, sql)
+            strict_delta = _delta(before, _stats(strict))
             before = _stats(on)
             on_outcome = _outcome(on, sql)
             on_delta = _delta(before, _stats(on))
-            strict_outcome = _outcome(strict, sql)
-            print(f"case twin h.{TWIN_SCHEMA}.{name}:")
-            print(f"  off:    {off_outcome}")
-            print(f"  on:     {on_outcome} (stats delta {on_delta})")
-            print(f"  strict: {strict_outcome}")
-            if off_outcome[0] != on_outcome[0] or (off_outcome[0] == "rows" and off_outcome != on_outcome):
-                mismatches.append(name)
-        assert not mismatches, f"on differs from off for {mismatches}"
+            print(f"case twin h.{schema}.{table}: off {off_outcome[2] if off_outcome[0] == 'rows' else off_outcome}, "
+                  f"strict delta {strict_delta}, on delta {on_delta}")
+            assert off_outcome[0] == "rows" and off_outcome[2] == upper, (sql, off_outcome)
+            assert strict_outcome == off_outcome, (sql, strict_outcome)
+            assert strict_delta == {**UNCOUNTED, "pushed": 1}, (sql, strict_delta)
+            assert on_outcome == off_outcome, (sql, on_outcome)
+            assert on_delta == {**UNCOUNTED, "pushed": 1}, (sql, on_delta)
+
+        # Columns "ID" and "id": the DuckDB path cannot bind the table; the rewriter declines it.
+        sql = f"SELECT * FROM h.{TWIN_SCHEMA}.cols"
+        off_outcome = _outcome(off, sql)
+        before = _stats(on)
+        on_outcome = _outcome(on, sql)
+        on_delta = _delta(before, _stats(on))
+        strict_outcome = _outcome(strict, sql)
+        print(f"case twin columns: off {off_outcome}, on {on_outcome} (delta {on_delta}), strict {strict_outcome}")
+        assert off_outcome[0] == "error", off_outcome
+        assert on_outcome == off_outcome
+        assert on_delta == {**UNCOUNTED, "declined": 1}, on_delta
+        assert strict_outcome[0] == "error"
+        assert "HANA table with column names that differ only in case" in strict_outcome[1], strict_outcome
     finally:
-        _close(off, on, strict, schemas=(TWIN_SCHEMA,))
+        _close(off, on, strict, schemas=schemas)

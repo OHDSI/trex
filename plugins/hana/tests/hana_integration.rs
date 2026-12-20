@@ -576,7 +576,7 @@ fn pushdown(sql: &str) -> Result<(String, String, usize), (Option<String>, Strin
 }
 
 /// A three-part DuckDB read of an attached HANA database is rewritten into HANA SQL that HANA runs, with DuckDB's
-/// rows; names that differ only in case are declined.
+/// rows; of names that differ only in case, the first the attached catalog lists is read.
 #[test]
 fn test_pushdown_rewrite_runs_on_hana() {
     common::setup();
@@ -623,10 +623,11 @@ fn test_pushdown_rewrite_runs_on_hana() {
     // DuckDB sorts NULL last in both directions.
     assert_eq!(got, [(3, Some("c".to_string())), (2, Some("b".to_string())), (4, None)]);
 
-    let (declined_alias, reason) =
-        pushdown(&format!("SELECT * FROM {alias}.{lower}.twin")).expect_err("ambiguous by case");
-    assert_eq!(declined_alias.as_deref(), Some(alias.as_str()));
-    assert_eq!(reason, "DuckDB table unknown to HANA");
+    // Case twins: the attached catalog lists "TWIN" before "Twin" and the engine binds every spelling to it.
+    for name in ["twin", "Twin", r#""Twin""#, r#""TWIN""#] {
+        let (_, hana_sql, _) = pushdown(&format!("SELECT * FROM {alias}.{lower}.{name}")).expect("rewritten");
+        assert!(hana_sql.contains(&format!(r#""{schema}"."TWIN""#)), "{name}: {hana_sql}");
+    }
 
     hana_scan::attach_registry::unregister(&alias, generation);
     let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));

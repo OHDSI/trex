@@ -15,6 +15,12 @@
 //! database's connection URL and cached per attach registration (alias and generation) for [`CATALOG_TTL`], as long
 //! as the attached catalog trusts its own column cache. The schemas are those the attached catalog shows: its
 //! `SCHEMAS` option, else every non-system schema the user can read.
+//!
+//! HANA names that differ only in case ("PERSON" and "person") resolve as the engine resolves them for the attached
+//! catalog: the engine keeps the first of such names in the catalog's listing order (`list_schemas_query`,
+//! `list_tables_query`) and binds every spelling, quoted or not, to it. The rewriter reads the same listing queries
+//! and takes the first match too. A table whose columns differ only in case cannot be bound by the engine, so it is
+//! declined.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,7 +33,7 @@ use polyglot_sql::{Dialect, DialectType, Expression, ExpressionWalk};
 use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTable, TranslateError};
 
 use crate::hana_attach_registry::{self, AttachedHana};
-use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
+use crate::hana_catalog::{catalog_engine_type, list_schemas_query, list_tables_query, schema_columns_query, CatalogRow};
 use crate::hana_scan::{safe_hana_connect, HanaLogger};
 use crate::HanaConnection;
 
@@ -70,6 +76,43 @@ fn table_catalogs(sql: &str) -> Result<Vec<String>, &'static str> {
         Ok(catalogs)
     }));
     parsed.unwrap_or(Err("DuckDB parser failed"))
+}
+
+/// What a statement's table names say about the attached HANA databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// No table name can be a table of an attached HANA database: every one has three parts and none is qualified
+    /// with the alias of one (or there is no table name at all).
+    NoHana,
+    /// A table name is qualified with the alias of an attached HANA database (`alias.schema.table` or
+    /// `alias.table`), or the input could not be parsed.
+    Hana,
+    /// No name is qualified with such an alias, but a one- or two-part name could reach one through the session's
+    /// default database or search path, which only the session knows.
+    Unqualified,
+}
+
+/// Classifies every statement of `sql` by its table names. Parses only; reads no catalog.
+pub(crate) fn classify(sql: &str) -> Names {
+    let parsed = sqlrender_core::guarded(AssertUnwindSafe(|| -> Option<Names> {
+        let statements = Dialect::get(DialectType::DuckDB).parse(sql).ok()?;
+        let attached = |part: Option<&str>| part.is_some_and(|name| hana_attach_registry::lookup(name).is_some());
+        let mut unqualified = false;
+        for statement in &statements {
+            for node in statement.dfs() {
+                if let Expression::Table(table) = node {
+                    let catalog = table.catalog.as_ref().map(|c| c.name.as_str());
+                    let schema = table.schema.as_ref().map(|s| s.name.as_str());
+                    if attached(catalog) || (catalog.is_none() && attached(schema)) {
+                        return Some(Names::Hana);
+                    }
+                    unqualified |= catalog.is_none();
+                }
+            }
+        }
+        Some(if unqualified { Names::Unqualified } else { Names::NoHana })
+    }));
+    parsed.ok().flatten().unwrap_or(Names::Hana)
 }
 
 /// What the translator needs from HANA's catalog, before caching.
@@ -120,12 +163,17 @@ fn key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// The one item matching `name`, or `None` when none or several do (HANA names that differ only in case).
-fn unique<'a, T>(items: impl IntoIterator<Item = &'a T>, name: &str, item_name: impl Fn(&T) -> &str) -> Option<&'a T> {
+/// The first item matching `name` in listing order, as the engine binds it: of HANA names that differ only in case,
+/// the engine keeps the first one the attached catalog lists and resolves every spelling to it.
+fn first<'a, T>(items: impl IntoIterator<Item = &'a T>, name: &str, item_name: impl Fn(&T) -> &str) -> Option<&'a T> {
     let wanted = key(name);
-    let mut matches = items.into_iter().filter(|item| key(item_name(item)) == wanted);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
+    items.into_iter().find(|item| key(item_name(item)) == wanted)
+}
+
+/// True when two of `table`'s columns differ only in case: the engine refuses to bind such a table.
+fn has_case_twin_columns(table: &HanaTable) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    table.columns.iter().any(|column| !seen.insert(key(&column.name)))
 }
 
 /// The [`HanaCatalog`] the translator reads at `now`: the cache, filled from `source` on a miss or once an entry is
@@ -177,12 +225,17 @@ impl CachedCatalog<'_> {
 impl HanaCatalog for CachedCatalog<'_> {
     fn schema(&self, name: &str) -> Option<String> {
         let schemas = self.schemas()?;
-        unique(schemas.iter(), name, String::as_str).cloned()
+        first(schemas.iter(), name, String::as_str).cloned()
     }
 
     fn table(&self, schema: &str, name: &str) -> Option<HanaTable> {
         let objects = self.objects(schema)?;
-        unique(objects.iter(), name, |table| table.name.as_str()).filter(|table| !table.columns.is_empty()).cloned()
+        // Not the next match: the engine binds the first one or fails.
+        let table = first(objects.iter(), name, |table| table.name.as_str())?;
+        if has_case_twin_columns(table) {
+            return self.fail("HANA table with column names that differ only in case".to_owned());
+        }
+        Some(table.clone()).filter(|table| !table.columns.is_empty())
     }
 }
 
@@ -222,6 +275,8 @@ impl CatalogSource for HanaSource {
     }
 
     fn objects(&self, schema: &str) -> Result<Vec<HanaTable>, String> {
+        // The attached catalog's listing, whose order decides between case twins.
+        let listed: Vec<String> = self.rows(&list_tables_query(schema), |row| text(row, 0))?.into_iter().flatten().collect();
         // One row per column, or one with NULL columns for an object without column rows.
         let int = |row: &hdbconnect::Row, i: usize| row[i].clone().try_into::<Option<i32>>().ok().flatten();
         let rows = self.rows(&schema_columns_query(schema), |row| {
@@ -234,8 +289,14 @@ impl CatalogSource for HanaSource {
                 scale: int(row, 5),
             })
         })?;
-        Ok(objects_from_rows(rows.into_iter().flatten()))
+        Ok(in_listing_order(objects_from_rows(rows.into_iter().flatten()), &listed))
     }
+}
+
+/// `objects` in the order of `listed`, the attached catalog's listing; objects it does not list are left out.
+fn in_listing_order(objects: Vec<HanaTable>, listed: &[String]) -> Vec<HanaTable> {
+    let mut by_name: HashMap<String, HanaTable> = objects.into_iter().map(|table| (table.name.clone(), table)).collect();
+    listed.iter().filter_map(|name| by_name.remove(name)).collect()
 }
 
 /// Groups catalog rows into tables, columns in position order. An object with a column whose position or type is
@@ -423,6 +484,33 @@ pub unsafe extern "C" fn trex_hana_pushdown_rewrite(sql: *const u8, sql_len: usi
     }
 }
 
+/// Classifies the DuckDB input `sql` (`sql_len` bytes of UTF-8, one or more statements) by its table names, for the
+/// pool to tell which statements are pushdown candidates: 0 when no table name can be a table of an attached HANA
+/// database, 1 when one is qualified with the alias of one (also for input that does not parse or is not UTF-8),
+/// 2 when only the session's default database or search path could make a one- or two-part name one. Never
+/// unwinds; safe to call from many threads at once.
+///
+/// # Safety
+/// `sql` points to `sql_len` readable bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn trex_hana_pushdown_classify(sql: *const u8, sql_len: usize) -> i32 {
+    let names = catch_unwind(AssertUnwindSafe(|| {
+        if sql.is_null() {
+            return Names::Hana;
+        }
+        match std::str::from_utf8(std::slice::from_raw_parts(sql, sql_len)) {
+            Ok(text) => classify(text),
+            Err(_) => Names::Hana,
+        }
+    }))
+    .unwrap_or(Names::Hana);
+    match names {
+        Names::NoHana => 0,
+        Names::Hana => 1,
+        Names::Unqualified => 2,
+    }
+}
+
 /// Frees the buffers of a [`TrexHanaPushdown`] filled by [`trex_hana_pushdown_rewrite`] and resets it, so freeing
 /// twice is harmless. Null is ignored.
 ///
@@ -573,23 +661,113 @@ mod tests {
         }
     }
 
+    /// The HANA table a rewrite reads (`"S"."T"`).
+    fn rewritten_sql(outcome: Rewrite) -> String {
+        match outcome {
+            Rewrite::Rewritten { sql, .. } => sql,
+            other => panic!("not rewritten: {other:?}"),
+        }
+    }
+
     #[test]
-    fn ambiguous_case_declines() {
-        register("rw_case", "hdbsql://u:p@h:30015/HDB", None, None);
-        let mut source = FakeSource::cdm();
-        let upper = source.objects["CDM"][0].clone();
+    fn case_twins_resolve_to_the_first_listed() {
+        let upper = FakeSource::cdm().objects["CDM"][0].clone();
         let lower = HanaTable { name: "person".to_owned(), ..upper.clone() };
-        source.objects.insert("CDM".to_owned(), vec![upper, lower]);
-        let outcome = rewrite_fake("SELECT person_id FROM rw_case.cdm.person", source);
-        assert_eq!(reason(&outcome), "DuckDB table unknown to HANA");
-        assert!(matches!(outcome, Rewrite::Declined { alias: Some(ref a), .. } if a == "rw_case"));
+        for (alias, listed, expected) in [
+            ("rw_case_upper", vec![upper.clone(), lower.clone()], r#""CDM"."PERSON""#),
+            ("rw_case_lower", vec![lower.clone(), upper.clone()], r#""CDM"."person""#),
+        ] {
+            register(alias, "hdbsql://u:p@h:30015/HDB", None, None);
+            // Every spelling, quoted or not, reads the same table, as in the engine.
+            for name in ["person", "PERSON", r#""person""#, r#""PERSON""#, r#""Person""#] {
+                let mut source = FakeSource::cdm();
+                source.objects.insert("CDM".to_owned(), listed.clone());
+                let sql = rewritten_sql(rewrite_fake(&format!("SELECT person_id FROM {alias}.cdm.{name}"), source));
+                assert!(sql.contains(expected), "{alias} {name}: {sql}");
+            }
+        }
 
         // Schemas too.
         register("rw_case_schema", "hdbsql://u:p@h:30015/HDB", None, None);
         let mut source = FakeSource::cdm();
-        source.schemas.push("cdm".to_owned());
-        let outcome = rewrite_fake("SELECT person_id FROM rw_case_schema.cdm.person", source);
-        assert_eq!(reason(&outcome), "DuckDB table in a schema unknown to HANA");
+        source.schemas = vec!["cdm".to_owned(), "CDM".to_owned()];
+        source.objects.insert("cdm".to_owned(), vec![HanaTable { name: "PERSON".to_owned(), ..upper.clone() }]);
+        let sql = rewritten_sql(rewrite_fake("SELECT person_id FROM rw_case_schema.CDM.person", source));
+        assert!(sql.contains(r#""cdm"."PERSON""#), "{sql}");
+    }
+
+    #[test]
+    fn first_listed_twin_that_cannot_be_read_declines() {
+        // The engine binds the first twin or fails; the rewriter does not fall through to the next one.
+        register("rw_case_empty", "hdbsql://u:p@h:30015/HDB", None, None);
+        let upper = FakeSource::cdm().objects["CDM"][0].clone();
+        let mut source = FakeSource::cdm();
+        source.objects.insert(
+            "CDM".to_owned(),
+            vec![HanaTable { name: "PERSON".to_owned(), columns: vec![] }, HanaTable { name: "person".to_owned(), ..upper }],
+        );
+        let outcome = rewrite_fake("SELECT person_id FROM rw_case_empty.cdm.person", source);
+        assert_eq!(reason(&outcome), "DuckDB table unknown to HANA");
+    }
+
+    #[test]
+    fn case_twin_columns_decline() {
+        register("rw_case_columns", "hdbsql://u:p@h:30015/HDB", None, None);
+        let mut source = FakeSource::cdm();
+        let twins = HanaTable {
+            name: "PERSON".to_owned(),
+            columns: vec![column("PERSON_ID", "INTEGER"), column("person_id", "INTEGER")],
+        };
+        source.objects.insert("CDM".to_owned(), vec![twins]);
+        let outcome = rewrite_fake("SELECT * FROM rw_case_columns.cdm.person", source);
+        assert_eq!(
+            outcome,
+            declined(Some("rw_case_columns"), "HANA table with column names that differ only in case")
+        );
+    }
+
+    #[test]
+    fn in_listing_order_follows_the_listing() {
+        let table = |name: &str| HanaTable { name: name.to_owned(), columns: vec![column("ID", "INTEGER")] };
+        let ordered = in_listing_order(
+            vec![table("person"), table("PERSON"), table("UNLISTED")],
+            &["PERSON".to_owned(), "person".to_owned(), "GONE".to_owned()],
+        );
+        assert_eq!(ordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["PERSON", "person"]);
+    }
+
+    #[test]
+    fn classify_by_table_names() {
+        register("cl_hana", "hdbsql://u:p@h:30015/HDB", None, None);
+        for (sql, expected) in [
+            ("SELECT 1", Names::NoHana),
+            ("SELECT trex_hana_evict_session('42')", Names::NoHana),
+            ("SELECT * FROM range(3)", Names::NoHana),
+            ("SELECT * FROM memory.main.t", Names::NoHana),
+            ("SELECT * FROM cl_hana.cdm.person", Names::Hana),
+            ("SELECT * FROM CL_HANA.cdm.person", Names::Hana),
+            ("SELECT * FROM cl_hana.person", Names::Hana),
+            ("SELECT * FROM memory.main.t JOIN cl_hana.cdm.person p ON true", Names::Hana),
+            ("SELECT * FROM memory.main.t WHERE id IN (SELECT person_id FROM cl_hana.cdm.person)", Names::Hana),
+            ("SELECT 1; SELECT * FROM cl_hana.cdm.person", Names::Hana),
+            ("SELECT * FROM t", Names::Unqualified),
+            ("SELECT * FROM main.t", Names::Unqualified),
+            ("WITH x AS (SELECT 1) SELECT * FROM x", Names::Unqualified),
+            ("FROM local_t", Names::Unqualified),
+            ("FROM cl_hana.cdm.person", Names::Hana),
+            ("SELECT * FROM (", Names::Hana),
+        ] {
+            assert_eq!(classify(sql), expected, "{sql}");
+        }
+        let sql = "SELECT 1";
+        assert_eq!(unsafe { trex_hana_pushdown_classify(sql.as_ptr(), sql.len()) }, 0);
+        let sql = "SELECT * FROM cl_hana.cdm.person";
+        assert_eq!(unsafe { trex_hana_pushdown_classify(sql.as_ptr(), sql.len()) }, 1);
+        let sql = "SELECT * FROM t";
+        assert_eq!(unsafe { trex_hana_pushdown_classify(sql.as_ptr(), sql.len()) }, 2);
+        let bad = [0xffu8, 0xfe];
+        assert_eq!(unsafe { trex_hana_pushdown_classify(bad.as_ptr(), bad.len()) }, 1);
+        assert_eq!(unsafe { trex_hana_pushdown_classify(std::ptr::null(), 0) }, 1);
     }
 
     #[test]

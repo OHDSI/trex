@@ -340,6 +340,17 @@ pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
     }
 }
 
+/// The query listing the tables and views of `schema`, in the order the catalog reports them. The engine keeps the
+/// first of names that differ only in case and binds every spelling of the name to it, so this order decides which
+/// of HANA's case twins a DuckDB name reads; the pushdown rewriter resolves names with the same query.
+pub(crate) fn list_tables_query(schema: &str) -> String {
+    let schema = quote_literal(schema);
+    format!(
+        "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
+         UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
+    )
+}
+
 /// Runs a one-column query and reports every non-NULL string it returns.
 fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
     let connection = safe_hana_connect(url.to_owned()).map_err(neo_error)?;
@@ -416,15 +427,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
     }
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
-        let schema = quote_literal(schema);
-        list_names(
-            &catalog.url,
-            &format!(
-                "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
-                 UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
-            ),
-            names,
-        )
+        list_names(&catalog.url, &list_tables_query(schema), names)
     }
 
     fn bind_table(

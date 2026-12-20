@@ -25,7 +25,7 @@ pub use hana_scan::{
 };
 pub use hana_execute::{execute_hana_statement, HanaExecuteScalar};
 pub use hana_session_pool::HanaEvictSessionScalar;
-pub use hana_rewrite::{trex_hana_pushdown_free, trex_hana_pushdown_rewrite, TrexHanaPushdown};
+pub use hana_rewrite::{trex_hana_pushdown_classify, trex_hana_pushdown_free, trex_hana_pushdown_rewrite, TrexHanaPushdown};
 pub use hana_materialize::{run_materialize, HanaMaterializeCohortScalar};
 pub use hana_write::{delete_rows, HanaInsert};
 pub use hdbconnect::Connection as HanaConnection;

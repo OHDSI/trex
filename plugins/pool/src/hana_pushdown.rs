@@ -13,6 +13,11 @@
 //! connection, so the result has DuckDB's own output schema. Anything the pool
 //! cannot verify declines, and a declined statement runs as before.
 //!
+//! Only a statement that names a table of an attached HANA catalog is a
+//! candidate (`trex_hana_pushdown_classify`, and for one- or two-part names the
+//! session's default database and search path). Any other statement runs
+//! unchanged and uncounted in every mode, `strict` included.
+//!
 //! Modes: `off` (default) never calls the rewriter. `on` runs the original
 //! statement when the rewriter declines or the pushed statement fails. `strict`
 //! (tests only) returns the decline or the error instead.
@@ -122,6 +127,21 @@ impl TrexHanaPushdown {
 
 pub(crate) type RewriteFn = unsafe extern "C" fn(*const u8, usize, *mut TrexHanaPushdown) -> i32;
 pub(crate) type FreeFn = unsafe extern "C" fn(*mut TrexHanaPushdown);
+/// `trex_hana_pushdown_classify`: 0 names no HANA table, 1 names one (or
+/// cannot tell), 2 has one- or two-part names only.
+pub(crate) type ClassifyFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+
+/// What a statement's table names say about the attached HANA catalogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// No table name can be a HANA table.
+    NoHana,
+    /// A name is qualified with an attached HANA alias, or it cannot be told.
+    Hana,
+    /// Only one- or two-part names, which the session's default database or
+    /// search path may resolve to a HANA catalog.
+    Unqualified,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rewrite {
@@ -141,6 +161,7 @@ pub(crate) enum Offer {
 pub(crate) struct Rewriter {
     rewrite: RewriteFn,
     free: FreeFn,
+    classify: ClassifyFn,
 }
 
 unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
@@ -156,8 +177,17 @@ unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
 }
 
 impl Rewriter {
-    pub(crate) fn new(rewrite: RewriteFn, free: FreeFn) -> Self {
-        Rewriter { rewrite, free }
+    pub(crate) fn new(rewrite: RewriteFn, free: FreeFn, classify: ClassifyFn) -> Self {
+        Rewriter { rewrite, free, classify }
+    }
+
+    pub(crate) fn classify(&self, sql: &str) -> Names {
+        // SAFETY: the ABI contract above; `sql` outlives the call.
+        match unsafe { (self.classify)(sql.as_ptr(), sql.len()) } {
+            0 => Names::NoHana,
+            2 => Names::Unqualified,
+            _ => Names::Hana,
+        }
     }
 
     pub(crate) fn offer(&self, sql: &str) -> Offer {
@@ -219,15 +249,18 @@ pub(crate) fn rewriter() -> Option<Rewriter> {
 unsafe fn discover_rewriter() -> Option<Rewriter> {
     const REWRITE: &[u8] = b"trex_hana_pushdown_rewrite\0";
     const FREE: &[u8] = b"trex_hana_pushdown_free\0";
+    const CLASSIFY: &[u8] = b"trex_hana_pushdown_classify\0";
     let lookup = |handle: *mut libc::c_void| -> Option<Rewriter> {
         let rewrite = libc::dlsym(handle, REWRITE.as_ptr() as *const _);
         let free = libc::dlsym(handle, FREE.as_ptr() as *const _);
-        if rewrite.is_null() || free.is_null() {
+        let classify = libc::dlsym(handle, CLASSIFY.as_ptr() as *const _);
+        if rewrite.is_null() || free.is_null() || classify.is_null() {
             return None;
         }
         Some(Rewriter::new(
             std::mem::transmute::<*mut libc::c_void, RewriteFn>(rewrite),
             std::mem::transmute::<*mut libc::c_void, FreeFn>(free),
+            std::mem::transmute::<*mut libc::c_void, ClassifyFn>(classify),
         ))
     };
     if let Some(r) = lookup(libc::RTLD_DEFAULT) {
@@ -449,6 +482,9 @@ pub(crate) trait Session {
     fn run(&self, sql: &str, params: &[String]) -> Result<Self::Output, String>;
     fn describe(&self, sql: &str) -> Result<Vec<DescribedColumn>, String>;
     fn alias_attached(&self, alias: &str) -> Result<bool, String>;
+    /// Whether a HANA catalog is attached, and whether the session's default
+    /// database or search path names one.
+    fn hana_attached(&self) -> Result<HanaAttached, String>;
     fn temp_relations(&self) -> Result<Vec<String>, String>;
     /// Number of statements DuckDB's parser finds in `sql`.
     fn statement_count(&self, sql: &str) -> Result<usize, String>;
@@ -482,6 +518,49 @@ fn decline<S: Session>(
     session.run(sql, params)
 }
 
+/// What [`Session::hana_attached`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HanaAttached {
+    /// At least one HANA catalog is attached.
+    pub any: bool,
+    /// The default database, or a search path entry, is a HANA catalog.
+    pub by_default: bool,
+}
+
+/// True when `sql` may read a table of an attached HANA catalog, so it is a
+/// pushdown candidate. A failed check counts as may.
+fn names_hana<S: Session>(rewriter: Option<Rewriter>, session: &S, sql: &str) -> bool {
+    let names = match rewriter {
+        Some(rewriter) => rewriter.classify(sql),
+        // Without the rewriter nothing can be classified; only "is any HANA
+        // catalog attached" remains.
+        None => return session.hana_attached().map_or(true, |attached| attached.any),
+    };
+    match names {
+        Names::NoHana => false,
+        Names::Hana => true,
+        Names::Unqualified => session.hana_attached().map_or(true, |attached| attached.by_default),
+    }
+}
+
+/// The catalog part of each `search_path` entry (`"h".cdm`, `h`, `cdm`):
+/// the first dotted part, unquoted. A one-part entry may be a catalog or a
+/// schema, so it is returned too.
+pub(crate) fn search_path_catalogs(search_path: &str) -> Vec<String> {
+    search_path
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let first = match entry.strip_prefix('"') {
+                Some(rest) => rest.split('"').next().unwrap_or(""),
+                None => entry.split('.').next().unwrap_or(""),
+            };
+            first.trim().to_string()
+        })
+        .collect()
+}
+
 /// Run `sql` on `session`, pushed down to HANA when `mode` and `rewriter`
 /// allow it and every check passes.
 pub(crate) fn execute<S: Session>(
@@ -493,7 +572,7 @@ pub(crate) fn execute<S: Session>(
     sql: &str,
     params: &[String],
 ) -> Result<S::Output, String> {
-    if mode == Mode::Off || !is_candidate(sql) {
+    if mode == Mode::Off || !is_candidate(sql) || !names_hana(rewriter, session, sql) {
         return session.run(sql, params);
     }
     let hash = statement_hash(sql);
@@ -600,6 +679,29 @@ where
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query(duckdb::params![alias]).map_err(|e| e.to_string())?;
         Ok(rows.next().map_err(|e| e.to_string())?.is_some())
+    }
+
+    fn hana_attached(&self) -> Result<HanaAttached, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT database_name, current_database(), current_setting('search_path') \
+                 FROM duckdb_databases() WHERE type = 'hana'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(duckdb::params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let by_default = rows.iter().any(|(name, current, search_path)| {
+            let same = |other: &str| other.eq_ignore_ascii_case(name);
+            current.as_deref().is_some_and(same)
+                || search_path_catalogs(search_path.as_deref().unwrap_or("")).iter().any(|c| same(c))
+        });
+        Ok(HanaAttached { any: !rows.is_empty(), by_default })
     }
 
     fn temp_relations(&self) -> Result<Vec<String>, String> {
@@ -760,6 +862,18 @@ mod tests {
         static REWRITE_CALLS: Cell<usize> = const { Cell::new(0) };
         static FREE_CALLS: Cell<usize> = const { Cell::new(0) };
         static NEXT: RefCell<Option<(i32, String, String, usize, String)>> = const { RefCell::new(None) };
+        static CLASS: Cell<i32> = const { Cell::new(1) };
+        static CLASSIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn fake_classify(_sql: *const u8, _len: usize) -> i32 {
+        CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+        CLASS.with(|c| c.get())
+    }
+
+    /// The next statements classify as `class` (0 no HANA, 1 HANA, 2 unqualified).
+    fn classify_as(class: i32) {
+        CLASS.with(|c| c.set(class));
     }
 
     fn leak(s: &str) -> (*mut u8, usize) {
@@ -799,7 +913,9 @@ mod tests {
         NEXT.with(|n| *n.borrow_mut() = Some((rc, alias.into(), hana_sql.into(), columns, reason.into())));
         REWRITE_CALLS.with(|c| c.set(0));
         FREE_CALLS.with(|c| c.set(0));
-        Rewriter::new(fake_rewrite, fake_free)
+        CLASSIFY_CALLS.with(|c| c.set(0));
+        classify_as(1);
+        Rewriter::new(fake_rewrite, fake_free, fake_classify)
     }
 
     fn rewrite_calls() -> usize {
@@ -818,6 +934,7 @@ mod tests {
         statements: usize,
         in_transaction: bool,
         described_called: Cell<bool>,
+        hana: Result<HanaAttached, String>,
     }
 
     impl Fake {
@@ -835,6 +952,7 @@ mod tests {
                 statements: 1,
                 in_transaction: false,
                 described_called: Cell::new(false),
+                hana: Ok(HanaAttached { any: true, by_default: false }),
             }
         }
         fn ran(&self) -> Vec<String> {
@@ -863,6 +981,9 @@ mod tests {
         }
         fn alias_attached(&self, _alias: &str) -> Result<bool, String> {
             Ok(self.attached)
+        }
+        fn hana_attached(&self) -> Result<HanaAttached, String> {
+            self.hana.clone()
         }
         fn temp_relations(&self) -> Result<Vec<String>, String> {
             Ok(self.temps.clone())
@@ -953,6 +1074,67 @@ mod tests {
         );
         assert!(s.ran().is_empty());
         assert_eq!(stats.declined.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn statements_naming_no_hana_table_pass_uncounted() {
+        // Ruling T: not a candidate in any mode, strict included, and not counted.
+        for mode in [Mode::On, Mode::Strict] {
+            let stats = Stats::new();
+            let params = vec!["1".to_string()];
+            for (class, hana, params) in [
+                // `SELECT 1`, `SELECT trex_hana_evict_session('…')`, `memory.main.t`, with or without parameters.
+                (0, Ok(HanaAttached { any: true, by_default: true }), &[][..]),
+                (0, Ok(HanaAttached { any: true, by_default: true }), &params[..]),
+                // One- or two-part names while neither the default database nor the search path is HANA.
+                (2, Ok(HanaAttached { any: true, by_default: false }), &[][..]),
+            ] {
+                let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 1, "");
+                classify_as(class);
+                let s = Fake { hana, statements: 2, in_transaction: true, ..Fake::new() };
+                assert_eq!(execute(mode, Some(rw), &stats, &s, 1, SQL, params), Ok(SQL.to_string()));
+                assert_eq!(s.ran(), vec![SQL.to_string()]);
+                assert_eq!(rewrite_calls(), 0);
+                assert!(!s.described_called.get());
+            }
+            // No rewriter and no HANA catalog attached.
+            let s = Fake { hana: Ok(HanaAttached { any: false, by_default: false }), ..Fake::new() };
+            assert_eq!(execute(mode, None, &stats, &s, 1, SQL, &[]), Ok(SQL.to_string()));
+            for counter in [&stats.pushed, &stats.declined, &stats.fell_back, &stats.failed] {
+                assert_eq!(counter.load(Ordering::Relaxed), 0, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn statements_that_may_name_a_hana_table_are_candidates() {
+        // Unqualified names under a HANA default database or search path, or a failed check.
+        for hana in [Ok(HanaAttached { any: true, by_default: true }), Err("catalog query failed".to_string())] {
+            let stats = Stats::new();
+            let rw = prime(0, "", "", 0, "DuckDB table unknown to HANA");
+            classify_as(2);
+            let s = Fake { hana, ..Fake::new() };
+            assert_eq!(
+                execute(Mode::Strict, Some(rw), &stats, &s, 1, SQL, &[]),
+                Err("HANA pushdown declined: DuckDB table unknown to HANA".to_string())
+            );
+            assert_eq!(rewrite_calls(), 1);
+            assert_eq!(stats.declined.load(Ordering::Relaxed), 1);
+        }
+        // A name qualified with a HANA alias does not need the session check.
+        let stats = Stats::new();
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+        let s = Fake { hana: Err("never asked".to_string()), ..Fake::new() };
+        assert!(execute(Mode::Strict, Some(rw), &stats, &s, 1, SQL, &[]).is_ok());
+        assert_eq!(CLASSIFY_CALLS.with(|c| c.get()), 1);
+        assert_eq!(stats.pushed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn search_path_entries_name_their_catalog() {
+        assert_eq!(search_path_catalogs(""), Vec::<String>::new());
+        assert_eq!(search_path_catalogs("h.cdm, main"), vec!["h", "main"]);
+        assert_eq!(search_path_catalogs("\"My.Db\".\"cdm\",x"), vec!["My.Db", "x"]);
     }
 
     #[test]
