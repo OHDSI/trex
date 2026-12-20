@@ -571,14 +571,20 @@ def test_join_aggregate_wall_time(node_factory, monkeypatch):
 
 
 def test_row_cap_fails_alike(node_factory, monkeypatch):
-    """With HANA_MAX_ROWS below a result's size, off and strict both fail with the row cap error."""
+    """With HANA_MAX_ROWS below a result's size, off, strict and on all fail with the row cap error.
+
+    The pushed scan stops mid-result (after the cap's rows): the pool's query_arrow executes the statement to
+    completion before any batch is read (duckdb_execute_prepared), so the error surfaces instead of a prefix of the
+    rows.
+    """
     # The nodes are processes of their own that read HANA_MAX_ROWS per scan: only this test's nodes see the cap.
     monkeypatch.setenv("HANA_MAX_ROWS", "3")
     off = _node(node_factory, monkeypatch, "off")
     strict = _node(node_factory, monkeypatch, "strict")
+    on = _node(node_factory, monkeypatch, "on")
     try:
         _seed(off)
-        _attach(off, strict)
+        _attach(off, strict, on)
         capped = f"SELECT id, i FROM h.{SCHEMA}.nums ORDER BY id NULLS LAST"
         off_failure = _failure(off, capped)
         before = _stats(strict)
@@ -591,9 +597,17 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
         assert strict_failure == off_failure
         # The pushed statement ran on HANA and stopped at the cap; strict returns that error.
         assert delta == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 1}, delta
+        # Under on the pushed statement fails the same way, never returns a prefix, and the DuckDB fallback fails too.
+        before = _stats(on)
+        on_failure = _failure(on, capped)
+        on_delta = _delta(before, _stats(on))
+        print(f"row cap 3: on {on_failure}, delta {on_delta}")
+        assert on_failure == off_failure
+        assert on_delta == {"pushed": 0, "declined": 0, "fell_back": 1, "failed": 0}, on_delta
         # Under the cap both return the rows.
         small = f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = 7 ORDER BY id NULLS LAST"
         assert _query(strict, small) == _query(off, small)
+        assert _query(on, small) == _query(off, small)
         # Accepted difference, not asserted: HANA_MAX_ROWS caps the rows transferred from HANA; it is not query
         # semantics. An aggregate over more rows than the cap fails on the DuckDB path (which streams every row
         # into the engine) but succeeds pushed down (HANA returns one row).
@@ -601,7 +615,7 @@ def test_row_cap_fails_alike(node_factory, monkeypatch):
         print(f"row cap 3, aggregate over 6 rows (accepted difference): off {_outcome(off, aggregate)}")
         print(f"row cap 3, aggregate over 6 rows (accepted difference): strict {_outcome(strict, aggregate)}")
     finally:
-        _close(off, strict)
+        _close(off, strict, on)
 
 
 def test_case_twin_objects(node_factory, monkeypatch):
