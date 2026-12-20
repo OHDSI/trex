@@ -35,7 +35,7 @@ use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTabl
 
 use crate::hana_attach_registry::{self, AttachedHana};
 use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
-use crate::hana_engine_listing::{self, BoundColumns};
+use crate::hana_engine_listing::{self, BoundColumns, Spelling};
 use crate::hana_scan::{safe_hana_connect, HanaLogger};
 use crate::HanaConnection;
 
@@ -223,8 +223,10 @@ impl CachedCatalog<'_> {
 impl HanaCatalog for CachedCatalog<'_> {
     fn schema(&self, name: &str) -> Option<String> {
         let schemas = self.schemas()?;
-        let Some(bound) = hana_engine_listing::schema(self.alias, self.generation, name) else {
-            return self.fail("schema not listed by the engine".to_owned());
+        let bound = match hana_engine_listing::schema(self.alias, self.generation, name) {
+            Some(Spelling::Bound(bound)) => bound,
+            Some(Spelling::Ambiguous) => return self.fail("schema name the engine may bind to either of two case twins".to_owned()),
+            None => return self.fail("schema not listed by the engine".to_owned()),
         };
         // The engine's spelling, if HANA still has it.
         schemas.iter().find(|schema| **schema == bound).cloned()
@@ -232,8 +234,10 @@ impl HanaCatalog for CachedCatalog<'_> {
 
     fn table(&self, schema: &str, name: &str) -> Option<HanaTable> {
         let objects = self.objects(schema)?;
-        let Some(bound) = hana_engine_listing::table(self.alias, self.generation, schema, name) else {
-            return self.fail("table not listed by the engine".to_owned());
+        let bound = match hana_engine_listing::table(self.alias, self.generation, schema, name) {
+            Some(Spelling::Bound(bound)) => bound,
+            Some(Spelling::Ambiguous) => return self.fail("table name the engine may bind to either of two case twins".to_owned()),
+            None => return self.fail("table not listed by the engine".to_owned()),
         };
         // Exactly the object the engine binds, never a case twin of it.
         let table = objects.iter().find(|table| table.name == bound)?;
@@ -747,6 +751,25 @@ mod tests {
         let later = Instant::now() + CATALOG_TTL * 2;
         let outcome = rewrite_with("SELECT person_id FROM rw_case_late.cdm.person", &sources(twin_source(&["PERSON"])), later);
         assert_eq!(reason(&outcome), "DuckDB table unknown to HANA");
+    }
+
+    #[test]
+    fn names_listed_with_two_spellings_decline() {
+        register("rw_race", "hdbsql://u:p@h:30015/HDB", None, None);
+        let generation = hana_attach_registry::lookup("rw_race").unwrap().generation;
+        let source = twin_source(&["PERSON", "person"]);
+        engine_lists("rw_race", &twin_source(&["person"]));
+        // A second listing, around the creation of "PERSON", reports another first spelling for the name.
+        hana_engine_listing::record_tables("rw_race", generation, "CDM", &["PERSON".to_owned(), "person".to_owned()]);
+        let outcome = rewrite_with("SELECT person_id FROM rw_race.cdm.person", &sources(source), Instant::now());
+        assert_eq!(reason(&outcome), "table name the engine may bind to either of two case twins");
+
+        register("rw_race_schema", "hdbsql://u:p@h:30015/HDB", None, None);
+        let generation = hana_attach_registry::lookup("rw_race_schema").unwrap().generation;
+        engine_lists("rw_race_schema", &FakeSource::cdm());
+        hana_engine_listing::record_schemas("rw_race_schema", generation, &["cdm".to_owned(), "CDM".to_owned()]);
+        let outcome = rewrite_with("SELECT person_id FROM rw_race_schema.cdm.person", &sources(FakeSource::cdm()), Instant::now());
+        assert_eq!(reason(&outcome), "schema name the engine may bind to either of two case twins");
     }
 
     #[test]

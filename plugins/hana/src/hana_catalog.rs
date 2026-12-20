@@ -394,11 +394,15 @@ pub(crate) fn list_and_bind_like_the_engine(
         Ok(names)
     };
     listing::record_schemas(alias, generation, &names(&list_schemas_query(None))?);
-    let schema = listing::schema(alias, generation, schema).ok_or("schema not listed")?;
+    let Some(listing::Spelling::Bound(schema)) = listing::schema(alias, generation, schema) else {
+        return Err("schema not listed, or ambiguous".to_owned());
+    };
     listing::record_tables(alias, generation, &schema, &names(&list_tables_query(&schema))?);
     let columns = load_schema_columns(&connection, &schema)?;
     for table in tables {
-        let table = listing::table(alias, generation, &schema, table).ok_or("table not listed")?;
+        let Some(listing::Spelling::Bound(table)) = listing::table(alias, generation, &schema, table) else {
+            return Err("table not listed, or ambiguous".to_owned());
+        };
         let declared = columns.get(&table).cloned().flatten().unwrap_or_default();
         listing::record_columns(alias, generation, &schema, &table, declared.into_iter().map(|(name, _)| name).collect());
     }
