@@ -70,8 +70,19 @@ An eve-layout agent directory (`instructions.md`, `agent.ts`, `tools/*.ts`,
   header.
 - `POST /eve/v1/session/:id` — send a follow-up turn (`message`) and/or answer
   a pending human-input request (`inputResponses`).
+- trex addition on both routes above, when the body carries a `message`: the
+  response says what that message did — `turnId` when it started a turn (the
+  id every event of that turn carries as `data.turnId`), or `queued: true` and
+  `runningTurnId` when a turn was already running and the message waits in its
+  follow-up queue. Neither field means the message was not started at all. A
+  client attaching the stream from a cursor uses `turnId` to skip an earlier
+  turn's replayed `message.completed`/`turn.completed` instead of taking it for
+  its own reply.
 - `GET /eve/v1/session/:id/stream` — NDJSON (one JSON object per line) event
-  stream, replayable from `?startIndex=<n>`.
+  stream, replayable from `?startIndex=<n>`. trex addition on v26:
+  `?turnId=<id>` makes the cross-worker fallback wait for that turn rather
+  than whichever turn is latest at attach time, and its `session.waiting` /
+  `session.failed` carry that `turnId`.
 - `POST /eve/v1/session/:id/cancel` — trex addition: interrupt the running
   turn (owner-only; `{cancelled: false}` when nothing runs). The turn ends as
   `turn.failed` with `cancelled: true` (stored as `failed` + error

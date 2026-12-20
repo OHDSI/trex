@@ -15,7 +15,7 @@
 // `app` mid-task is ignored (one task = one thread = one app).
 import { defineTool } from "eve/tools";
 import { apiBase, assertCoderProvider, mintToken, runCodeTurn as runLegacyTurn, type CodeTurnArgs } from "../lib/code-stream.ts";
-import { runCodeTurn as runEveTurn, type PendingApproval, type TokioClient, type TurnEnd } from "../lib/code-session.ts";
+import { codeProgressOf, runCodeTurn as runEveTurn, type PendingApproval, type TokioClient, type TurnEnd } from "../lib/code-session.ts";
 import { tokioClientFromGlobal } from "../lib/tokio.ts";
 import { chooseCoderTransport } from "../lib/code-route.ts";
 import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
@@ -50,6 +50,9 @@ export interface CodeTurnOutcome {
   // The coder's stored session was gone and the turn ran on a fresh one (see
   // code-session.ts's 404 branch) — the thread's earlier context is lost.
   restarted?: boolean;
+  // The coder turn the eve read followed (code-session.ts's TurnResult.turnId);
+  // stored with nextCursor so resolveCoderApproval's re-attach filters by it.
+  turnId?: string;
   // Set only by routeCodeTurn's real branches (absent from existing test
   // stubs by design). Eve turns need mirroring into devx.chats/devx.messages
   // for UI visibility (chat-mirror.ts); the legacy transport already writes
@@ -165,8 +168,31 @@ export async function routeCodeTurn(
     pending: result.pending,
     restarted: result.restarted,
     autoReviews: result.autoReviews,
+    ...(result.turnId ? { turnId: result.turnId } : {}),
     transport: "eve",
   };
+}
+
+// A failed eve turn still read part of the coder's stream (code-session.ts's
+// codeProgressOf). Keeping the old cursor would make the next hand-off replay
+// all of it, the failed turn's end included. Best effort and silent: the
+// caller rethrows the original error, so the channel sees exactly the same
+// failure as before, and a failed write here must not replace it.
+export async function storeFailedTurnProgress(
+  sql: QueryFn,
+  sessionId: string,
+  appId: string | null,
+  e: unknown,
+): Promise<void> {
+  const progress = codeProgressOf(e);
+  if (!progress) return;
+  await upsertOrchestration(sql, {
+    sessionId,
+    codeSessionId: progress.codeSessionId,
+    eventCursor: progress.nextCursor,
+    appId,
+    codeTurnId: progress.turnId ?? null,
+  }).catch((err) => console.error(`claw: could not store the coder cursor after a failed turn (session ${sessionId}):`, err));
 }
 
 export async function askCore(
@@ -225,7 +251,13 @@ export async function askCore(
     ...(auto ? { autoReviewSince: reviewSince } : {}),
     senderMessages: await recentTeamMessages(sql, ctx.sessionId),
   };
-  const outcome = runTurn ? await runTurn(turnArgs) : await routeCodeTurn(turnArgs, prior?.eventCursor ?? 0);
+  let outcome: CodeTurnOutcome;
+  try {
+    outcome = runTurn ? await runTurn(turnArgs) : await routeCodeTurn(turnArgs, prior?.eventCursor ?? 0);
+  } catch (e) {
+    await storeFailedTurnProgress(sql, ctx.sessionId, appId, e);
+    throw e;
+  }
   // The cursor is what a re-attach resumes from after a parked approval, so it
   // must be stored on EVERY turn. The legacy /stream path reports none (each
   // turn streams to completion there) and keeps writing 0.
@@ -234,6 +266,7 @@ export async function askCore(
     codeSessionId: outcome.chatId,
     eventCursor: outcome.nextCursor ?? 0,
     appId,
+    codeTurnId: outcome.turnId ?? null,
   });
   // A restart is invisible from the channel otherwise: the coder simply stops
   // remembering the thread, which reads as a bug. Same posting mechanism as the

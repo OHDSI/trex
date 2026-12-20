@@ -42,6 +42,11 @@ export interface Orchestration {
   // been told about (V7__auto_review_cursor.sql). Optional like devxChatId —
   // setAutoReviewSince is the only writer.
   autoReviewSince?: string | null;
+  // The coder turn the last hand-off waited on (V8__coder_turn_id.sql), so a
+  // re-attach after an approval filters the stream to that turn (see
+  // code-session.ts's StreamArgs.turnId). Written by upsertOrchestration with
+  // every cursor; null when the server reported none.
+  codeTurnId?: string | null;
 }
 
 interface Row {
@@ -52,11 +57,12 @@ interface Row {
   devx_chat_id?: string | null;
   decisions?: Decision[] | null;
   auto_review_since?: string | Date | null;
+  code_turn_id?: string | null;
 }
 
 export async function readOrchestration(sql: QueryFn, sessionId: string): Promise<Orchestration | null> {
   const { rows } = await sql(
-    `SELECT session_id, code_session_id, event_cursor, app_id, decisions, devx_chat_id, auto_review_since
+    `SELECT session_id, code_session_id, event_cursor, app_id, decisions, devx_chat_id, auto_review_since, code_turn_id
        FROM claw.orchestrations WHERE session_id = $1`,
     [sessionId],
   );
@@ -69,20 +75,26 @@ export async function readOrchestration(sql: QueryFn, sessionId: string): Promis
     appId: r.app_id ?? null,
     devxChatId: r.devx_chat_id ?? null,
     autoReviewSince: r.auto_review_since ? new Date(r.auto_review_since).toISOString() : null,
+    codeTurnId: r.code_turn_id ?? null,
     decisions: Array.isArray(r.decisions) ? r.decisions : [],
   };
 }
 
 export async function upsertOrchestration(sql: QueryFn, o: Orchestration): Promise<void> {
   await sql(
-    `INSERT INTO claw.orchestrations (session_id, code_session_id, event_cursor, app_id, updated_at)
-       VALUES ($1, $2, $3, $4, now())
+    // code_turn_id travels with the cursor: both describe where the thread's
+    // read of the coder stands, so a write that moves one must set the other
+    // (null included — a turn with no reported id must not leave an older
+    // turn's id behind for the next re-attach to filter on).
+    `INSERT INTO claw.orchestrations (session_id, code_session_id, event_cursor, app_id, code_turn_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now())
      ON CONFLICT (session_id) DO UPDATE SET
        code_session_id = EXCLUDED.code_session_id,
        event_cursor = EXCLUDED.event_cursor,
        app_id = EXCLUDED.app_id,
+       code_turn_id = EXCLUDED.code_turn_id,
        updated_at = now()`,
-    [o.sessionId, o.codeSessionId, o.eventCursor, o.appId],
+    [o.sessionId, o.codeSessionId, o.eventCursor, o.appId, o.codeTurnId ?? null],
   );
 }
 

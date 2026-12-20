@@ -262,7 +262,7 @@ function inMemoryDb() {
     if (sql.includes("INSERT INTO agents.turns")) {
       const seq = turns.filter((t) => t.session_id === params[0]).length + 1;
       const t = {
-        id: `t-${++n}`, session_id: params[0] as string, seq, status: "running", error: null,
+        id: (params[3] as string | null) ?? `t-${++n}`, session_id: params[0] as string, seq, status: "running", error: null,
         message: JSON.parse(params[1] as string), startedAt: new Date(),
         metadata: params[2] == null ? null : JSON.parse(params[2] as string),
       };
@@ -6259,4 +6259,192 @@ Deno.test("a qualified reply is queued before its gate is denied, so the turn's 
   const deniedAt = db.calls.findIndex((c) => c.sql.includes("UPDATE agents.approvals"));
   assert(queuedAt >= 0 && deniedAt >= 0);
   assert(queuedAt < deniedAt, "queued first, then denied");
+});
+
+// ---------------------------------------------------------------------------
+// The session routes report the turn a message started (TurnStart). A client
+// attaching the stream from a cursor that lags the server's event index gets
+// the previous turn's message.completed/turn.completed replayed first; the
+// returned turnId is what lets it tell those apart from its own turn's.
+
+async function readStreamEvents(res: Response, opts: { until?: (e: AgentEvent) => boolean; ms: number }): Promise<AgentEvent[]> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  const events: AgentEvent[] = [];
+  let buf = "";
+  const deadline = Date.now() + opts.ms;
+  try {
+    while (Date.now() < deadline) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const next = await Promise.race([
+        reader.read(),
+        new Promise<null>((r) => { timer = setTimeout(() => r(null), Math.max(1, deadline - Date.now())); }),
+      ]);
+      clearTimeout(timer);
+      if (next === null || next.done) break;
+      buf += decoder.decode(next.value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line !== "") events.push(JSON.parse(line) as AgentEvent);
+      }
+      if (opts.until && events.some(opts.until)) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return events;
+}
+
+const turnIdOf = (e: AgentEvent) => (e.data as { turnId?: string } | undefined)?.turnId;
+
+Deno.test("POST /eve/v1/session returns the id of the turn its message started, and that turn's events carry it", async () => {
+  const { handler, db } = await makeHandler();
+  const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assert(typeof body.turnId === "string" && body.turnId.length > 0, `no turnId: ${JSON.stringify(body)}`);
+  assertEquals(body.queued, undefined);
+  await until(() => settled(db));
+  assertEquals(db.turns.map((t) => t.id), [body.turnId]);
+
+  const events = await readStreamEvents(
+    await handler(new Request(`${BASE}/eve/v1/session/${body.sessionId}/stream?replayOnly=1&streamVersion=26`)),
+    { ms: 2_000 },
+  );
+  const terminal = events.filter((e) => e.type === "message.completed" || e.type === "turn.completed");
+  assertEquals(terminal.length, 2);
+  for (const e of terminal) assertEquals(turnIdOf(e), body.turnId);
+});
+
+Deno.test("POST /eve/v1/session without a message returns no turn fields", async () => {
+  const { handler } = await makeHandler();
+  const body = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  }))).json();
+  assertEquals(body.turnId, undefined);
+  assertEquals(body.queued, undefined);
+  assertEquals(body.runningTurnId, undefined);
+});
+
+Deno.test("POST /eve/v1/session/:id on an idle session returns the new turn's id, distinct from the previous turn's", async () => {
+  const { handler, db } = await makeHandler({ model: sequencedModel(textChunks("first reply"), textChunks("second reply")) });
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => settled(db));
+
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "second" }),
+  }));
+  // Still the same 202 { accepted, sessionId } — the turn fields are additive.
+  assertEquals(res.status, 202);
+  const body = await res.json();
+  assertEquals(body.accepted, true);
+  assertEquals(body.sessionId, first.sessionId);
+  assert(typeof body.turnId === "string" && body.turnId !== first.turnId, `turnId: ${JSON.stringify(body)}`);
+  await until(() => db.turns.length === 2 && settled(db));
+  assertEquals(db.turns.map((t) => t.id), [first.turnId, body.turnId]);
+
+  // The replay from 0 is exactly what a lagging cursor sees: the previous
+  // turn's terminal events first. Only the returned id picks out the new reply.
+  const events = await readStreamEvents(
+    await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}/stream?replayOnly=1&streamVersion=26`)),
+    { ms: 2_000 },
+  );
+  const replies = events.filter((e) => e.type === "message.completed");
+  assertEquals(replies.map(turnIdOf), [first.turnId, body.turnId]);
+  assertEquals((replies[1].data as { message: string }).message, "second reply");
+});
+
+Deno.test("POST /eve/v1/session/:id while a turn runs reports the message as queued behind that turn", async () => {
+  let releaseGate: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const gatedModel = new MockLanguageModelV3({
+    doStream: async () => {
+      await gate;
+      return { stream: simulateReadableStream({ chunks: textChunks("done") }) };
+    },
+  });
+  const { handler, db } = await makeHandler({ model: gatedModel });
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => db.turns.length === 1 && db.turns[0].status === "running");
+
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "second" }),
+  }));
+  assertEquals(res.status, 202);
+  const body = await res.json();
+  assertEquals(body.queued, true);
+  assertEquals(body.runningTurnId, first.turnId);
+  assertEquals(body.turnId, undefined);
+
+  releaseGate();
+  await until(() => db.turns.length === 2 && settled(db));
+});
+
+Deno.test("POST /eve/v1/session/:id with only an approvalMode switch returns no turn fields", async () => {
+  const { handler } = await makeHandler();
+  const create = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  }))).json();
+  const body = await (await handler(new Request(`${BASE}/eve/v1/session/${create.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ approvalMode: "auto" }),
+  }))).json();
+  assertEquals(body.accepted, true);
+  assertEquals(body.turnId, undefined);
+  assertEquals(body.queued, undefined);
+});
+
+// Cross-worker: the stream is served by a worker that did not run the turn,
+// and the client attached before its turn's row existed. Without ?turnId the
+// fallback awaits whichever turn is latest — the previous one, still inside
+// the grace window — and hands back its boundary. With ?turnId it waits for
+// the named turn and tags the boundary with it.
+Deno.test("GET /stream?turnId= makes the cross-worker fallback wait for that turn, not the previous one", async () => {
+  const { handler, db } = await makeHandler();
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => settled(db));
+  const cursor = db.steps.length;
+
+  const nextTurnId = crypto.randomUUID();
+  const streamRes = await handler(new Request(
+    `${BASE}/eve/v1/session/${first.sessionId}/stream?startIndex=${cursor}&streamVersion=26&turnId=${nextTurnId}`,
+  ));
+  // The other worker creates and finishes the turn, touching only the DB.
+  setTimeout(() => {
+    db.turns.push({
+      id: nextTurnId, session_id: first.sessionId, seq: 2, status: "running", error: null,
+      message: "second", startedAt: new Date(), metadata: null,
+    } as typeof db.turns[number]);
+  }, 200);
+  setTimeout(() => {
+    db.steps.push(
+      { turn_id: nextTurnId, seq: 1, kind: "text", name: null, payload: { text: "second reply" }, usage: undefined },
+      { turn_id: nextTurnId, seq: 2, kind: "finish", name: null, payload: { finishReason: "stop" }, usage: undefined },
+    );
+    const t = db.turns.find((t) => t.id === nextTurnId)!;
+    t.status = "completed";
+    t.finishedAt = new Date();
+  }, 700);
+  const events = await readStreamEvents(streamRes, { until: (e) => e.type === "session.waiting", ms: 5_000 });
+
+  assertEquals(events.map((e) => e.type), ["message.completed", "turn.completed", "session.waiting"]);
+  for (const e of events) assertEquals(turnIdOf(e), nextTurnId);
 });

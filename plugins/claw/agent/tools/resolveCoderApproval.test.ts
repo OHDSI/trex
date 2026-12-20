@@ -20,6 +20,7 @@ function fakeSql(row?: Record<string, unknown>) {
       code_session_id: params[1],
       event_cursor: params[2],
       app_id: params[3] ?? null,
+      code_turn_id: params[4] ?? null,
     });
     return Promise.resolve({ rows: [] });
   };
@@ -325,4 +326,51 @@ Deno.test("resolveCore lists no reviews when the decision was refused", async ()
     listReviews: l.listReviews,
   });
   assertEquals(l.calls.length, 0);
+});
+
+// The parked turn's id, stored by askCodeAgent, filters the re-attach the same
+// way the original read was filtered; a row from before it was stored does not.
+Deno.test("resolveCore re-attaches filtered to the stored coder turn and keeps the id it followed", async () => {
+  const sql = fakeSql({ ...ROW, code_turn_id: "turn-parked" });
+  const t = deps({ result: turn({ replyText: "did it", nextCursor: 12, turnId: "turn-parked" }) });
+  await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, t.d);
+  assertEquals(t.attaches, [{ codeSessionId: "code-1", startCursor: 7, userId: "u1", turnId: "turn-parked" }]);
+  assertEquals(Number(sql.store.get("s1")?.event_cursor), 12);
+  assertEquals(sql.store.get("s1")?.code_turn_id, "turn-parked");
+});
+
+Deno.test("resolveCore on a row with no stored turn id re-attaches unfiltered, as before", async () => {
+  const sql = fakeSql({ ...ROW, code_turn_id: null });
+  const t = deps();
+  await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, t.d);
+  assertEquals(t.attaches, [{ codeSessionId: "code-1", startCursor: 7, userId: "u1" }]);
+});
+
+Deno.test("a resumed turn that fails still stores the cursor it reached, and the failure is unchanged", async () => {
+  const sql = fakeSql({ ...ROW, code_turn_id: "turn-parked" });
+  const t = deps();
+  const failing = {
+    ...t.d,
+    attach: (_c: TokioClient, _a: { codeSessionId: string; startCursor: number }): Promise<AttachedStream> =>
+      Promise.resolve({
+        collect: () => {
+          const e = new Error("code turn failed: boom");
+          Object.defineProperty(e, "codeProgress", {
+            value: { codeSessionId: "code-1", nextCursor: 11, turnId: "turn-parked" },
+          });
+          return Promise.reject(e);
+        },
+        cancel: () => Promise.resolve(),
+      }),
+  };
+  let thrown: unknown;
+  try {
+    await resolveCore(sql.fn, NO_CLIENT, { sessionId: "s1", userId: "u1" }, { requestId: "req-1", decision: "approve" }, failing);
+  } catch (e) {
+    thrown = e;
+  }
+  assertEquals((thrown as Error).message, "code turn failed: boom");
+  assertEquals(Number(sql.store.get("s1")?.event_cursor), 11);
+  assertEquals(sql.store.get("s1")?.code_turn_id, "turn-parked");
+  assertEquals(sql.store.get("s1")?.app_id, "app-1");
 });
