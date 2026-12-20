@@ -1071,6 +1071,35 @@ impl TableFilterPushdownCallbacks for HanaScanAttachedVTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every form a failed connect's error takes (`Display` and `Debug`), from each way the extension connects.
+    fn connect_errors(url: &str) -> Vec<String> {
+        let direct = HanaConnection::new(url.to_string()).err().expect("the connect must fail");
+        let safe = safe_hana_connect(url.to_string()).err().expect("the connect must fail");
+        let pooled = crate::hana_session_pool::get_or_create(4242, url).err().expect("the connect must fail");
+        vec![
+            direct.to_string(),
+            format!("{direct:?}"),
+            safe.to_string(),
+            format!("{safe:?}"),
+            pooled.to_string(),
+            format!("{pooled:?}"),
+        ]
+    }
+
+    #[test]
+    fn failed_connect_errors_never_carry_the_password() {
+        // Nothing listens on port 1, so each connect fails at once.
+        let password = "Pw_never_in_errors_8f3a";
+        for url in [
+            format!("hdbsql://SYSTEM:{password}@127.0.0.1:1/HDB"),
+            format!("hdbsqls://SYSTEM:{password}@127.0.0.1:1/HDB?insecure_omit_server_certificate_check"),
+        ] {
+            for message in connect_errors(&url) {
+                assert!(!message.contains(password), "{}", message.replace(password, "<password>"));
+            }
+        }
+    }
     #[test]
     fn test_parse_hana_url_valid() {
         let url = "hdbsql://testuser:testpass@localhost:30015/HDB";

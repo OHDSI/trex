@@ -529,6 +529,36 @@ fn test_evict_drops_session_temp_tables() {
     hana_scan::hana_session_pool::evict(session_id);
 }
 
+/// HANA rejects a wrong password: neither that password nor the right one appears in the error, from any of the
+/// extension's ways to connect.
+#[test]
+fn test_rejected_login_error_never_carries_a_password() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_rejected_login_error_never_carries_a_password: {}", config.skip_reason);
+        return;
+    }
+    let (_user, password, _host, _port, _database) = parse_hana_url(&config.connection_url).expect("parse url");
+    let wrong = "Wrong_pw_never_in_errors_5c1e";
+    let url = config.connection_url.replacen(&format!(":{password}@"), &format!(":{wrong}@"), 1);
+    assert_ne!(url, config.connection_url, "the test URL must carry its password as user:password@");
+    let redact = |m: &str| m.replace(wrong, "<wrong>").replace(password.as_str(), "<password>");
+    let direct = HanaConnection::new(url.clone()).err().expect("a wrong password must be rejected");
+    let safe = hana_scan::safe_hana_connect(url.clone()).err().expect("a wrong password must be rejected");
+    let pooled = hana_scan::hana_session_pool::get_or_create(4343, &url).err().expect("a wrong password must be rejected");
+    for message in [
+        direct.to_string(),
+        format!("{direct:?}"),
+        safe.to_string(),
+        format!("{safe:?}"),
+        pooled.to_string(),
+        format!("{pooled:?}"),
+    ] {
+        assert!(!message.contains(wrong) && !message.contains(password.as_str()), "{}", redact(&message));
+    }
+}
+
 /// The scan's bind probes with `LIMIT 0`: the column metadata must come back although no row does.
 #[test]
 fn test_scan_columns_of_an_empty_result() {
