@@ -18,9 +18,9 @@
 //! session's default database and search path). Any other statement runs
 //! unchanged and uncounted in every mode, `strict` included.
 //!
-//! Modes: `off` (default) never calls the rewriter. `on` runs the original
-//! statement when the rewriter declines or the pushed statement fails. `strict`
-//! (tests only) returns the decline or the error instead.
+//! Modes: `on` (default) runs the original statement when the rewriter
+//! declines or the pushed statement fails. `off` never calls the rewriter.
+//! `strict` (tests only) returns the decline or the error instead.
 //!
 //! Logs carry the decline reason and a statement hash, never SQL text.
 
@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use duckdb::Connection;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -38,11 +38,13 @@ pub(crate) enum Mode {
     Strict,
 }
 
+/// `off` (or `0`, `false`, `no`) turns pushdown off and `strict` is for tests;
+/// anything else, unset included, is `on`.
 pub(crate) fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("on") => Mode::On,
+        Some("off" | "0" | "false" | "no") => Mode::Off,
         Some("strict") => Mode::Strict,
-        _ => Mode::Off,
+        _ => Mode::On,
     }
 }
 
@@ -632,11 +634,15 @@ pub(crate) fn execute<S: Session>(
             // The error text may quote HANA SQL with the statement's literals: log the hash only.
             if mode == Mode::On && session.usable() {
                 Stats::bump(&stats.fell_back);
-                debug!(statement_hash = %hash, "HANA pushdown failed; running the statement in DuckDB");
+                warn!(
+                    reason = "pushed statement failed",
+                    statement_hash = %hash,
+                    "HANA pushdown failed; running the statement in DuckDB"
+                );
                 session.run(sql, params)
             } else {
                 Stats::bump(&stats.failed);
-                debug!(statement_hash = %hash, "HANA pushdown failed");
+                warn!(reason = "pushed statement failed", statement_hash = %hash, "HANA pushdown failed");
                 Err(e)
             }
         }
@@ -1016,9 +1022,13 @@ mod tests {
         assert_eq!(rewrite_calls(), 0);
         assert_eq!(s.ran(), vec![SQL.to_string()]);
         assert_eq!(stats.declined.load(Ordering::Relaxed), 0);
-        assert_eq!(parse_mode(None), Mode::Off);
-        assert_eq!(parse_mode(Some("yes")), Mode::Off);
+        assert_eq!(parse_mode(None), Mode::On);
+        assert_eq!(parse_mode(Some("")), Mode::On);
+        assert_eq!(parse_mode(Some("yes")), Mode::On);
         assert_eq!(parse_mode(Some(" ON ")), Mode::On);
+        assert_eq!(parse_mode(Some(" Off ")), Mode::Off);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("false")), Mode::Off);
         assert_eq!(parse_mode(Some("strict")), Mode::Strict);
     }
 

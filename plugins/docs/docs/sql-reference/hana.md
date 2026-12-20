@@ -284,9 +284,11 @@ Insert batching is tuned by `HANA_MATERIALIZE_BATCH_SIZE` (default 30000) and
 
 ## Operational notes
 
-- **No pushdown through ATTACH yet**: a query against an attached table
-  streams the whole HANA table and filters and joins in the engine. For large
-  tables, write the selective query in HANA SQL with `trex_hana_scan`.
+- **Query pushdown through ATTACH**: a parameterless `SELECT` that reads only
+  tables of one attached HANA catalog, by their three-part names, runs on HANA
+  as one statement (`TREX_HANA_PUSHDOWN`, on by default). Anything it cannot
+  push down runs in the engine as before. See `plugins/hana/README.md` for what
+  is pushed, what declines and `trex_hana_pushdown_stats()`.
 - **HANA Express in Docker** requires `vm.max_map_count >= 262144`:
   ```bash
   sudo sysctl -w vm.max_map_count=262144

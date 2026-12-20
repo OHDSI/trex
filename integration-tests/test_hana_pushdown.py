@@ -127,8 +127,11 @@ def _seed(node):
 
 
 def _node(node_factory, monkeypatch, mode):
-    """A node with pool, hana and pgwire whose pool runs with TREX_HANA_PUSHDOWN=mode."""
-    monkeypatch.setenv("TREX_HANA_PUSHDOWN", mode)
+    """A node with pool, hana and pgwire whose pool runs with TREX_HANA_PUSHDOWN=mode (unset when mode is None)."""
+    if mode is None:
+        monkeypatch.delenv("TREX_HANA_PUSHDOWN", raising=False)
+    else:
+        monkeypatch.setenv("TREX_HANA_PUSHDOWN", mode)
     node = node_factory(load_hana=True, load_db=False, load_pgwire=True)
     try:
         node.execute("ATTACH 'hdbsql://probe:probe@127.0.0.1:1/HDB' AS hana_probe (TYPE hana)")
@@ -255,9 +258,9 @@ QUERIES = [
 
 
 def test_hook_keeps_duckdb_results_when_on(node_factory, monkeypatch):
-    """With TREX_HANA_PUSHDOWN=on every read returns what the DuckDB path returns, rewriter or not."""
+    """With TREX_HANA_PUSHDOWN unset (on by default) every read returns what the DuckDB path returns, rewriter or not."""
     off = _node(node_factory, monkeypatch, "off")
-    on = _node(node_factory, monkeypatch, "on")
+    on = _node(node_factory, monkeypatch, None)
     try:
         _seed(off)
         _attach(off, on)

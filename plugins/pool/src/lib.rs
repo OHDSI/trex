@@ -225,7 +225,7 @@ pub fn session_execute_params_local(
     if sql_may_dirty_session(sql) {
         dirty.store(true, Ordering::Relaxed);
     }
-    // With TREX_HANA_PUSHDOWN on/strict, a read over one attached HANA catalog
+    // With TREX_HANA_PUSHDOWN on (the default) or strict, a read over one attached HANA catalog
     // may run on HANA instead; otherwise this is run_query(&conn, sql, params).
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let mode = hana_pushdown::mode();
