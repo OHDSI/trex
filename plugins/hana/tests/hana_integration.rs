@@ -640,7 +640,7 @@ fn test_pushdown_rewrite_runs_on_hana() {
         .expect("list and bind");
 
     let (rewritten_alias, hana_sql, columns) = pushdown(&format!(
-        "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 ORDER BY name DESC"
+        "SELECT person_id, name FROM {alias}.{lower}.person WHERE year_of_birth > 1980 ORDER BY year_of_birth DESC, person_id DESC"
     ))
     .expect("rewritten");
     assert_eq!(rewritten_alias, alias);
@@ -653,8 +653,8 @@ fn test_pushdown_rewrite_runs_on_hana() {
         let name: Option<String> = row[1].clone().try_into().expect("name");
         got.push((id, name));
     }
-    // DuckDB sorts NULL last in both directions.
-    assert_eq!(got, [(3, Some("c".to_string())), (2, Some("b".to_string())), (4, None)]);
+    // Ordering by text is declined (collation is not proven equal), so this orders by integers.
+    assert_eq!(got, [(4, None), (3, Some("c".to_string())), (2, Some("b".to_string()))]);
 
     // Case twins: the attached catalog lists "TWIN" before "Twin" and the engine binds every spelling to it.
     // (The schema listing is every schema, as for an ATTACH without SCHEMAS.)
