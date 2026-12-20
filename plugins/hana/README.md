@@ -100,6 +100,8 @@ open after its session ends.
 
 ### Logs
 
-A decline is logged at debug level with its reason and a statement hash; a fallback or failure is logged as a
-warning with the hash. Logs never carry the statement's SQL text, its literals or parameter values, or the
-connection URL.
+The pool logs each decline once, at debug level, with its reason and a statement hash (FNV-1a of the statement);
+a fallback or failure is logged as a warning with the hash. The scan that runs a pushed statement logs neither its
+HANA SQL nor HANA's error text, which can quote it: a failed column probe or connection is logged without the
+error, and at debug level a scan logs only the query's length. Logs never carry the statement's SQL text, its
+literals or parameter values, or the connection URL.

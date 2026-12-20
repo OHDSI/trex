@@ -666,13 +666,15 @@ impl HanaScanVTab {
                     (names, types, temporal, filterable)
                 }
                 Ok(_) => fallback(),
-                Err(e) => {
-                    hana_warn!("SCHEMA", "{}", e);
+                // Logs never carry HANA's error text: it can quote the query, and with pushdown the query holds a
+                // user statement's literals. The error itself surfaces when the scan runs the query.
+                Err(_) => {
+                    hana_warn!("SCHEMA", "Column probe failed; binding a single VARCHAR column");
                     fallback()
                 }
             },
-            Err(e) => {
-                hana_warn!("SCHEMA", "Connection failed, using fallback: {}", e);
+            Err(_) => {
+                hana_warn!("SCHEMA", "Connection failed; binding a single VARCHAR column");
                 fallback()
             }
         };
@@ -758,7 +760,8 @@ impl HanaScanVTab {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(10_000_000);
-                hana_debug!("SCAN", "{}", query);
+                // Never the query's text: with pushdown it holds a user statement's literals.
+                hana_debug!("SCAN", "Running a query of {} bytes for {} columns", query.len(), columns.len());
                 match connection.query(&query) {
                     Ok(rows) => Ok(HanaScanInitData {
                         columns,
