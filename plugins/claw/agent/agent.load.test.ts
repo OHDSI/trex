@@ -1,6 +1,8 @@
 // plugins/claw/agent/agent.load.test.ts
 import { assert, assertEquals } from "jsr:@std/assert";
 import { loadAgent } from "../../../core/server/agents/loader.ts";
+import { DEFAULT_CONTEXT_CONFIG } from "../../../core/server/agents/service/context/budget.ts";
+import { TRUNCATION_HEADER_OVERHEAD } from "../../../core/server/agents/service/context/truncate.ts";
 
 const DIR = new URL("./", import.meta.url).pathname;
 
@@ -41,4 +43,25 @@ Deno.test("claw agent loads the support tools and skill", async () => {
   }
   const skill = a.skills.find((s) => s.name === "handle-support-task");
   assert(skill, "handle-support-task skill must be present");
+});
+
+// A skill result over the fresh tool-output cap is cut in the MIDDLE
+// (toolset.ts wrapToolWithCap): claw silently lost steps 5-7 of its main skill
+// that way, including its gate rules. Every skill must load whole.
+Deno.test("every claw skill fits the tool-output cap when loaded", async () => {
+  const a = await loadAgent(DIR);
+  const cap = DEFAULT_CONTEXT_CONFIG.freshToolOutputChars - TRUNCATION_HEADER_OVERHEAD;
+  for (const s of a.skills) {
+    const content = s.content ?? await Deno.readTextFile(s.path);
+    const size = JSON.stringify({ name: s.name, dir: s.path, content }).length;
+    assert(size <= cap, `skill ${s.name} is ${size} chars loaded; the cap is ${cap} — split it`);
+  }
+});
+
+Deno.test("the coding-task procedure's three parts all load", async () => {
+  const a = await loadAgent(DIR);
+  for (const n of ["facilitate-coding-task", "build-coding-task", "ship-coding-task"]) {
+    const skill = a.skills.find((s) => s.name === n);
+    assert(skill && skill.description.length > 0, `${n} must be present with a description`);
+  }
 });

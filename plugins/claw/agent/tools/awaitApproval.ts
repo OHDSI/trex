@@ -58,7 +58,11 @@ export default defineTool({
     },
     required: ["what"],
   },
-  needsApproval: true,
+  // "human", not true: this call IS the question to the team. With true, a
+  // channel session (read as unattended since #286) fell through to "allow"
+  // and execute() returned {approved:true} without anyone being asked; in
+  // auto mode the reviewer could answer it too. See approval-policy.ts.
+  needsApproval: "human",
   execute: (input, ctx) => {
     const { what } = input as { what: string };
     return awaitApprovalCore(ctx?.sql, ctx?.sessionId, what);
