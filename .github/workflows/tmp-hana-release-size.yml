@@ -1,0 +1,87 @@
+# Temporary: builds the release hana_scan.trex the way plugin-ci's build (amd64) and build-arm jobs do, for this
+# branch and for develop, and reports its size. Removed before the branch is merged.
+name: tmp hana release size
+
+on:
+  push:
+    branches: [hana-pushdown-repin]
+
+permissions: read-all
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: head-amd64-2204, ref: "${{ github.sha }}", runner: ubuntu-22.04, flow: pack }
+          - { label: head-amd64-2404, ref: "${{ github.sha }}", runner: ubuntu-24.04, flow: pack }
+          - { label: head-arm64, ref: "${{ github.sha }}", runner: ubuntu-24.04-arm, flow: make }
+          - { label: develop-amd64-2404, ref: develop, runner: ubuntu-24.04, flow: pack }
+          - { label: develop-arm64, ref: develop, runner: ubuntu-24.04-arm, flow: make }
+    name: hana release (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 0
+      - name: Init submodules
+        shell: bash
+        run: |
+          git config --local --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+          git config --global --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth=1 --recursive --force; then exit 0; fi
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20.x"
+      - if: matrix.flow == 'pack'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: cd plugins/hana && npm install --ignore-scripts
+      - name: Free disk space
+        if: matrix.flow == 'pack'
+        continue-on-error: true
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: true
+      - name: Build (npm pack, as plugin-ci build)
+        if: matrix.flow == 'pack'
+        run: |
+          cd plugins/hana
+          /usr/bin/time -v npm pack 2> ../../time.txt
+          tar -tzf "$(ls -t *.tgz | head -1)" | grep '\.trex$'
+      - name: Build (make, as plugin-ci build-arm)
+        if: matrix.flow == 'make'
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          cd plugins/hana
+          make configure
+          /usr/bin/time -v make release 2> ../../time.txt
+          mv build/release/extension/*/*.trex .
+      - name: Report size
+        run: |
+          cd plugins/hana
+          f=$(ls *.trex | head -1)
+          raw=$(stat -c %s "$f")
+          strip --strip-all -o /tmp/stripped.so "$f" 2>/dev/null && stripped=$(stat -c %s /tmp/stripped.so) || stripped=n/a
+          peak=$(grep "Maximum resident set size" ../../time.txt | awk '{print $NF}')
+          wall=$(grep "Elapsed (wall clock)" ../../time.txt | awk '{print $NF}')
+          echo "RESULT ${{ matrix.label }} file=$f bytes=$raw strip_all_bytes=$stripped peak_rss_kb=$peak wall=$wall"
+          echo "RESULT ${{ matrix.label }} file=$f bytes=$raw strip_all_bytes=$stripped peak_rss_kb=$peak wall=$wall" >> "$GITHUB_STEP_SUMMARY"
