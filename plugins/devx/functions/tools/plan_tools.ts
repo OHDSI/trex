@@ -7,6 +7,7 @@
  * the blocking poll in the SSE-stream worker.
  */
 import type { ToolDefinition } from "./types.ts";
+import { hasChat, noChatError } from "./chat_scope.ts";
 import { getAppWorkspacePath } from "./workspace.ts";
 
 const POLL_INTERVAL_MS = 500;
@@ -137,6 +138,11 @@ export const planningQuestionnaireTool: ToolDefinition<{
   modifiesState: false,
 
   async execute(args, ctx) {
+    // The answer arrives through the devx chat UI (pending_responses is
+    // keyed by chat), so there is no one to answer without a chat.
+    if (!hasChat(ctx)) {
+      return noChatError("AskUserQuestion", "Ask the questions in your reply instead.");
+    }
     const requestId = crypto.randomUUID();
 
     // Insert pending row (answer = NULL means waiting)
@@ -175,13 +181,16 @@ export const writePlanTool: ToolDefinition<{ content: string }> = {
   modifiesState: true,
 
   async execute(args, ctx) {
-    // Upsert plan for this chat
-    await ctx.sql(
-      `INSERT INTO devx.plans (chat_id, content, status)
-       VALUES ($1, $2, 'draft')
-       ON CONFLICT (chat_id) DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
-      [ctx.chatId, args.content],
-    );
+    // Upsert plan for this chat. Without a chat the plan is not stored in
+    // devx.plans (keyed by chat); it still goes to the workspace and client.
+    if (hasChat(ctx)) {
+      await ctx.sql(
+        `INSERT INTO devx.plans (chat_id, content, status)
+         VALUES ($1, $2, 'draft')
+         ON CONFLICT (chat_id) DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
+        [ctx.chatId, args.content],
+      );
+    }
 
     // Write plan to trex/specs/ in the app workspace
     await writePlanToWorkspace(ctx.userId, ctx.appId, args.content);
@@ -213,6 +222,13 @@ export const exitPlanTool: ToolDefinition<{ confirmation: boolean }> = {
   async execute(args, ctx) {
     if (!args.confirmation) {
       return "Plan mode exit cancelled.";
+    }
+
+    // Without a chat there is no stored plan or chat mode to update (WritePlan
+    // already wrote the plan to the workspace); only tell the client.
+    if (!hasChat(ctx)) {
+      ctx.send({ type: "plan_exit", mode: "agent" });
+      return "Plan accepted. Switching to agent mode for implementation.";
     }
 
     // Update plan status

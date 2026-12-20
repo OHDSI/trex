@@ -47,6 +47,10 @@ export interface ApprovalGateOpts {
   // See approval-policy.ts's ApprovalPolicyInput.approverReachable. Absent is
   // "no approver", so an unwired caller keeps denying hard-tier calls.
   approverReachable?: boolean;
+  // ToolDef needsApproval "human": always a person's decision. Bypasses sticky
+  // consent and the auto-mode reviewer — an LLM approving a plan on the team's
+  // behalf is exactly what such a gate exists to prevent.
+  humanOnly?: boolean;
   escalate?: EscalateList;
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
@@ -99,7 +103,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
   // consent to look up and always goes through the per-call approval
   // flow below, same as when there is no sticky consent at all.
   let consent: "always" | "never" | null = null;
-  if (store && userId && plugin && agentName) {
+  if (store && userId && plugin && agentName && !o.humanOnly) {
     consent = await store.getToolConsent(userId, plugin, agentName, toolName, scopeKey);
     if (consent === null) {
       // A stored row is matched by EXACT scope_key (store.ts's getToolConsent),
@@ -122,6 +126,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
     unattended: o.unattended === true,
     channelBound: o.channelBound === true,
     approverReachable: o.approverReachable === true,
+    humanOnly: o.humanOnly === true,
     escalate: o.escalate ?? DEFAULT_ESCALATE_LIST,
   });
   if (verdict.outcome === "deny") {
@@ -146,7 +151,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
         return "ask" as const;
       });
     }
-    if (mode === "auto" && o.reviewer && reviewStore && root) {
+    if (mode === "auto" && !o.humanOnly && o.reviewer && reviewStore && root) {
       const decision = await autoReview({
         toolName,
         toolDescription: o.toolDescription,

@@ -190,6 +190,7 @@ function authoredTool(
           unattended: ctx.unattended,
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
+          humanOnly: def.needsApproval === "human",
           approvalMode: ctx.approvalMode,
           toolDescription: typeof def.description === "string" ? def.description : undefined,
           // Always offered: the gate reads the session's mode when it runs,

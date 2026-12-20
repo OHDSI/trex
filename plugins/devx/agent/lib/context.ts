@@ -166,6 +166,7 @@ export async function toDevxCtx(evectx: ToolContext & { sql: QueryFn }): Promise
   const workspacePath = declared ?? (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
   return {
     chatId,
+    sessionId: evectx.sessionId || undefined,
     userId,
     appId: appId ?? null,
     workspacePath,

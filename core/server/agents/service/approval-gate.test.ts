@@ -369,3 +369,54 @@ Deno.test("approval gate (auto): a medium-risk answer without authorization open
   assertEquals(events[0].type, "input.requested");
   assertEquals(recorded.length, 0);
 });
+
+// needsApproval "human" (claw's awaitApproval): the call IS a question for the
+// team. In a channel session (read as unattended since #286) the policy used to
+// answer it with "allow", so every plan "approval" approved itself. It must
+// open a real request, and neither a sticky grant nor the auto-mode reviewer
+// may answer it.
+const humanBase = (store: ApprovalGateStore, events: AgentEvent[]) => ({
+  ...base(store, events),
+  toolName: "awaitApproval",
+  input: { what: "the plan" },
+  scopeKey: "",
+  unattended: true,
+  channelBound: true,
+  humanOnly: true,
+});
+
+Deno.test("approval gate (human): a channel session asks a person instead of allowing", async () => {
+  const store = fakeStore({ decisions: [null, "approve"] });
+  const events: AgentEvent[] = [];
+  assertEquals(await runApprovalGate(humanBase(store, events)), null);
+  assertEquals(store.created.map((c) => c.tool), ["awaitApproval"]);
+  assertEquals(events[0].type, "input.requested");
+});
+
+Deno.test("approval gate (human): the person's deny refuses it", async () => {
+  const store = fakeStore({ decisions: ["deny"] });
+  assertEquals(await runApprovalGate(humanBase(store, [])), { error: "denied by user" });
+});
+
+Deno.test("approval gate (human): a sticky 'always' does not answer it", async () => {
+  const store = fakeStore({ consent: "always", decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  assertEquals(await runApprovalGate(humanBase(store, events)), null);
+  assertEquals(store.created.length, 1, "a grant must not stand in for a new question");
+});
+
+Deno.test("approval gate (human): the auto-mode reviewer is never consulted", async () => {
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(await runApprovalGate({ ...humanBase(store, events), approvalMode: "auto", reviewer }), null);
+  assertEquals(recorded.length, 0, "the reviewer decided a question meant for a person");
+  assertEquals(store.created.length, 1);
+});
+
+Deno.test("approval gate (human): with nobody to ask it is denied, not allowed", async () => {
+  const store = fakeStore();
+  const result = await runApprovalGate({ ...humanBase(store, []), channelBound: false, approverReachable: false });
+  assertEquals(result !== null, true, "an unanswerable approval must not read as approved");
+  assertEquals(store.created.length, 0);
+});

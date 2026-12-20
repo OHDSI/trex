@@ -257,3 +257,17 @@ Deno.test("setAutoReviewSince touches only auto_review_since on conflict", async
   assertStringIncludes(updateBranch, "SET auto_review_since = EXCLUDED.auto_review_since, updated_at = now()");
   assertEquals(f.calls[0].params, ["s1", "2026-12-01T10:00:00.000Z"]);
 });
+
+// A reversed decision replaces the earlier answer instead of stacking under
+// it, and the header never names a team (the coder reads it too).
+Deno.test("renderDecisionLedger keeps only the latest answer per question", () => {
+  const out = renderDecisionLedger([
+    { at: "2026-08-06T12:00:00Z", question: "Sign-in method", decision: "form" },
+    { at: "2026-08-06T12:30:00Z", question: "dialect", decision: "HANA only" },
+    { at: "2026-08-06T13:00:00Z", question: "sign-in  method", decision: "helper" },
+  ]);
+  assertEquals(out.includes(": form"), false);
+  assertStringIncludes(out, "sign-in method: helper");
+  assertEquals(out.indexOf("dialect") < out.indexOf("sign-in method"), true);
+  assertEquals(/team/i.test(out), false);
+});

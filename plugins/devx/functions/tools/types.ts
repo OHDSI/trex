@@ -20,7 +20,10 @@ export interface ToolDefinition<T = any> {
 }
 
 export interface AgentContext {
+  /** devx.chats id, or "" when the run has no (verified) chat, e.g. a channel session */
   chatId: string;
+  /** Agent session id on the eve loop; absent on the legacy chat route */
+  sessionId?: string;
   userId: string;
   /** App ID this chat belongs to (null for non-app chats) */
   appId?: string | null;
