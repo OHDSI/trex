@@ -29,7 +29,7 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
 # DuckDB to HANA pushdown (hana_rewrite.rs): the translator, and its parser to find the statement's catalog.
-sqlrender-core = { git = "https://github.com/p-hoffmann/sqlrender-rs", rev = "2dc699be548e" }
+sqlrender-core = { git = "https://github.com/p-hoffmann/sqlrender-rs", rev = "8c45768" }
 polyglot-sql = { version = "=0.14.4", default-features = false, features = ["dialect-duckdb", "ast-tools"] }
 
 [dev-dependencies]
