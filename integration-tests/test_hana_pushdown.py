@@ -607,8 +607,10 @@ PARAMETERISED = [
     # Arithmetic: DuckDB types the parameter from its use and binds the text as a literal. `i + $1` cannot be typed
     # (INTEGER or DATE) and fails on DuckDB itself; `$1 * i` cannot be typed either but runs; coalesce types it
     # INTEGER.
-    (f"SELECT id, i + $1 AS v FROM h.{SCHEMA}.nums ORDER BY id", ["5"], "error"),
-    (f"SELECT id, $1 * i AS v FROM h.{SCHEMA}.nums ORDER BY id", ["3"], "declined"),
+    (f"SELECT id, i + $1 AS v FROM h.{SCHEMA}.nums WHERE i IS NOT NULL ORDER BY id", ["5"], "error"),
+    # Results are compared as Arrow bytes, and the data under a NULL is not defined: rows whose computed value would
+    # be NULL are left out.
+    (f"SELECT id, $1 * i AS v FROM h.{SCHEMA}.nums WHERE i IS NOT NULL ORDER BY id", ["3"], "declined"),
     (f"SELECT id, coalesce(i, $1) AS v FROM h.{SCHEMA}.nums ORDER BY id", ["42"], "pushed"),
     # HANA SMALLINT and TINYINT columns are SMALLINT in DuckDB: a SMALLINT parameter, bound as INTEGER on HANA. A
     # value beyond SMALLINT is a conversion error on DuckDB and is not admitted.
