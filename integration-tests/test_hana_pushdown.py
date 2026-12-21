@@ -405,7 +405,7 @@ def test_declines_keep_duckdb_results_when_on(node_factory, monkeypatch):
 DECLINED_QUERIES = [
     ("text-order-by", True, f"SELECT id, s FROM h.{SCHEMA}.texts ORDER BY s, id"),
     ("text-range-comparison", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s < s2"),
-    ("text-between", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s BETWEEN 'a' AND 'z'"),
+    ("text-between", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s BETWEEN s2 AND s"),
     ("text-min-max", False, f"SELECT min(s), max(s) FROM h.{SCHEMA}.texts"),
     ("double-unary-minus", True, f"SELECT id, -f FROM h.{SCHEMA}.nums ORDER BY id"),
     ("double-multiply", True, f"SELECT id, f * f FROM h.{SCHEMA}.nums ORDER BY id"),
