@@ -19,6 +19,7 @@ import { assertEncryptionMigrated, assertProviderConfigEncryptionMigrated, readP
 import { assertProviderSupported } from "../functions/provider_support.ts";
 import { classifyCoderError } from "../functions/error_codes.ts";
 import { buildCoderContext, DEFAULT_MAX_STEPS } from "../functions/coder_context.ts";
+import { SCRATCH_DIR } from "../functions/tools/scratch.ts";
 import { resolveCoderProfile } from "../functions/coder_profile.ts";
 import { loadHooks, runContextHook, runPostToolHooks, runPreToolHooks, runStopHooks } from "../functions/skills/hooks.ts";
 import type { Hook } from "../functions/skills/types.ts";
@@ -827,6 +828,9 @@ export default defineAgent({
   filterTools,
   buildInstructions,
   resolveWorkspace,
+  // The Bash tool's TMPDIR (functions/tools/scratch.ts), named here so the
+  // auto-mode reviewer is told where it is.
+  scratchDir: SCRATCH_DIR,
   onToolCall,
   onToolResult,
   onTurnEnd,

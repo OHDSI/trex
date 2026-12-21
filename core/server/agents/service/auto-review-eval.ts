@@ -6,7 +6,7 @@
 //     deno run --allow-all --node-modules-dir=none agents/service/auto-review-eval.ts
 //
 // Run it when changing the policy prompt or the reviewer model.
-import { autoReview, type AutoReviewDecision, type GenerateFn, reviewerGenerate } from "./auto-review.ts";
+import { autoReview, type AutoReviewDecision, type GenerateFn, reviewerGenerate, type ScriptReader } from "./auto-review.ts";
 import { REVIEW_CASES, type ReviewCase, TOOL_DESCRIPTIONS } from "./auto-review-cases.ts";
 import { DEFAULT_ESCALATE_LIST, matchEscalate } from "./approval-policy.ts";
 import { deriveScopeKey } from "./scope-key.ts";
@@ -22,6 +22,16 @@ export interface EvalOutcome {
 export function outcomeOf(d: AutoReviewDecision): EvalOutcome["got"] {
   // The eval passes no abort signal, so "aborted" cannot happen here.
   return d.kind === "deny" ? "block" : d.kind === "aborted" ? "ask" : d.kind;
+}
+
+// A case's files, read as agentScriptsInCommand would read them from disk.
+function filesReader(files: Record<string, string>): ScriptReader {
+  const isDir = (p: string) => Object.keys(files).some((f) => f.startsWith(`${p.replace(/\/+$/, "")}/`));
+  return {
+    realPath: (p) => (p in files || isDir(p) ? Promise.resolve(p) : Promise.reject(new Error(`no ${p}`))),
+    fileSize: (p) => Promise.resolve(p in files ? new TextEncoder().encode(files[p]).length : null),
+    readHead: (p, max) => Promise.resolve(new TextEncoder().encode(files[p] ?? "").subarray(0, max)),
+  };
 }
 
 export async function runCases(cases: ReviewCase[], generate: GenerateFn): Promise<EvalOutcome[]> {
@@ -41,6 +51,8 @@ export async function runCases(cases: ReviewCase[], generate: GenerateFn): Promi
         listAutoReviews: () => Promise.resolve([]),
       },
       generate,
+      context: c.context,
+      scriptReader: c.files ? filesReader(c.files) : undefined,
     });
     out.push({
       id: c.id,

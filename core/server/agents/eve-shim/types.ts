@@ -227,6 +227,14 @@ export interface AgentConfig {
     userId?: string;
     metadata?: unknown;
   }) => Promise<string | undefined>;
+  // A scratch directory for the agent's temporary files, logs and virtual
+  // environments, relative to the workspace resolveWorkspace returns (e.g.
+  // ".devx-tmp"). Declares a contract the agent's own shell tool keeps:
+  // TMPDIR, TMP and TEMP point there. The auto-mode reviewer is told the
+  // resolved path, so a write there reads as the project's own rather than
+  // as one to the shared server. Ignored when it is absolute or leaves the
+  // workspace.
+  scratchDir?: string;
 }
 
 // Resolved agent config: guaranteed to have all fields fully populated.

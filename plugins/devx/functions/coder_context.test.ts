@@ -1,6 +1,6 @@
 // plugins/devx/functions/coder_context.test.ts
 import { assertEquals, assertStringIncludes } from "jsr:@std/assert";
-import { buildCoderContext, buildWorktreeRule, DEFAULT_MAX_STEPS } from "./coder_context.ts";
+import { buildCoderContext, buildScratchRule, buildWorktreeRule, DEFAULT_MAX_STEPS } from "./coder_context.ts";
 
 const base = { mode: "agent", settings: {} };
 
@@ -133,4 +133,36 @@ Deno.test("an unknown base is reported as unknown", () => {
 Deno.test("the described workspace reaches the assembled channel prompt", async () => {
   const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: true, taskWorkspace: worktree });
   assertStringIncludes(systemPrompt, "based on origin/develop at 0123456 (2026-12-16)");
+});
+
+// --- Scratch space (tools/scratch.ts) --------------------------------------
+
+const taskTree = { path: "/ws/u/app/.worktrees/claw-s1", branch: "claw/s1", isolated: true, base: null };
+
+Deno.test("scratch rule names the task worktree's scratch dir and keeps the coder out of /tmp", () => {
+  const rule = buildScratchRule(taskTree, "ai-sdk");
+  assertStringIncludes(rule, "<scratch-space>");
+  assertStringIncludes(rule, "`/ws/u/app/.worktrees/claw-s1/.devx-tmp/`");
+  assertStringIncludes(rule, "never in /tmp");
+  assertStringIncludes(rule, "virtual environment");
+  // On the ai-sdk loop the Bash tool exports it.
+  assertStringIncludes(rule, "TMPDIR, TMP, TEMP and PIP_CACHE_DIR pointing there");
+});
+
+Deno.test("scratch rule without a task worktree points at the workspace root's .devx-tmp", () => {
+  assertStringIncludes(buildScratchRule(undefined), "`.devx-tmp/` at the root of your workspace");
+});
+
+Deno.test("scratch rule on the sidecar engine does not promise a TMPDIR the SDK's Bash never sets", () => {
+  const rule = buildScratchRule(taskTree, "claude-code");
+  assertEquals(rule.includes("TMPDIR"), false);
+  assertStringIncludes(rule, "mkdir -p");
+});
+
+Deno.test("buildCoderContext renders the scratch rule after the worktree rule", async () => {
+  const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: true, taskWorkspace: taskTree });
+  const wt = systemPrompt.indexOf("<worktree-hygiene>");
+  const scratch = systemPrompt.indexOf("<scratch-space>");
+  assertEquals(wt >= 0 && scratch > wt, true);
+  assertStringIncludes(systemPrompt, "/ws/u/app/.worktrees/claw-s1/.devx-tmp/");
 });

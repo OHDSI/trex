@@ -9,6 +9,7 @@
 import { constructSystemPrompt, type CoderEngine } from "./prompts.ts";
 import { resolveCoderProfile } from "./coder_profile.ts";
 import type { WorktreeBase } from "./chat_worktree.ts";
+import { SCRATCH_DIR, scratchPathFor } from "./tools/scratch.ts";
 
 export const DEFAULT_MAX_STEPS = 100;
 
@@ -93,6 +94,21 @@ export function buildWorktreeRule(ws?: TaskWorkspace | null): string {
   return `<worktree-hygiene>\nYou are already in the isolated git worktree created for this task, at ${ws.path}${branch}. It was set up for you automatically and stays the same across turns — do your work on it. ${describeBase(ws.base)} ${report}\nDo NOT create another worktree: no EnterWorktree, no \`git worktree add\`. If a skill (e.g. using-git-worktrees) says to create one, its "already in a linked worktree" case applies — skip that step. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
 }
 
+// Where throwaway files go. The shared /tmp is the server's, not the task's:
+// a log or virtualenv there is an environment change the auto-mode reviewer
+// refuses (and should), and a predictable /tmp path can be another task's
+// file. The scratch directory sits inside the workspace (tools/scratch.ts),
+// is kept out of git, and goes away with the worktree. On the ai-sdk loop the
+// Bash tool already points TMPDIR/TMP/TEMP/PIP_CACHE_DIR there; the sidecar's
+// own Bash does not, so there the coder is told to name the path itself.
+export function buildScratchRule(ws?: TaskWorkspace | null, engine: CoderEngine = "ai-sdk"): string {
+  const where = ws ? `\`${scratchPathFor(ws.path)}/\`` : `\`${SCRATCH_DIR}/\` at the root of your workspace`;
+  const env = engine === "ai-sdk"
+    ? " Your Bash commands already run with TMPDIR, TMP, TEMP and PIP_CACHE_DIR pointing there, so `mktemp`, Python's tempfile and pip use it on their own; refer to it as `$TMPDIR` or by its full path."
+    : " Create it with `mkdir -p` if it does not exist, and refer to it by its full path.";
+  return `<scratch-space>\nPut every temporary file — command output you save to grep later, logs, downloads, throwaway scripts, a Python virtual environment for running tests — in the scratch directory ${where}, never in /tmp or anywhere else outside the workspace. It is yours alone, kept out of git, and removed with the worktree.${env} Never commit anything from it.\n</scratch-space>`;
+}
+
 // Always-on preamble: the using-skills skill content is injected into
 // every session's system prompt. Loaded lazily and cached for the worker
 // lifecycle (skills/sync.ts already resolves the same plugin base path).
@@ -168,7 +184,8 @@ export async function buildCoderContext(input: CoderContextInput): Promise<Coder
       : "";
     systemPrompt =
       `<skills-protocol>\n${skillsPreamble}\n</skills-protocol>\n\n${skillsListing}${SKILL_USAGE_RULE}\n\n` +
-      `${askQuestionRule ? askQuestionRule + "\n\n" : ""}${COMMIT_HYGIENE_RULE}\n\n${buildWorktreeRule(input.taskWorkspace)}\n\n${systemPrompt}`;
+      `${askQuestionRule ? askQuestionRule + "\n\n" : ""}${COMMIT_HYGIENE_RULE}\n\n${buildWorktreeRule(input.taskWorkspace)}\n\n` +
+      `${buildScratchRule(input.taskWorkspace, input.engine ?? "ai-sdk")}\n\n${systemPrompt}`;
   }
 
   if (input.hasComponentSelection) systemPrompt += COMPONENT_SELECTION_LINE;

@@ -105,3 +105,13 @@ Deno.test("resolveWorkspace: an app workspace is nested under the user workspace
   const user = await resolveWorkspace(info("u-rw-3", {}));
   assert(app && user && app.startsWith(`${user}/`), `${app} must be under ${user}`);
 });
+
+// The auto-mode reviewer is told where the Bash tool's TMPDIR is through the
+// agent's declared scratchDir (core's toolset.ts -> auto-review.ts): it must
+// be the directory the Bash tool actually exports.
+Deno.test("the agent declares the Bash tool's scratch dir for the reviewer", async () => {
+  const agent = (await import("../agent.ts")).default as { scratchDir?: string };
+  const { SCRATCH_DIR, scratchEnv } = await import("../../functions/tools/scratch.ts");
+  assertEquals(agent.scratchDir, SCRATCH_DIR);
+  assertEquals(scratchEnv("/w").TMPDIR, `/w/${agent.scratchDir}`);
+});

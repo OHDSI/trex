@@ -580,6 +580,11 @@ Deno.test("sidecar engine: in auto mode the reviewer decides a gate before any h
   }, (k) => (k === "TREX_AUTO_REVIEW_MODEL" ? "anthropic/claude-x" : undefined));
   assertEquals(prompts.length, 1);
   assert(prompts[0].includes("rm -rf /tmp/x"));
+  // The reviewer is told where the coder works and where its scratch dir is,
+  // but not that TMPDIR points there: the SDK's own Bash does not set it.
+  assert(prompts[0].includes("Workspace (the project's working tree; the agent's tools run here): /"));
+  assert(prompts[0].includes("/.devx-tmp"));
+  assertEquals(prompts[0].includes("TMPDIR, TMP and TEMP point here"), false);
   assertEquals(envSeen, ["anthropic/claude-x"]);
   assertEquals(out.asked, 0);
   assertEquals(out.decisions.length, 1);
