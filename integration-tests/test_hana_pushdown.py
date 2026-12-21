@@ -540,7 +540,8 @@ def _run_session(mode, statements):
 
 
 def test_parameters_and_multiple_statements_keep_duckdb_results_when_on(node_factory, monkeypatch):
-    """A parameterized statement and a two-statement input are declined by the pool and return the off result."""
+    """A parameterized statement is pushed down and a two-statement input is declined by the pool; both return the
+    off result."""
     if not os.environ.get("TREXSQL_LIB"):
         pytest.skip("needs libtrexsql (TREXSQL_LIB) for ATTACH ... (TYPE hana)")
     seeder = _node(node_factory, monkeypatch, "off")
@@ -560,13 +561,95 @@ def test_parameters_and_multiple_statements_keep_duckdb_results_when_on(node_fac
             assert off_result[0] == "ok" and off_result[1], (sql, off_result)
         assert _delta(off_before, off_after) == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 0}
         assert on_before["mode"] == "on" and on_before["rewriter_loaded"]
-        # A declined statement runs unchanged, so its Arrow result is byte for byte the off one.
-        assert on_outcomes[0] == off_outcomes[0], "parameterized"
+        # A declined statement runs unchanged, so its Arrow result is byte for byte the off one; a pushed one has the
+        # same schema and rows, so it is too.
+        same = on_outcomes[0] == off_outcomes[0]
+        assert same, "parameterized"
         assert on_outcomes[1] == off_outcomes[1], "multiple statements"
-        assert on_outcomes[2][0] == "ok", on_outcomes[2]
+        assert on_outcomes[2] == off_outcomes[2], "single"
         on_delta = _delta(on_before, on_after)
-        assert on_delta == {"pushed": 1, "declined": 2, "fell_back": 0, "failed": 0}, on_delta
+        assert on_delta == {"pushed": 2, "declined": 1, "fell_back": 0, "failed": 0}, on_delta
         print(f"session API under on: {on_delta}")
+    finally:
+        seeder.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {seeder.pgwire_port})")
+        _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)
+
+
+# Parameterised reads through the session API, as (sql, values, expected outcome): "pushed" runs on HANA with the
+# values bound; "not admitted" translates, but the rewriter does not admit this execution's values, so it runs on
+# DuckDB; "declined" does not translate. The pool's session API carries every value as text (DuckDB casts it to the
+# parameter's type) and has no NULL: NULL values are bound and checked in the plugin's own HANA test
+# (test_pushdown_rewrite_binds_parameters). Every result is ordered by an integer key.
+PARAMETERISED = [
+    (f"SELECT id, s FROM h.{SCHEMA}.texts WHERE s = $1 ORDER BY id", ["apple"], "pushed"),
+    (f"SELECT id, s, s2 FROM h.{SCHEMA}.texts WHERE s = $1 OR s2 = $1 ORDER BY id", ["zebra"], "pushed"),
+    (f"SELECT id FROM h.{SCHEMA}.texts WHERE s IN ($1, $2, $3) ORDER BY id", ["banana", "Straße", "日本"], "pushed"),
+    (f"SELECT id FROM h.{SCHEMA}.texts WHERE s2 = $1 ORDER BY id", ["no such value"], "pushed"),
+    (f"SELECT id, s FROM h.{SCHEMA}.texts WHERE upper(s) = upper($1) ORDER BY id", ["BaNaNa"], "pushed"),
+    (f"SELECT id, s FROM h.{SCHEMA}.texts WHERE upper(s) = upper($1) ORDER BY id", ["straße"], "not admitted"),
+    (f"SELECT id, s FROM h.{SCHEMA}.texts WHERE upper(s) = upper($1) ORDER BY id", ["äpfel"], "not admitted"),
+    (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = $1 ORDER BY id", ["7"], "pushed"),
+    (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i IN ($1, $2) ORDER BY id", ["7", "-3"], "pushed"),
+    (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i NOT IN ($1, $2) ORDER BY id", ["7", "0"], "pushed"),
+    (f"SELECT id, b FROM h.{SCHEMA}.nums WHERE b = $1 OR id = $2 ORDER BY id", ["10000000000", "2"], "pushed"),
+    (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = $1 OR id = $1 ORDER BY id", ["2"], "pushed"),
+    (
+        f"SELECT person_id, name FROM h.{SCHEMA}.persons WHERE gender_concept_id = $1 AND year_of_birth > $2 "
+        "ORDER BY person_id",
+        ["8532", "1970"],
+        "pushed",
+    ),
+    (f"SELECT count(*) AS n FROM h.{SCHEMA}.texts WHERE s2 = $1", ["zebra"], "pushed"),
+    # DuckDB reads '07' as 7; the rewriter admits an integer only as written canonically.
+    (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = $1 ORDER BY id", ["07"], "not admitted"),
+    # Text ordering is not translated.
+    (f"SELECT id FROM h.{SCHEMA}.texts WHERE s < $1 ORDER BY id", ["bzzz"], "declined"),
+]
+
+
+def test_parameterised_reads_equal_duckdb(node_factory, monkeypatch):
+    """Parameterised reads return the off (DuckDB) result byte for byte under on, and under strict when pushed; the
+    stats count each admitted execution as pushed and each other one as declined. Under strict, an execution whose
+    values are not admitted fails as a decline."""
+    if not os.environ.get("TREXSQL_LIB"):
+        pytest.skip("needs libtrexsql (TREXSQL_LIB) for ATTACH ... (TYPE hana)")
+    seeder = _node(node_factory, monkeypatch, "off")
+    try:
+        _seed(seeder)
+        statements = [(sql, values) for sql, values, _ in PARAMETERISED]
+        expected = [outcome for _, _, outcome in PARAMETERISED]
+        off_outcomes, off_before, off_after = _run_session("off", statements)
+        on_outcomes, on_before, on_after = _run_session("on", statements)
+        strict_outcomes, strict_before, strict_after = _run_session("strict", statements)
+        assert _delta(off_before, off_after) == UNCOUNTED
+        for index, (sql, off_result) in enumerate(zip([sql for sql, _ in statements], off_outcomes)):
+            # Values are never printed: the case is named by its index and its SQL only.
+            assert off_result[0] == "ok" and off_result[1], (index, sql, off_result[0])
+            # Compared as a flag, so a failure does not print the results (they hold the values).
+            same = on_outcomes[index] == off_result
+            assert same, (index, sql, "on differs from off")
+            if expected[index] == "pushed":
+                same = strict_outcomes[index] == off_result
+                assert same, (index, sql, "strict differs from off")
+            else:
+                assert strict_outcomes[index][0] == "error", (index, sql, strict_outcomes[index][0])
+                message = strict_outcomes[index][1]
+                assert message.startswith("HANA pushdown declined: "), (index, sql, message)
+                if expected[index] == "not admitted":
+                    assert message == "HANA pushdown declined: parameter value not admitted", (index, sql, message)
+            # No value reaches an error message (values of four or more characters, which no reason contains by chance).
+            for result in (on_outcomes[index], strict_outcomes[index]):
+                if result[0] == "error":
+                    for value in statements[index][1]:
+                        assert len(value) < 4 or value not in result[1], (index, sql, "value in error")
+        pushed = expected.count("pushed")
+        on_delta = _delta(on_before, on_after)
+        assert on_delta == {"pushed": pushed, "declined": len(expected) - pushed, "fell_back": 0, "failed": 0}, on_delta
+        strict_delta = _delta(strict_before, strict_after)
+        assert strict_delta == {"pushed": pushed, "declined": len(expected) - pushed, "fell_back": 0, "failed": 0}, (
+            strict_delta
+        )
+        print(f"parameterised reads under on: {on_delta}; under strict: {strict_delta}")
     finally:
         seeder.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {seeder.pgwire_port})")
         _drop_schemas(seeder, SCHEMA, CDM_SCHEMA)
