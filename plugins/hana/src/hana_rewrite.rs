@@ -30,7 +30,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use polyglot_sql::{Dialect, DialectType, Expression, ExpressionWalk};
-use sqlrender_core::{translate_duckdb_to_hana, HanaCatalog, HanaColumn, HanaTable, TranslateError};
+use sqlrender_core::{
+    translate_duckdb_to_hana_with_params, DuckDbParamType, HanaCatalog, HanaColumn, HanaTable, ParamRule, ParamValue,
+    PushdownSql, TranslateError,
+};
 
 use crate::hana_attach_registry::{self, AttachedHana};
 use crate::hana_catalog::{catalog_engine_type, list_schemas_query, schema_columns_query, CatalogRow};
@@ -46,7 +49,9 @@ const CATALOG_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Rewrite {
     /// `sql` runs on the HANA database attached as `alias` and returns `columns` columns, in the statement's order.
-    Rewritten { alias: String, sql: String, columns: usize },
+    /// Its `?` take the statement's parameter values in `binds` order (input parameter index per `?`), when `params`
+    /// (one rule per input parameter) admits them.
+    Rewritten { alias: String, sql: String, columns: usize, binds: Vec<usize>, params: Vec<ParamRule> },
     /// The statement must run in the engine. `alias` is the HANA database it reads, when there is exactly one.
     /// `reason` names the construct, never the statement's text.
     Declined { alias: Option<String>, reason: String },
@@ -357,8 +362,20 @@ fn reason_of(error: &TranslateError) -> String {
     }
 }
 
-/// Rewrites `sql` with the attach registry and the catalog read through `source`, at `now`.
+/// Rewrites the parameterless `sql` with the attach registry and the catalog read through `source`, at `now`.
+#[cfg(test)]
 fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSource>, now: Instant) -> Rewrite {
+    rewrite_with_params(sql, &[], source, now)
+}
+
+/// Rewrites `sql`, whose `$n` has DuckDB type `params[n - 1]`, with the attach registry and the catalog read through
+/// `source`, at `now`.
+fn rewrite_with_params(
+    sql: &str,
+    params: &[DuckDbParamType],
+    source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSource>,
+    now: Instant,
+) -> Rewrite {
     let catalogs = match table_catalogs(sql) {
         Ok(catalogs) => catalogs,
         Err(reason) => return declined(None, reason),
@@ -384,7 +401,7 @@ fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSour
         failure: RefCell::new(None),
     };
     // No default schema: only `alias.schema.table` names are HANA tables (see the module documentation).
-    let translated = translate_duckdb_to_hana(sql, alias, None, &catalog);
+    let translated = translate_duckdb_to_hana_with_params(sql, alias, None, &catalog, params);
     if let Some(failure) = catalog.failure.into_inner() {
         return declined(Some(alias), failure);
     }
@@ -393,29 +410,91 @@ fn rewrite_with(sql: &str, source: &dyn Fn(&AttachedHana) -> Box<dyn CatalogSour
         Ok(pushdown) if alias.is_empty() || pushdown.sql.is_empty() || pushdown.columns == 0 => {
             declined(Some(alias).filter(|a| !a.is_empty()), "translator returned an empty statement")
         }
-        Ok(pushdown) => Rewrite::Rewritten { alias: alias.to_owned(), sql: pushdown.sql, columns: pushdown.columns },
+        Ok(pushdown) => Rewrite::Rewritten {
+            alias: alias.to_owned(),
+            sql: pushdown.sql,
+            columns: pushdown.columns,
+            binds: pushdown.binds,
+            params: pushdown.params,
+        },
         Err(error) => declined(Some(alias), reason_of(&error)),
     }
 }
 
-/// Rewrites `sql`, reading HANA's catalog over the attached database's connection.
-pub(crate) fn rewrite(sql: &str) -> Rewrite {
-    rewrite_with(
+/// Rewrites `sql`, whose `$n` has DuckDB type `params[n - 1]`, reading HANA's catalog over the attached database's
+/// connection.
+pub(crate) fn rewrite(sql: &str, params: &[DuckDbParamType]) -> Rewrite {
+    rewrite_with_params(
         sql,
+        params,
         &|attached| Box::new(HanaSource { attached: attached.clone(), connection: RefCell::new(None) }) as Box<dyn CatalogSource>,
         Instant::now(),
     )
 }
 
-/// The version of the C ABI below ([`TrexHanaPushdown`] and the `trex_hana_pushdown_*` functions). The pool uses the
-/// rewriter only when its own version is the same, so a pool and a `hana_scan` built from different sources never read
-/// each other's structs. Bump it with any change to a signature, to [`TrexHanaPushdown`] or to a function's contract.
-pub const TREX_HANA_PUSHDOWN_ABI_VERSION: u32 = 1;
+/// The decline reason for an execution whose parameter values the rewritten statement does not admit (see
+/// `PushdownSql::admits`): the execution runs in the engine.
+pub(crate) const NOT_ADMITTED: &str = "parameter value not admitted";
+
+/// Checks one execution's parameter values (`values[n - 1]` for `$n`, typed `types[n - 1]`) against a rewritten
+/// statement and, when it admits them, registers the values to bind to its `?` for session `session_id`: the token
+/// to pass to the scan, or 0 when the statement has no `?`. `Err` holds the decline reason. Every execution is checked,
+/// as `admits` requires.
+pub(crate) fn admit(
+    rewrite: &Rewrite,
+    types: &[DuckDbParamType],
+    values: &[crate::hana_pushdown_params::RawValue<'_>],
+    session_id: u64,
+) -> Result<u64, &'static str> {
+    use crate::hana_pushdown_params::{bound, duckdb_value, register, BoundParams};
+    let Rewrite::Rewritten { alias, sql, columns, binds, params } = rewrite else { return Ok(0) };
+    if types.len() != values.len() || params.len() != values.len() {
+        return Err("parameter count differs from the statement's");
+    }
+    // A value that is not used is not checked (admits skips it), so any stands in for one that cannot be read.
+    let duckdb_values: Option<Vec<ParamValue<'_>>> = params
+        .iter()
+        .zip(types.iter().zip(values))
+        .map(|(rule, (param_type, raw))| if rule.used { duckdb_value(*param_type, *raw) } else { Some(ParamValue::Null) })
+        .collect();
+    let push = PushdownSql { sql: sql.clone(), columns: *columns, binds: binds.clone(), params: params.clone() };
+    let Some(duckdb_values) = duckdb_values.filter(|v| push.admits(v)) else { return Err(NOT_ADMITTED) };
+    if binds.is_empty() {
+        return Ok(0);
+    }
+    let bound_values = binds
+        .iter()
+        .map(|&index| duckdb_values.get(index).copied().map(bound))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("translator bound a parameter the statement does not have")?;
+    Ok(register(BoundParams { session_id, alias: alias.clone(), query: sql.clone(), values: bound_values }))
+}
+
+/// The version of the C ABI below ([`TrexHanaPushdown`], [`TrexHanaParam`] and the `trex_hana_pushdown_*` functions).
+/// The pool uses the rewriter only when its own version is the same, so a pool and a `hana_scan` built from different
+/// sources never read each other's structs. Bump it with any change to a signature, to a struct or to a function's
+/// contract. Version 2 added parameters.
+pub const TREX_HANA_PUSHDOWN_ABI_VERSION: u32 = 2;
 
 /// Returns [`TREX_HANA_PUSHDOWN_ABI_VERSION`].
 #[no_mangle]
 pub extern "C" fn trex_hana_pushdown_abi_version() -> u32 {
     TREX_HANA_PUSHDOWN_ABI_VERSION
+}
+
+/// One parameter of a statement given to [`trex_hana_pushdown_rewrite`]: its DuckDB type and this execution's value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrexHanaParam {
+    /// The type DuckDB binds the parameter to: 1 VARCHAR, 2 TINYINT, 3 SMALLINT, 4 INTEGER, 5 BIGINT, 0 any other
+    /// (a statement that uses such a parameter is declined).
+    pub type_code: u32,
+    /// Nonzero for SQL NULL; the value is then not read.
+    pub is_null: u32,
+    /// The value as text (`value_len` bytes of UTF-8, not NUL-terminated), as DuckDB is given it: an integer
+    /// parameter's text is cast by DuckDB.
+    pub value_ptr: *const u8,
+    pub value_len: usize,
 }
 
 /// The result of [`trex_hana_pushdown_rewrite`]. Every pointer is null or owns `len` bytes of UTF-8 (not
@@ -430,9 +509,13 @@ pub struct TrexHanaPushdown {
     pub hana_sql_len: usize,
     /// The number of columns the HANA statement returns (aliased `c1` … `cN`), when rewritten.
     pub columns: usize,
-    /// Why the statement was declined, when declined. Names a construct, never the statement's text.
+    /// Why the statement was declined, when declined. Names a construct, never the statement's text or a value.
     pub reason_ptr: *mut u8,
     pub reason_len: usize,
+    /// When rewritten and the HANA statement has `?`: the token under which this execution's values are kept for the
+    /// scan (`trex_hana_scan_attached(…, params => '<token>')`), until [`trex_hana_pushdown_release_params`] drops
+    /// them. 0 otherwise. [`trex_hana_pushdown_free`] does not drop them.
+    pub params_token: u64,
 }
 
 const EMPTY: TrexHanaPushdown = TrexHanaPushdown {
@@ -443,6 +526,7 @@ const EMPTY: TrexHanaPushdown = TrexHanaPushdown {
     columns: 0,
     reason_ptr: std::ptr::null_mut(),
     reason_len: 0,
+    params_token: 0,
 };
 
 /// An owned copy of `text` for the C side: (pointer, length), or (null, 0) for `None`.
@@ -465,46 +549,100 @@ unsafe fn release(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Rewrites the DuckDB statement `sql` (`sql_len` bytes of UTF-8) into HANA SQL. Returns 1 when rewritten (alias,
-/// SQL and column count set), 0 when declined (reason set, alias when known), including for invalid input. `out` is
-/// overwritten without freeing what it held; free it with [`trex_hana_pushdown_free`]. Never unwinds. Safe to call
-/// from many threads at once: the registry and the catalog caches are behind locks, and each call reads HANA over its
-/// own connection. Input holding more than one statement is declined.
+/// The types and values of `params`; `None` for a value that is not UTF-8 (or null without `is_null`).
 ///
 /// # Safety
-/// `sql` points to `sql_len` readable bytes (or is null), and `out` to a writable [`TrexHanaPushdown`] (or is null).
+/// Each parameter's `value_ptr` points to `value_len` readable bytes, unless `is_null` is set.
+unsafe fn read_params<'a>(params: &'a [TrexHanaParam]) -> (Vec<sqlrender_core::DuckDbParamType>, Option<Vec<Option<&'a str>>>) {
+    let types = params.iter().map(|p| crate::hana_pushdown_params::param_type(p.type_code)).collect();
+    let values = params
+        .iter()
+        .map(|p| {
+            if p.is_null != 0 {
+                return Some(None);
+            }
+            if p.value_ptr.is_null() {
+                return (p.value_len == 0).then_some(Some(""));
+            }
+            std::str::from_utf8(std::slice::from_raw_parts(p.value_ptr, p.value_len)).ok().map(Some)
+        })
+        .collect();
+    (types, values)
+}
+
+/// Rewrites the DuckDB statement `sql` (`sql_len` bytes of UTF-8) into HANA SQL, for one execution in pool session
+/// `session_id` with the `params_len` parameters at `params` (`$n` is `params[n - 1]`; null when there are none).
+/// Returns 1 when rewritten (alias, SQL, column count and, for a statement with `?`, the parameter token set), 0 when
+/// declined (reason set, alias when known), including for invalid input and for values the rewritten statement does
+/// not admit (reason "parameter value not admitted": the execution must run in the engine). `out` is overwritten
+/// without freeing what it held; free it with [`trex_hana_pushdown_free`], and release a nonzero token with
+/// [`trex_hana_pushdown_release_params`] once the statement has run. Never unwinds. Safe to call from many threads at
+/// once: the registry and the catalog caches are behind locks, and each call reads HANA over its own connection.
+/// Input holding more than one statement is declined.
+///
+/// # Safety
+/// `sql` points to `sql_len` readable bytes (or is null), `params` to `params_len` [`TrexHanaParam`] whose values
+/// are readable (or is null with `params_len` 0), and `out` to a writable [`TrexHanaPushdown`] (or is null).
 #[no_mangle]
-pub unsafe extern "C" fn trex_hana_pushdown_rewrite(sql: *const u8, sql_len: usize, out: *mut TrexHanaPushdown) -> i32 {
+pub unsafe extern "C" fn trex_hana_pushdown_rewrite(
+    sql: *const u8,
+    sql_len: usize,
+    session_id: u64,
+    params: *const TrexHanaParam,
+    params_len: usize,
+    out: *mut TrexHanaPushdown,
+) -> i32 {
     if out.is_null() {
         return 0;
     }
     out.write(EMPTY);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         if sql.is_null() {
-            return declined(None, "no statement");
+            return (declined(None, "no statement"), 0);
         }
+        let params: &[TrexHanaParam] = match (params.is_null(), params_len) {
+            (_, 0) => &[],
+            (true, _) => return (declined(None, "parameters missing"), 0),
+            (false, len) => std::slice::from_raw_parts(params, len),
+        };
         let bytes = std::slice::from_raw_parts(sql, sql_len);
-        match std::str::from_utf8(bytes) {
-            // Not logged here: the pool logs every decline once, with its reason and the statement's hash.
-            Ok(text) => rewrite(text),
-            Err(_) => declined(None, "statement is not UTF-8"),
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return (declined(None, "statement is not UTF-8"), 0);
+        };
+        let (types, values) = read_params(params);
+        // Not logged here: the pool logs every decline once, with its reason and the statement's hash.
+        let outcome = rewrite(text, &types);
+        let Rewrite::Rewritten { alias, .. } = &outcome else { return (outcome, 0) };
+        let Some(values) = values else { return (declined(Some(alias), NOT_ADMITTED), 0) };
+        match admit(&outcome, &types, &values, session_id) {
+            Ok(token) => (outcome, token),
+            Err(reason) => (declined(Some(alias), reason), 0),
         }
     }))
-    .unwrap_or_else(|_| declined(None, "internal error in the HANA rewriter"));
+    .unwrap_or_else(|_| (declined(None, "internal error in the HANA rewriter"), 0));
     let result = &mut *out;
     match outcome {
-        Rewrite::Rewritten { alias, sql, columns } => {
+        (Rewrite::Rewritten { alias, sql, columns, .. }, token) => {
             (result.alias_ptr, result.alias_len) = export(Some(alias));
             (result.hana_sql_ptr, result.hana_sql_len) = export(Some(sql));
             result.columns = columns;
+            result.params_token = token;
             1
         }
-        Rewrite::Declined { alias, reason } => {
+        (Rewrite::Declined { alias, reason }, _) => {
             (result.alias_ptr, result.alias_len) = export(alias);
             (result.reason_ptr, result.reason_len) = export(Some(reason));
             0
         }
     }
+}
+
+/// Drops the parameter values kept under `token` by [`trex_hana_pushdown_rewrite`]. Returns 1 when there were any.
+/// The pool calls it once the pushed statement has run (or will not run). Never unwinds; safe to call from many
+/// threads at once.
+#[no_mangle]
+pub extern "C" fn trex_hana_pushdown_release_params(token: u64) -> i32 {
+    catch_unwind(|| crate::hana_pushdown_params::release(token) as i32).unwrap_or(0)
 }
 
 /// Classifies the DuckDB input `sql` (`sql_len` bytes of UTF-8, one or more statements) by its table names, for the
@@ -664,7 +802,7 @@ mod tests {
             "SELECT person_id FROM rw_single.cdm.person WHERE year_of_birth > 1980 ORDER BY person_id",
             FakeSource::cdm(),
         );
-        let Rewrite::Rewritten { alias, sql, columns } = outcome else { panic!("not rewritten: {outcome:?}") };
+        let Rewrite::Rewritten { alias, sql, columns, .. } = outcome else { panic!("not rewritten: {outcome:?}") };
         assert_eq!(alias, "rw_single");
         assert_eq!(columns, 1);
         assert!(sql.contains(r#""CDM"."PERSON""#), "{sql}");
@@ -1082,7 +1220,7 @@ mod tests {
 
         // Declined with the alias, for the failed catalog read; the reason does not carry the URL.
         let sql = "SELECT person_id FROM rw_abi.cdm.person";
-        let rewritten = unsafe { trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), &mut out) };
+        let rewritten = unsafe { trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), 0, std::ptr::null(), 0, &mut out) };
         assert_eq!(rewritten, 0);
         assert_eq!(text(out.alias_ptr, out.alias_len).as_deref(), Some("rw_abi"));
         let reason = text(out.reason_ptr, out.reason_len).expect("reason");
@@ -1097,13 +1235,109 @@ mod tests {
 
         // Not UTF-8, null input, null output.
         let bad = [0xffu8, 0xfe];
-        assert_eq!(unsafe { trex_hana_pushdown_rewrite(bad.as_ptr(), bad.len(), &mut out) }, 0);
+        assert_eq!(unsafe { trex_hana_pushdown_rewrite(bad.as_ptr(), bad.len(), 0, std::ptr::null(), 0, &mut out) }, 0);
         assert_eq!(text(out.reason_ptr, out.reason_len).as_deref(), Some("statement is not UTF-8"));
         assert!(out.alias_ptr.is_null());
         unsafe { trex_hana_pushdown_free(&mut out) };
-        assert_eq!(unsafe { trex_hana_pushdown_rewrite(std::ptr::null(), 0, &mut out) }, 0);
+        assert_eq!(unsafe { trex_hana_pushdown_rewrite(std::ptr::null(), 0, 0, std::ptr::null(), 0, &mut out) }, 0);
         unsafe { trex_hana_pushdown_free(&mut out) };
-        assert_eq!(unsafe { trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), std::ptr::null_mut()) }, 0);
+        assert_eq!(
+            unsafe { trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), 0, std::ptr::null(), 0, std::ptr::null_mut()) },
+            0
+        );
         unsafe { trex_hana_pushdown_free(std::ptr::null_mut()) };
+        // Parameters announced but missing.
+        assert_eq!(unsafe { trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), 0, std::ptr::null(), 1, &mut out) }, 0);
+        assert_eq!(text(out.reason_ptr, out.reason_len).as_deref(), Some("parameters missing"));
+        unsafe { trex_hana_pushdown_free(&mut out) };
+        assert_eq!(out.params_token, 0);
+    }
+
+    /// PERSON of [`FakeSource::cdm`] with a text column.
+    fn cdm_with_name() -> FakeSource {
+        let source = FakeSource::cdm();
+        let person = HanaTable {
+            name: "PERSON".to_owned(),
+            columns: vec![column("PERSON_ID", "BIGINT"), column("YEAR_OF_BIRTH", "INTEGER"), column("NAME", "NVARCHAR")],
+        };
+        FakeSource { objects: HashMap::from([("CDM".to_owned(), vec![person])]), ..source }
+    }
+
+    /// Rewrites `sql` with parameters of `types` after the engine listed and bound `source`.
+    fn rewrite_fake_params(sql: &str, types: &[DuckDbParamType], source: FakeSource) -> Rewrite {
+        for alias in table_catalogs(sql).unwrap_or_default() {
+            if hana_attach_registry::lookup(&alias).is_some() {
+                engine_lists(&alias, &source);
+            }
+        }
+        rewrite_with_params(sql, types, &sources(source), Instant::now())
+    }
+
+    #[test]
+    fn parameters_are_admitted_per_execution_and_bound_per_question_mark() {
+        use crate::hana_pushdown_params::{lookup, release, Bound};
+        use DuckDbParamType::{Integer, Varchar};
+        register("rw_params", "hdbsql://u:p@h:30015/HDB", None, None);
+        let types = [Integer, Integer, Varchar];
+        let outcome = rewrite_fake_params(
+            "SELECT person_id FROM rw_params.cdm.person \
+             WHERE year_of_birth IN ($1, $2) OR year_of_birth = $1 OR upper(name) = upper($3) ORDER BY person_id",
+            &types,
+            cdm_with_name(),
+        );
+        let Rewrite::Rewritten { sql, binds, params, .. } = &outcome else { panic!("not rewritten: {outcome:?}") };
+        assert_eq!(params.len(), 3);
+        assert_eq!(binds.iter().filter(|&&b| b == 0).count(), 2, "repeated $1 binds twice: {binds:?}");
+        assert_eq!(binds.len(), sql.matches('?').count());
+        assert!(!sql.contains("1980"));
+
+        // Admitted: values kept under a token, one per `?` in `binds` order, NULL included.
+        let token = admit(&outcome, &types, &[Some("1980"), None, Some("Ann")], 5).expect("admitted");
+        assert_ne!(token, 0);
+        let kept = lookup(token, 5, "RW_PARAMS", sql).expect("kept for the statement");
+        let expected: Vec<Bound> = binds
+            .iter()
+            .map(|&b| [Bound::Integer(1980), Bound::Null, Bound::Text("Ann".into())][b].clone())
+            .collect();
+        assert_eq!(kept.values, expected);
+        assert!(release(token));
+
+        // Checked again on every execution: a non-ASCII value under upper, an integer DuckDB would read differently
+        // or out of range, a missing value.
+        for values in [
+            vec![Some("1980"), Some("1990"), Some("İ")],
+            vec![Some("01980"), Some("1990"), Some("ann")],
+            vec![Some("1980"), Some("4294967296"), Some("ann")],
+            vec![Some("1980"), Some("x"), Some("ann")],
+        ] {
+            assert_eq!(admit(&outcome, &types, &values, 5), Err(NOT_ADMITTED), "{:?}", values.len());
+        }
+        assert!(admit(&outcome, &types, &[Some("1980"), Some("1990")], 5).is_err());
+    }
+
+    #[test]
+    fn parameters_of_other_types_decline() {
+        register("rw_params_other", "hdbsql://u:p@h:30015/HDB", None, None);
+        let outcome = rewrite_fake_params(
+            "SELECT person_id FROM rw_params_other.cdm.person WHERE year_of_birth = $1",
+            &[DuckDbParamType::Other],
+            cdm_with_name(),
+        );
+        assert!(matches!(outcome, Rewrite::Declined { .. }), "{outcome:?}");
+        // Without types, a parameter declines as before.
+        let outcome = rewrite_fake_params(
+            "SELECT person_id FROM rw_params_other.cdm.person WHERE year_of_birth = $1",
+            &[],
+            cdm_with_name(),
+        );
+        assert!(matches!(outcome, Rewrite::Declined { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn parameterless_statements_need_no_token() {
+        register("rw_params_none", "hdbsql://u:p@h:30015/HDB", None, None);
+        let outcome = rewrite_fake_params("SELECT person_id FROM rw_params_none.cdm.person", &[], cdm_with_name());
+        assert!(matches!(outcome, Rewrite::Rewritten { .. }), "{outcome:?}");
+        assert_eq!(admit(&outcome, &[], &[], 1), Ok(0));
     }
 }

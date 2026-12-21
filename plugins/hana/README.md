@@ -44,8 +44,8 @@ query is then a candidate while a HANA catalog is attached, and fails.
 
 A statement is pushed down only when all of these hold:
 
-- It is a single, parameterless `SELECT` or `WITH … SELECT` (one statement, no `$1` / `?` parameters), outside an
-  explicit transaction.
+- It is a single `SELECT` or `WITH … SELECT` (one statement), outside an explicit transaction. Its parameters, if
+  any, are `$n` of a type DuckDB binds to VARCHAR or an integer type (see Parameters below).
 - Every table it reads belongs to the same attached HANA catalog and is written with three parts,
   `<alias>.<schema>.<table>`.
 - No name in it may refer to a temporary table or view of the session.
@@ -58,13 +58,34 @@ A statement is pushed down only when all of these hold:
 
 Anything else declines and runs on the DuckDB path (`on`) or fails (`strict`). Typical reasons:
 
-- parameters, more than one statement, an explicit transaction;
+- a parameter of another type (or one DuckDB cannot type), `?` or named parameters, a parameter where the
+  translator has no verified translation for it (text ordering, `LIKE`, `LIMIT`, …), more than one statement, an
+  explicit transaction;
+- parameter values the translation does not admit (below);
 - tables of two HANA catalogs, or of a HANA catalog and another catalog (a local table, Postgres, …);
 - one- or two-part table names, or a name that may refer to a temporary table;
 - a construct the translator has no verified translation for (the reason names the construct);
 - a schema or table the engine has not listed, an object HANA no longer has, columns that differ from the engine's
   binding, or a table whose column names differ only in case;
 - the attached catalog was detached, or HANA's catalog could not be read.
+
+### Parameters
+
+For a statement with parameters, the pool reads the type DuckDB binds each `$n` to (VARCHAR, TINYINT, SMALLINT,
+INTEGER, BIGINT; anything else declines when used) and the translator writes each as a typed `?`
+(`CAST(? AS NVARCHAR(5000))`, `CAST(? AS INTEGER)`, `CAST(? AS BIGINT)`). The statement is translated and its
+values checked on every execution (sqlrender-core's `admits`). Values it does not admit decline that execution only,
+which then runs on the DuckDB path (`on`, counted as `declined`) or fails (`strict`, "parameter value not admitted"):
+
+- a text longer than 5000 UTF-16 units, a text with a NUL character, or a non-ASCII text under `upper`;
+- an integer out of its type's range, or written in any other way than an optional `-` and digits without a
+  leading zero (DuckDB also reads `+1`, `01`, ` 1` or `1.0` as 1; those run on DuckDB).
+
+Admitted values stay in `hana_scan` under a random token until the pushed statement has run; the scan
+(`trex_hana_scan_attached(…, params => '<token>')`) binds them with exact types, text as NVARCHAR, integers as the
+`?`'s declared type, NULL as a typed NULL, a repeated `$n` once per `?`. A token binds only to the HANA statement,
+database and pool session it was made for. Values never appear in SQL text, logs, errors or stats; HANA errors of
+a statement with parameters keep only their error code.
 
 ### Case twins
 
@@ -85,7 +106,7 @@ One row of process-wide counters since start:
 | Column | Meaning |
 |---|---|
 | `pushed` | Statements that ran on HANA. |
-| `declined` | Candidates the pool or the rewriter declined. |
+| `declined` | Candidates the pool or the rewriter declined, including executions whose parameter values were not admitted. |
 | `fell_back` | Pushed statements that failed on HANA and then ran on the DuckDB path (`on`). |
 | `failed` | Pushed statements that failed and returned the error (`strict`, or the session could not run the fallback). |
 | `mode` | `off`, `on` or `strict`. |

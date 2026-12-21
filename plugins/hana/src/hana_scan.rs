@@ -14,7 +14,8 @@ use duckdb_neo::{
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use crate::v2_util::{arg_string, arg_varchar, bind_error, exec_error, positional};
-use hdbconnect::{Connection as HanaConnection, ResultSet, Row};
+use hdbconnect::{Connection as HanaConnection, PreparedStatement, ResultSet, Row};
+use crate::hana_pushdown_params::BoundParams;
 use crate::hana_pushdown::{filter_sql, plain_table_source, superset_filter_sql, table_select, FilterColumns};
 use std::fmt;
 use std::env;
@@ -320,6 +321,8 @@ pub struct HanaScanBindData {
     pub filterable_cols: Vec<bool>,
     /// HANA predicates the scan has taken over from the engine; only ever set for a whole-table scan.
     pub pushed_filters: Arc<Mutex<Vec<String>>>,
+    /// The values bound to the `?` of `query`, for a pushed-down statement with parameters. Never printed.
+    pub(crate) params: Option<Arc<BoundParams>>,
 }
 
 /// One column of the scan's output: the position of its value in a fetched row, and how to write it.
@@ -334,6 +337,9 @@ struct ScanCursor {
     rows: ResultSet,
     rows_read: usize,
     exhausted: bool,
+    /// The statement `rows` came from, when it ran with parameters: kept open until the rows are read (declared
+    /// after `rows`, so it is dropped after them).
+    _statement: Option<PreparedStatement>,
 }
 
 pub struct HanaScanInitData {
@@ -562,13 +568,24 @@ pub fn safe_hana_connect(url: String) -> Result<HanaConnection, Box<dyn Error>> 
 
 /// The result columns of `query` as the scan binds them: the name and HANA wire type of each, read from the
 /// metadata of a probe that returns no rows, so binding an expensive query (an aggregate, say) does not run it.
-fn probe_columns(connection: &HanaConnection, query: &str) -> Result<Vec<(String, hdbconnect::TypeId)>, String> {
-    connection
-        .prepare(query)
-        .map_err(|e| format!("Query prepare failed: {:?}", e))?;
-    let result_set = connection
-        .query(format!("SELECT * FROM ({}) AS subquery LIMIT 0", query))
-        .map_err(|e| format!("Schema detection failed: {:?}", e))?;
+/// With `params`, the probe runs with them bound to `query`'s `?`, and errors do not carry HANA's text.
+fn probe_columns(
+    connection: &HanaConnection,
+    query: &str,
+    params: Option<&BoundParams>,
+) -> Result<Vec<(String, hdbconnect::TypeId)>, String> {
+    let probe = format!("SELECT * FROM ({}) AS subquery LIMIT 0", query);
+    let result_set = match params {
+        Some(params) => crate::hana_pushdown_params::run(connection, &probe, &params.values)?.0,
+        None => {
+            connection
+                .prepare(query)
+                .map_err(|e| format!("Query prepare failed: {:?}", e))?;
+            connection
+                .query(probe)
+                .map_err(|e| format!("Schema detection failed: {:?}", e))?
+        }
+    };
     // metadata() clones an Arc, so the probe ResultSet can be dropped immediately. Releasing its cursor here is
     // required because init reuses this same pooled connection for the real query.
     let metadata = result_set.metadata();
@@ -590,7 +607,7 @@ pub(crate) fn engine_type(hana_type: hdbconnect::TypeId) -> LogicalTypeId {
 /// The columns the scan of `query` binds to, with their engine types; an error when the query cannot be probed
 /// (the scan then falls back to a single VARCHAR column).
 pub fn scan_columns(connection: &HanaConnection, query: &str) -> Result<Vec<(String, LogicalTypeId)>, String> {
-    Ok(probe_columns(connection, query)?
+    Ok(probe_columns(connection, query, None)?
         .into_iter()
         .map(|(name, hana_type)| (name, engine_type(hana_type)))
         .collect())
@@ -616,7 +633,7 @@ impl HanaScanVTab {
         let query = arg_string(arguments, 0)?;
         let url = arg_string(arguments, 1)?;
         let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
-        Self::bind_query(&query, url, session_id)
+        Self::bind_query(&query, url, session_id, None)
     }
 
     /// Bind data for running `query` on the HANA system at `url`, with the result columns probed from HANA.
@@ -624,6 +641,7 @@ impl HanaScanVTab {
         query: &str,
         url: String,
         session_id: u64,
+        params: Option<Arc<BoundParams>>,
     ) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         // Strip trailing semicolons/whitespace. A trailing ';' breaks the
         // schema-detection wrap `SELECT * FROM (<query>) AS subquery LIMIT 0`,
@@ -651,7 +669,7 @@ impl HanaScanVTab {
             )
         };
         let (column_names, column_types, temporal_cols, filterable_cols) = match crate::hana_session_pool::get_or_create(session_id, &url) {
-            Ok(connection) => match probe_columns(&connection, &query) {
+            Ok(connection) => match probe_columns(&connection, &query, params.as_deref()) {
                 Ok(columns) if !columns.is_empty() => {
                     let mut names = Vec::with_capacity(columns.len());
                     let mut types = Vec::with_capacity(columns.len());
@@ -694,6 +712,7 @@ impl HanaScanVTab {
             session_id,
             filterable_cols,
             pushed_filters: Arc::new(Mutex::new(Vec::new())),
+            params,
         })
     }
 
@@ -762,13 +781,22 @@ impl HanaScanVTab {
                     .unwrap_or(10_000_000);
                 // Never the query's text: with pushdown it holds a user statement's literals.
                 hana_debug!("SCAN", "Running a query of {} bytes for {} columns", query.len(), columns.len());
-                match connection.query(&query) {
-                    Ok(rows) => Ok(HanaScanInitData {
+                let executed = match &bind_data_ref.params {
+                    // HANA's error text may quote a bound value: only its code is kept.
+                    Some(params) => crate::hana_pushdown_params::run(&connection, &query, &params.values)
+                        .map(|(rows, statement)| (rows, Some(statement))),
+                    None => connection
+                        .query(&query)
+                        .map(|rows| (rows, None))
+                        .map_err(|e| format!("Query execution failed: {:?}", e)),
+                };
+                match executed {
+                    Ok((rows, statement)) => Ok(HanaScanInitData {
                         columns,
                         max_rows,
-                        cursor: Mutex::new(ScanCursor { rows, rows_read: 0, exhausted: false }),
+                        cursor: Mutex::new(ScanCursor { rows, rows_read: 0, exhausted: false, _statement: statement }),
                     }),
-                    Err(e) => Err(HanaError::new(&format!("Query execution failed: {:?}", e))),
+                    Err(e) => Err(HanaError::new(&e)),
                 }
             }
             None => {
@@ -991,8 +1019,10 @@ impl TableFilterPushdownCallbacks for HanaScanVTab {
     }
 }
 
-/// `trex_hana_scan_attached(alias, hana_sql [, session_id => ...])`: runs one HANA read statement on the HANA system
-/// attached as `alias`, so the statement does not carry credentials. Rows are read as `trex_hana_scan` reads them.
+/// `trex_hana_scan_attached(alias, hana_sql [, session_id => ...] [, params => ...])`: runs one HANA read statement on
+/// the HANA system attached as `alias`, so the statement does not carry credentials. Rows are read as `trex_hana_scan`
+/// reads them. `params` is the token under which the pool's pushdown kept the values for `hana_sql`'s `?` (see
+/// `trex_hana_pushdown_rewrite`); they are bound only to the statement, database and session they were kept for.
 pub struct HanaScanAttachedVTab;
 
 impl HanaScanAttachedVTab {
@@ -1005,17 +1035,30 @@ impl HanaScanAttachedVTab {
                     .default_value(String::new())
                     .kind(FunctionParameterKind::Named),
             )
+            .param(
+                FunctionParameter::new::<Any>("params")
+                    .default_value(String::new())
+                    .kind(FunctionParameterKind::Named),
+            )
     }
 
     fn bind_inner(context: &Context, arguments: &[BindArgument]) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         let alias = arg_string(arguments, 0)?;
         let query = arg_string(arguments, 1)?;
         let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
+        let token = crate::hana_pushdown_params::parse_token(&arg_varchar(context, arguments, 3)?).map_err(|e| HanaError::new(&e))?;
         if !crate::hana_passthrough::is_single_read(&query) {
             return Err(HanaError::new("trex_hana_scan_attached runs a single SELECT or WITH query"));
         }
         let attached = crate::hana_attach_registry::resolve(&alias)?;
-        HanaScanVTab::bind_query(&query, attached.url, session_id)
+        let params = match token {
+            None => None,
+            Some(token) => Some(
+                crate::hana_pushdown_params::lookup(token, session_id, &alias, query.trim_end().trim_end_matches(';').trim_end())
+                    .ok_or_else(|| HanaError::new("no pushdown parameters for this statement"))?,
+            ),
+        };
+        HanaScanVTab::bind_query(&query, attached.url, session_id, params)
     }
 }
 
@@ -1287,6 +1330,7 @@ mod tests {
             session_id: 0,
             filterable_cols: vec![true, true],
             pushed_filters: Arc::new(Mutex::new(Vec::new())),
+            params: None,
         };
         let cloned = bind_data.clone();
         assert_eq!(bind_data.url, cloned.url);
