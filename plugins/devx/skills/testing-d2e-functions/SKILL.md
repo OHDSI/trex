@@ -9,6 +9,10 @@ For what a function IS (location, runtime, routing, auth, data access), see the
 `d2e` skill. This covers how to **test** one against the local d2e stack.
 
 ## Where you are
+**The stack under test is always this local one** — `https://localhost:41100` (the
+gateway) and `http://localhost:33001` (trex). "The deployed version", "the live route" and
+"the baseline" all mean it. Don't ask anyone which deployment or URL to use.
+
 You run **inside the trex container** (`d2e-trex`). There is no `docker` CLI or socket
 here, so any step that says "restart trex" or "docker exec into X" is not something you
 can do — report it instead of trying.
