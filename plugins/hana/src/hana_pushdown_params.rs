@@ -89,7 +89,7 @@ pub(crate) fn bound(value: ParamValue<'_>) -> Bound {
 }
 
 /// `values` as HANA values for the input parameters `descriptors` describes: text as a string, an integer as the
-/// declared integer type, NULL as a NULL of the parameter's type. `Err` names the mismatch, never a value.
+/// declared integer type (INTEGER or BIGINT), NULL as a NULL of the parameter's type. `Err` names the mismatch, never a value.
 pub(crate) fn hdb_values(values: &[Bound], descriptors: &ParameterDescriptors) -> Result<Vec<HdbValue<'static>>, String> {
     let types: Vec<TypeId> = descriptors.iter_in().map(|descriptor| descriptor.type_id()).collect();
     if types.len() != values.len() {
@@ -108,10 +108,9 @@ pub(crate) fn hdb_values(values: &[Bound], descriptors: &ParameterDescriptors) -
                 }
                 (Bound::Integer(number), TypeId::BIGINT) => HdbValue::BIGINT(*number),
                 (Bound::Integer(number), TypeId::INT) => HdbValue::INT(i32::try_from(*number).map_err(|_| mismatch())?),
-                (Bound::Integer(number), TypeId::SMALLINT) => {
-                    HdbValue::SMALLINT(i16::try_from(*number).map_err(|_| mismatch())?)
-                }
-                (Bound::Integer(number), TypeId::TINYINT) => HdbValue::TINYINT(u8::try_from(*number).map_err(|_| mismatch())?),
+                // No SMALLINT or TINYINT arm: the translator writes every integer parameter as CAST(? AS INTEGER)
+                // (TINYINT, SMALLINT, INTEGER) or CAST(? AS BIGINT), so HANA describes it as INT or BIGINT. Any
+                // other descriptor is a mismatch, which fails the pushed statement (`on` then runs it on DuckDB).
                 _ => return Err(mismatch()),
             })
         })

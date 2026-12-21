@@ -604,6 +604,17 @@ PARAMETERISED = [
     (f"SELECT id, i FROM h.{SCHEMA}.nums WHERE i = $1 ORDER BY id", ["07"], "not admitted"),
     # Text ordering is not translated.
     (f"SELECT id FROM h.{SCHEMA}.texts WHERE s < $1 ORDER BY id", ["bzzz"], "declined"),
+    # Arithmetic: DuckDB types the parameter from its use and binds the text as a literal. `i + $1` cannot be typed
+    # (INTEGER or DATE) and fails on DuckDB itself; `$1 * i` cannot be typed either but runs; coalesce types it
+    # INTEGER.
+    (f"SELECT id, i + $1 AS v FROM h.{SCHEMA}.nums ORDER BY id", ["5"], "error"),
+    (f"SELECT id, $1 * i AS v FROM h.{SCHEMA}.nums ORDER BY id", ["3"], "declined"),
+    (f"SELECT id, coalesce(i, $1) AS v FROM h.{SCHEMA}.nums ORDER BY id", ["42"], "pushed"),
+    # HANA SMALLINT and TINYINT columns are SMALLINT in DuckDB: a SMALLINT parameter, bound as INTEGER on HANA. A
+    # value beyond SMALLINT is a conversion error on DuckDB and is not admitted.
+    (f"SELECT id, sm FROM h.{SCHEMA}.smalls WHERE sm = $1 ORDER BY id", ["-32768"], "pushed"),
+    (f"SELECT id, ti FROM h.{SCHEMA}.smalls WHERE ti = $1 ORDER BY id", ["255"], "pushed"),
+    (f"SELECT id, sm FROM h.{SCHEMA}.smalls WHERE sm = $1 ORDER BY id", ["40000"], "error"),
 ]
 
 
@@ -623,8 +634,12 @@ def test_parameterised_reads_equal_duckdb(node_factory, monkeypatch):
         strict_outcomes, strict_before, strict_after = _run_session("strict", statements)
         assert _delta(off_before, off_after) == UNCOUNTED
         for index, (sql, off_result) in enumerate(zip([sql for sql, _ in statements], off_outcomes)):
-            # Values are never printed: the case is named by its index and its SQL only.
-            assert off_result[0] == "ok" and off_result[1], (index, sql, off_result[0])
+            # Values are never printed: the case is named by its index and its SQL only. An "error" case fails on DuckDB
+            # itself (DuckDB's own message, which may quote the value, is not printed).
+            if expected[index] == "error":
+                assert off_result[0] == "error", (index, sql, off_result[0])
+            else:
+                assert off_result[0] == "ok" and off_result[1], (index, sql, off_result[0])
             # Compared as a flag, so a failure does not print the results (they hold the values).
             same = on_outcomes[index] == off_result
             assert same, (index, sql, "on differs from off")
@@ -634,14 +649,16 @@ def test_parameterised_reads_equal_duckdb(node_factory, monkeypatch):
             else:
                 assert strict_outcomes[index][0] == "error", (index, sql, strict_outcomes[index][0])
                 message = strict_outcomes[index][1]
+                # The leak check runs before any assertion that prints the message. Under strict every non-pushed
+                # case fails with the pool's own decline, whose reason must not hold a value; a value of any length
+                # must not appear in it as a word of its own (a short value such as "7" may be part of a longer
+                # word). Under on, a declined case returns DuckDB's own result or error, identical to off.
+                for value in statements[index][1]:
+                    pattern = r"(?<![\w])" + re.escape(value) + r"(?![\w])"
+                    assert not re.search(pattern, message), (index, sql, "value in the strict error")
                 assert message.startswith("HANA pushdown declined: "), (index, sql, message)
                 if expected[index] == "not admitted":
                     assert message == "HANA pushdown declined: parameter value not admitted", (index, sql, message)
-            # No value reaches an error message (values of four or more characters, which no reason contains by chance).
-            for result in (on_outcomes[index], strict_outcomes[index]):
-                if result[0] == "error":
-                    for value in statements[index][1]:
-                        assert len(value) < 4 or value not in result[1], (index, sql, "value in error")
         pushed = expected.count("pushed")
         on_delta = _delta(on_before, on_after)
         assert on_delta == {"pushed": pushed, "declined": len(expected) - pushed, "fell_back": 0, "failed": 0}, on_delta

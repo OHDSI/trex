@@ -126,3 +126,5 @@ a fallback or failure is logged as a warning with the hash. The scan that runs a
 HANA SQL nor HANA's error text, which can quote it: a failed column probe or connection is logged without the
 error, and at debug level a scan logs only the query's length. Logs never carry the statement's SQL text, its
 literals or parameter values, or the connection URL.
+HANA's own server-side traces (SQL trace, expensive statements trace) may record bound parameter values when they
+are enabled on the HANA system; that is a HANA setting outside trex.
