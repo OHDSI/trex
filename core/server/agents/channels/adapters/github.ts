@@ -61,6 +61,7 @@ import { splitGitHubCommentBody } from "../vendor/github/limits.ts";
 import { renderGitHubInputRequest } from "../vendor/github/hitl.ts";
 import { defaultGitHubAuth } from "../vendor/github/defaults.ts";
 import { queuedAckText } from "../queued-ack.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session GitHub thread routing threaded as the channel session `state` — set
 // on send() and read by the delivery (`events`) handlers so REST comments go back
@@ -270,15 +271,14 @@ export function githubChannel(opts: GitHubChannelOptions = {}): ChannelDef {
     async "input.requested"(data, channelCtx) {
       const state = stateOf(channelCtx);
       if (!state.owner) return;
-      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string } }>;
+      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       try {
         for (const item of requests) {
-          const toolName = item.action?.toolName ?? "action";
           // trex's input.requested is a tool-approval request; shape an approve/deny
           // request for the vendored renderer (→ a Markdown checklist comment).
           const text = renderGitHubInputRequest({
             requestId: item.requestId,
-            prompt: `Approve \`${toolName}\`?`,
+            prompt: approvalPrompt(item.action, "markdown"),
             display: "confirmation",
             options: [
               { id: "approve", label: "Approve", style: "primary" },

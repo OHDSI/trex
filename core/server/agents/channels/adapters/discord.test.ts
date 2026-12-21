@@ -608,6 +608,33 @@ Deno.test("input.requested renders approve/deny button components", async () => 
   assertEquals(components[0].components[0].custom_id.startsWith("eve_input:"), true);
 });
 
+Deno.test("input.requested names what is being approved (tool input `what`), not the tool", async () => {
+  const calls: Array<{ body: { content?: string } }> = [];
+  const fetchMock: typeof fetch = (_input, init) => {
+    calls.push({ body: init?.body ? JSON.parse(String(init.body)) : {} });
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  };
+  const channel = discordChannel({ credentials: { applicationId: "app-1" }, api: { fetch: fetchMock } });
+  const channelCtx = { state: { channelId: "chan-1", initialResponseSent: true } };
+  await channel.events!["input.requested"](
+    {
+      turnId: "t1",
+      requests: [{
+        requestId: "req-1",
+        action: { kind: "tool-call", callId: "c1", toolName: "awaitApproval", input: { what: "the Last sign-in implementation plan" } },
+      }],
+    },
+    channelCtx,
+  );
+  // No `what` → falls back to the tool name.
+  await channel.events!["input.requested"](
+    { turnId: "t1", requests: [{ requestId: "req-2", action: { kind: "tool-call", callId: "c2", toolName: "delete_file", input: {} } }] },
+    channelCtx,
+  );
+  assertEquals(calls[0].body.content, "Approve **the Last sign-in implementation plan**?");
+  assertEquals(calls[1].body.content, "Approve `delete_file`?");
+});
+
 // ---- HITL callback → resume -----------------------------------------------
 
 Deno.test("component callback derives input responses + calls resume", async () => {
@@ -653,8 +680,7 @@ Deno.test("component callback derives input responses + calls resume", async () 
   assertEquals(ack.type, 7); // UPDATE_MESSAGE
   assertEquals(ack.data.components, []);
   assertEquals(ack.data.content.includes("Approve `delete_file`?"), true); // original text kept
-  assertEquals(ack.data.content.includes("✅"), true);
-  assertEquals(ack.data.content.includes("by <@user-1>"), true);
+  assertEquals(ack.data.content.endsWith("\n\n✅ Approved — by <@user-1>"), true);
 
   assertEquals(resumeCalls.length, 1);
   const responses = resumeCalls[0].inputResponses as Array<{ requestId: string; optionId: string }>;
@@ -693,11 +719,10 @@ Deno.test("default resume (no opts.resume) forwards the decoded requestId+option
     data: { custom_id: denyCustomId, component_type: 2 },
   };
   const res = await channel.routes[0].handler(await signedRequest(keypair.privateKey, JSON.stringify(payload)), args);
-  // UPDATE_MESSAGE ACK recording the pick (message had no components in this
-  // payload, so the label falls back to the decoded option id).
+  // UPDATE_MESSAGE ACK recording the decision itself — a Deny reads as one.
   const ack = await res.json();
   assertEquals(ack.type, 7);
-  assertEquals(ack.data.content.includes("deny"), true);
+  assertEquals(ack.data.content, "Approve `x`?\n\n❌ Denied — by <@u>");
 
   assertEquals(resumes.length, 1);
   // The requestId (from the custom_id) is what the layer resolves on — not the token.
@@ -732,6 +757,107 @@ Deno.test("resume {ok:false} → message updated with a NOT-applied warning, nev
   assertEquals(ack.data.content.includes("could NOT be applied"), true);
   assertEquals(ack.data.components, []);
   assertEquals(resumes.length, 1); // attempted, soft-failed, never threw
+});
+
+// ---- postChoice picks → outcome line ----------------------------------------
+
+Deno.test("postChoice BUTTON pick: outcome shows the clicked button's label, the agent gets the value", async () => {
+  const { keypair, publicKeyHex } = await genKeypair();
+  const channel = discordChannel({ credentials: { publicKey: publicKeyHex } });
+  const { args, sends } = mockArgs();
+  const payload = {
+    type: 3,
+    id: "i-choice-1",
+    application_id: "app-1",
+    channel_id: "chan-1",
+    token: "t",
+    user: { id: "u1", username: "bob" },
+    message: {
+      id: "msg-c1",
+      content: "Which option?",
+      components: [{
+        type: 1,
+        components: [
+          { type: 2, custom_id: "eve_choice:opt-a", label: "Option A — keep it simple", style: 1 },
+          { type: 2, custom_id: "eve_choice:opt-b", label: "Option B", style: 2 },
+        ],
+      }],
+    },
+    data: { custom_id: "eve_choice:opt-a", component_type: 2 },
+  };
+  const res = await channel.routes[0].handler(await signedRequest(keypair.privateKey, JSON.stringify(payload)), args);
+  const ack = await res.json();
+  assertEquals(ack.type, 7);
+  assertEquals(ack.data.components, []);
+  assertEquals(ack.data.content, "Which option?\n\n✅ Selected: **Option A — keep it simple** — by <@u1>");
+  assertEquals(sends[0].message, "The team selected: opt-a");
+});
+
+Deno.test("coder approval relayed as choice buttons: outcome reads Approved / Denied", async () => {
+  for (const [value, label, expected] of [
+    ["approve req-9", "Approve", "✅ Approved"],
+    ["deny req-9", "Deny", "❌ Denied"],
+  ] as const) {
+    const { keypair, publicKeyHex } = await genKeypair();
+    const channel = discordChannel({ credentials: { publicKey: publicKeyHex } });
+    const { args, sends } = mockArgs();
+    const payload = {
+      type: 3,
+      id: `i-gate-${label}`,
+      application_id: "app-1",
+      channel_id: "chan-1",
+      token: "t",
+      user: { id: "u1", username: "bob" },
+      message: {
+        id: "msg-g1",
+        content: "The coder wants to run `git push`.",
+        components: [{
+          type: 1,
+          components: [
+            { type: 2, custom_id: "eve_choice:approve req-9", label: "Approve", style: 3 },
+            { type: 2, custom_id: "eve_choice:deny req-9", label: "Deny", style: 4 },
+          ],
+        }],
+      },
+      data: { custom_id: `eve_choice:${value}`, component_type: 2 },
+    };
+    const res = await channel.routes[0].handler(await signedRequest(keypair.privateKey, JSON.stringify(payload)), args);
+    const ack = await res.json();
+    assertEquals(ack.data.content, `The coder wants to run \`git push\`.\n\n${expected} — by <@u1>`);
+    assertEquals(sends[0].message, `The team selected: ${value}`);
+  }
+});
+
+Deno.test("postChoice SELECT pick: outcome lists the option labels", async () => {
+  const { keypair, publicKeyHex } = await genKeypair();
+  const channel = discordChannel({ credentials: { publicKey: publicKeyHex } });
+  const { args, sends } = mockArgs();
+  const payload = {
+    type: 3,
+    id: "i-choice-2",
+    application_id: "app-1",
+    channel_id: "chan-1",
+    token: "t",
+    user: { id: "u2", username: "carol" },
+    message: {
+      id: "msg-c2",
+      content: "Pick some",
+      components: [{
+        type: 1,
+        components: [{
+          type: 3,
+          custom_id: "eve_choice",
+          options: [{ label: "Alpha", value: "a" }, { label: "Beta", value: "b" }, { label: "Gamma", value: "c" }],
+        }],
+      }],
+    },
+    data: { custom_id: "eve_choice", component_type: 3, values: ["a", "c"] },
+  };
+  const res = await channel.routes[0].handler(await signedRequest(keypair.privateKey, JSON.stringify(payload)), args);
+  const ack = await res.json();
+  assertEquals(ack.type, 7);
+  assertEquals(ack.data.content, "Pick some\n\n✅ Selected: **Alpha, Gamma** — by <@u2>");
+  assertEquals(sends[0].message, "The team selected: a, c");
 });
 
 // ---- conversationId override -----------------------------------------------

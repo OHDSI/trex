@@ -5,8 +5,9 @@
 // a Deny comes back to the caller as a denial from the runtime.
 //
 // Call it AFTER postPlan so the plan card sits right above the buttons. The
-// button label is currently the generic runtime approve/deny; `what` is recorded
-// on the request and echoed back so the facilitator knows which gate resolved.
+// buttons are the generic runtime approve/deny; `what` becomes the prompt
+// ("Approve **the plan**?" — channels/approval-prompt.ts) and is echoed back so
+// the facilitator knows which gate resolved.
 //
 // execute() runs ONLY on approve (a Deny never reaches here), so this is the
 // one place that unconditionally captures a gate resolution — both a button

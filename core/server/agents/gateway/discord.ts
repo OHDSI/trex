@@ -24,6 +24,7 @@
 // real application public key is unused and the override loses nothing.
 
 import { hexToBytes } from "../channels/vendor/discord/shared.ts";
+import { DISCORD_HITL_FREEFORM_CUSTOM_ID_PREFIX } from "../channels/vendor/discord/hitl.ts";
 
 const te = new TextEncoder();
 
@@ -395,14 +396,21 @@ export class DiscordGatewayClient {
   // the first live /trex died exactly this way ("Unknown interaction" 10062,
   // then the delivery fallbacks). So commands are ACKed deferred (type 5) and
   // components deferred-update (type 6) IMMEDIATELY, before the route runs; the
-  // route's real response is reconciled afterwards: an identical deferred ACK
-  // is dropped, a message (type 4 — the adapter's error/ignored replies) is
-  // PATCHed onto the deferred original, anything else (e.g. a freeform-HITL
-  // modal, undeliverable after an ACK) is logged. Modal submits are not
-  // pre-ACKed: their route path is a fast resume on an already-warm worker and
-  // their response must be the callback itself.
+  // route's real response is reconciled afterwards (#deliverAfterAck): an
+  // identical deferred ACK is dropped, a message (type 4) and a component
+  // UPDATE_MESSAGE (type 7) are delivered through the interaction webhook.
+  // Not pre-ACKed: modal submits (a fast resume on an already-warm worker;
+  // their response must be the callback itself) and components that OPEN a
+  // modal (type 9 is only valid as the first response — see
+  // componentOpensModal).
   async #forwardInteraction(d: unknown): Promise<void> {
-    const interaction = d as { id?: string; token?: string; type?: number; application_id?: string };
+    const interaction = d as {
+      id?: string;
+      token?: string;
+      type?: number;
+      application_id?: string;
+      data?: { custom_id?: unknown };
+    };
     if (!interaction?.id || !interaction?.token) {
       console.warn(`${this.#label}: interaction without id/token dropped`);
       return;
@@ -413,8 +421,13 @@ export class DiscordGatewayClient {
       this.#fetch(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
 
     // 2 = APPLICATION_COMMAND → DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE (5);
-    // 3 = MESSAGE_COMPONENT → DEFERRED_UPDATE_MESSAGE (6).
-    const ackType = interaction.type === 2 ? 5 : interaction.type === 3 ? 6 : null;
+    // 3 = MESSAGE_COMPONENT → DEFERRED_UPDATE_MESSAGE (6) — type 6, not 5, so
+    // the @original edit in #deliverAfterAck targets the component's message.
+    const ackType = interaction.type === 2
+      ? 5
+      : interaction.type === 3 && !componentOpensModal(interaction.data?.custom_id)
+      ? 6
+      : null;
     let acked = false;
     if (ackType !== null) {
       const ack = await postJson(callbackUrl, { type: ackType });
@@ -467,27 +480,56 @@ export class DiscordGatewayClient {
       return;
     }
 
-    // Reconcile the route's response with the ACK already sent.
+    await this.#deliverAfterAck(ackType!, callback, interaction, `${api}/webhooks`, postJson);
+  }
+
+  // Reconciles the route's response with the deferred ACK already sent. The
+  // interaction token stays valid for 15 minutes, so the route's payload is
+  // delivered through the interaction webhook instead of the callback.
+  async #deliverAfterAck(
+    ackType: number,
+    callback: { type?: number; data?: unknown },
+    interaction: { id?: string; token?: string; application_id?: string },
+    webhooksBase: string,
+    postJson: (url: string, payload: unknown, method?: string) => Promise<Response>,
+  ): Promise<void> {
     if (callback.type === 5 || callback.type === 6) return; // same deferred ACK — nothing to add
-    if (callback.type === 4 && interaction.application_id) {
-      // CHANNEL_MESSAGE_WITH_SOURCE (the adapter's immediate replies: handler
-      // failure, ignored command, allow-list rejection) — deliver by editing
-      // the deferred original. Ephemerality is lost (the deferred ACK was
-      // public); acceptable for these error surfaces.
-      const edit = await postJson(
-        `${api}/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`,
-        callback.data ?? {},
-        "PATCH",
-      );
-      if (!edit.ok) {
-        const text = await edit.text().catch(() => "");
-        console.error(`${this.#label}: post-ACK message edit failed (${edit.status}): ${text.slice(0, 300)}`);
+    const appId = interaction.application_id;
+    const webhook = appId ? `${webhooksBase}/${appId}/${interaction.token}` : null;
+    const send = async (url: string, method: string, what: string) => {
+      const res = await postJson(url, callback.data ?? {}, method);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        console.error(`${this.#label}: post-ACK ${what} failed (${res.status}): ${text.slice(0, 300)}`);
       } else {
-        await edit.body?.cancel();
+        await res.body?.cancel();
       }
+    };
+    if (webhook && callback.type === 7 && ackType === 6) {
+      // UPDATE_MESSAGE (the adapter's selection outcome: "✅ Approved — by
+      // @user", controls removed). After DEFERRED_UPDATE_MESSAGE the
+      // interaction's @original IS the component's message, so the same data
+      // PATCHed there is exactly what type 7 would have done.
+      await send(`${webhook}/messages/@original`, "PATCH", "message update");
       return;
     }
-    console.error(`${this.#label}: route returned callback type ${callback.type} which cannot be delivered after a deferred ACK — dropped`);
+    if (webhook && callback.type === 4) {
+      if (ackType === 6) {
+        // A component's @original is the message the control sits on (e.g. the
+        // approval prompt) — editing it would overwrite that message for
+        // everyone. Send a follow-up instead; it honors the ephemeral flag.
+        await send(webhook, "POST", "follow-up message");
+        return;
+      }
+      // CHANNEL_MESSAGE_WITH_SOURCE after a command's deferred ACK (the
+      // adapter's immediate replies: handler failure, ignored command,
+      // allow-list rejection) — deliver by editing the deferred original.
+      // Ephemerality is lost (the deferred ACK was public); acceptable for
+      // these error surfaces.
+      await send(`${webhook}/messages/@original`, "PATCH", "message edit");
+      return;
+    }
+    console.error(`${this.#label}: route returned callback type ${callback.type} which cannot be delivered after a deferred ACK (type ${ackType}) — dropped`);
   }
 
   // Messages have no interaction token: no pre-ACK, no callback — one signed
@@ -521,6 +563,19 @@ export class DiscordGatewayClient {
     }
     await res.body?.cancel();
   }
+}
+
+// Components whose route response is a MODAL (callback type 9). A modal can
+// only be the FIRST response to an interaction — never after a deferred ACK —
+// so these are not pre-ACKed (see #forwardInteraction). Mirrors the discord
+// channel adapter's handleComponent: postQuestion's "Answer" button
+// (QUESTION_CUSTOM_ID there) and the freeform-HITL "Type your answer" button.
+const MODAL_OPENER_CUSTOM_ID = "eve_question";
+
+/** True when a component interaction's route answers with a modal. */
+export function componentOpensModal(customId: unknown): boolean {
+  if (typeof customId !== "string") return false;
+  return customId === MODAL_OPENER_CUSTOM_ID || customId.startsWith(DISCORD_HITL_FREEFORM_CUSTOM_ID_PREFIX);
 }
 
 /** Truthiness of the DISCORD_GATEWAY switch ("1"/"true"/"gateway", case-insensitive). */

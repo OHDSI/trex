@@ -217,6 +217,8 @@ export interface HistoryMessage {
   attachments?: readonly DiscordMessageAttachment[];
 }
 
+const THREAD_STARTER_MESSAGE_TYPE = 21;
+
 /** Fetches up to `limit` messages (before `before` when given), returned OLDEST-first. */
 export async function fetchMessagesBefore(
   api: DiscordApiOptions,
@@ -236,6 +238,14 @@ export async function fetchMessagesBefore(
   // Discord returns newest-first; reverse for a chronological context block.
   return rows
     .filter((m): m is Record<string, unknown> => isObject(m))
+    // A thread created from a message opens with a THREAD_STARTER_MESSAGE
+    // (type 21): authored by the thread's creator (the bot), EMPTY content,
+    // pointing at the parent-channel message that started the task. Render
+    // that referenced message in its place; drop the stub when it is absent.
+    .flatMap((m) => {
+      if (m.type !== THREAD_STARTER_MESSAGE_TYPE) return [m];
+      return isObject(m.referenced_message) ? [m.referenced_message] : [];
+    })
     .map((m) => {
       const author = isObject(m.author) ? m.author : {};
       const attachments = (Array.isArray(m.attachments) ? m.attachments : [])
