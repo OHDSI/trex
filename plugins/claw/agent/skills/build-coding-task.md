@@ -124,6 +124,11 @@ too). After step 7, load `ship-coding-task` for steps 8-15.
      coder stop at every deviation turn each deviation into a question you then
      put to the team. Keep the hard limits explicit (no shared assets, no commit or
      push), just not the routine ones.
+   - **Live verification uses the local stack.** Don't ask the coder to find an
+     "isolated" stack or synthetic accounts: it tests a changed or new function route
+     with `serveFrom` as the provisioned test login (testing-d2e-functions), and a UI
+     build in its own browser (testing-d2e-ui). If those paths can't cover a change,
+     let the coder say why.
    - **Keep each hand-off short**: the goal, the acceptance check, and the hard
      limits in one sentence. The ledger already carries what is settled — don't
      restate it every time. Don't invent acceptance criteria of your own: when
