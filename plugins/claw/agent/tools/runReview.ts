@@ -21,6 +21,7 @@ import { defineTool } from "eve/tools";
 import { apiBase, mintToken } from "../lib/code-stream.ts";
 import { effectiveUserId } from "./askCodeAgent.ts";
 import { isEvalMode, evalStubs } from "../lib/eval-stubs.ts";
+import { readOrchestration, type QueryFn } from "../lib/state.ts";
 
 const KINDS = ["code", "security", "qa", "design", "docs"] as const;
 export type ReviewKind = typeof KINDS[number];
@@ -31,12 +32,55 @@ export interface ReviewFinding {
   description: string;
 }
 
+// "complete" is the ONLY status whose empty findings list means "nothing
+// found". A review that stopped early (no reply, step cap, timeout, a stream
+// that ended without its result) is "incomplete"; a task branch with nothing
+// on it is "no_changes". Reporting either as "0 findings" is how a review that
+// never saw the change once came back as a clean result.
+export type ReviewStatus = "complete" | "incomplete" | "no_changes" | "error";
+
 export interface RunReviewResult {
   kind: ReviewKind;
+  status: ReviewStatus;
   reviewId?: string;
   findings: ReviewFinding[];
   counts: Record<string, number>;
   error?: string;
+  /** What was reviewed: the task's own worktree, or the shared app workspace. */
+  target?: "task-worktree" | "shared";
+  /** Why a task review fell back to the shared workspace, when it did. */
+  targetNote?: string;
+  /** One line to post as-is; never claims a clean result it did not get. */
+  report: string;
+}
+
+// Kinds that review the task's change and so must run in the task's worktree.
+// qa/design test the running dev server; docs writes into the shared tree.
+const TASK_SCOPED_KINDS: ReadonlySet<ReviewKind> = new Set(["code", "security"]);
+
+export function reviewReport(r: Omit<RunReviewResult, "report">): string {
+  const name = r.kind === "docs" ? "docs update" : `${r.kind} review`;
+  const where = r.target === "shared" && r.targetNote
+    ? ` (ran on the shared app workspace, not the task's worktree: ${r.targetNote})`
+    : "";
+  switch (r.status) {
+    case "no_changes":
+      return `The ${name} did not run: no changes found to review on the task's worktree.`;
+    case "incomplete":
+      return `The ${name} did not complete${r.error ? ` (${r.error.replace(/^The review did not complete:\s*/i, "").replace(/\.$/, "")})` : ""} — ` +
+        `this is NOT a clean result; nothing can be said about the change yet${where}.`;
+    case "error":
+      return `The ${name} could not run: ${r.error ?? "unknown error"}${where}.`;
+    case "complete": {
+      if (r.findings.length === 0) return `The ${name} completed and reported no findings${where}.`;
+      const parts = Object.entries(r.counts).map(([level, n]) => `${n} ${level}`).join(", ");
+      return `The ${name} completed with ${r.findings.length} finding(s) (${parts})${where}.`;
+    }
+  }
+}
+
+function withReport(r: Omit<RunReviewResult, "report">): RunReviewResult {
+  return { ...r, report: reviewReport(r) };
 }
 
 export interface ReviewAvailability {
@@ -85,36 +129,72 @@ export async function probeDevServerState(
   }
 }
 
+/**
+ * The coder session whose worktree a review of `appId` should target: the
+ * thread's own coder session, when it works on that app. devx derives the
+ * worktree from it server-side (functions/task_review.ts) — claw never sends
+ * a path.
+ */
+export async function taskCodeSessionFor(
+  sql: QueryFn | undefined,
+  clawSessionId: string | undefined,
+  appId: string,
+  kind: ReviewKind,
+): Promise<string | undefined> {
+  if (!sql || !clawSessionId || !TASK_SCOPED_KINDS.has(kind)) return undefined;
+  const o = await readOrchestration(sql, clawSessionId);
+  if (!o?.codeSessionId || o.appId !== appId) return undefined;
+  return o.codeSessionId;
+}
+
 export async function runReviewCore(
   appId: string,
   kind: ReviewKind,
   userId: string,
   fetchImpl: typeof fetch = fetch,
+  opts: { codeSessionId?: string; mint?: (userId: string) => Promise<string> } = {},
 ): Promise<RunReviewResult> {
-  const token = await mintToken(userId);
+  const token = await (opts.mint ?? mintToken)(userId);
   const res = await fetchImpl(`${apiBase()}/apps/${appId}/${kind}/review`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: "{}",
+    body: JSON.stringify(opts.codeSessionId ? { codeSessionId: opts.codeSessionId } : {}),
   });
+  const targetHeader = res.headers.get("x-devx-review-target");
+  const target: RunReviewResult["target"] = targetHeader === "task-worktree" || targetHeader === "shared"
+    ? targetHeader
+    : undefined;
+  // Only worth saying when a task was named and the review still could not
+  // use its worktree — the report must not let that pass for a task review.
+  const targetNote = opts.codeSessionId && target === "shared"
+    ? (res.headers.get("x-devx-review-target-note") ?? "devx did not use the task's worktree")
+    : undefined;
+  const where = { ...(target ? { target } : {}), ...(targetNote ? { targetNote } : {}) };
 
   // The QA and design reviews drive a browser against the app's dev server and
   // refuse to run when it is down; that arrives as a JSON error, not a stream.
   const contentType = res.headers.get("content-type") ?? "";
   if (!res.ok || !contentType.includes("text/event-stream")) {
     let detail = `HTTP ${res.status}`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       if (body?.error) detail = body.error;
+      if (typeof body?.code === "string") code = body.code;
     } catch {
       // non-JSON body — keep the status line
     }
-    return { kind, findings: [], counts: {}, error: detail };
+    const status: ReviewStatus = code === "no_changes" ? "no_changes" : "error";
+    return withReport({ kind, status, findings: [], counts: {}, error: detail, ...where });
   }
 
   // Drain the SSE stream. Progress events (chunk / tool_call_start / step) drive the
   // devx UI and are not useful here; the terminal event carries the persisted review.
   let review: { id?: string; findings?: ReviewFinding[] } | undefined;
+  // devx ends a run that failed or did not finish with a `<prefix>_error`
+  // frame instead of a review; `incomplete` marks one that ran but stopped
+  // before reporting (no reply, step cap).
+  let failure: { error: string; incomplete: boolean } | undefined;
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -131,19 +211,28 @@ export async function runReviewCore(
       try {
         const evt = JSON.parse(payload);
         if (evt?.review) review = evt.review;
+        else if (typeof evt?.type === "string" && evt.type.endsWith("_error")) {
+          failure = { error: String(evt.error ?? "the review failed"), incomplete: evt.incomplete === true };
+        }
       } catch {
         // partial or non-JSON frame — the next chunk completes it
       }
     }
   }
 
-  const findings = review?.findings ?? [];
+  if (!review || !Array.isArray(review.findings)) {
+    // A run error (timeout, a failed turn) is as unfinished as a run that
+    // stopped early: either way the change was not reviewed.
+    const error = failure?.error ?? "the review ended without reporting a result";
+    return withReport({ kind, status: "incomplete", findings: [], counts: {}, error, ...where });
+  }
+  const findings = review.findings;
   const counts: Record<string, number> = {};
   for (const f of findings) {
     const level = (f.level ?? "unknown").toLowerCase();
     counts[level] = (counts[level] ?? 0) + 1;
   }
-  return { kind, reviewId: review?.id, findings, counts };
+  return withReport({ kind, status: "complete", reviewId: review.id, findings, counts, ...where });
 }
 
 export default defineTool({
@@ -157,6 +246,11 @@ export default defineTool({
     "return an error saying so if it is not. 'docs' works on the SHARED app workspace — " +
     "during a facilitated task whose work lives on a feature worktree, have the coder run " +
     "its documenting-d2e-features skill instead so the docs land on the feature branch. " +
+    "'code' and 'security' run against this thread's task worktree (the coder's branch) when " +
+    "the thread has a coder session on that app. Post the returned `report` line: `status` " +
+    "'complete' is the ONLY result whose empty findings mean 'nothing found' — 'incomplete' " +
+    "means the review did not finish and 'no_changes' means there was nothing to review; " +
+    "never report either as '0 findings'. " +
     "Report the findings; do not fix anything without asking first. Call with " +
     "`probe: true` (no `kind` needed) BEFORE offering checks: it returns which kinds " +
     "are actually runnable right now, without running anything, so you never offer a " +
@@ -197,6 +291,7 @@ export default defineTool({
     if (!input.kind || !KINDS.includes(input.kind)) {
       throw new Error(`runReview: unknown kind '${input.kind}' (expected ${KINDS.join(", ")})`);
     }
-    return await runReviewCore(input.app, input.kind, userId);
+    const codeSessionId = await taskCodeSessionFor(ctx?.sql, ctx?.sessionId, input.app, input.kind);
+    return await runReviewCore(input.app, input.kind, userId, fetch, { codeSessionId });
   },
 });

@@ -220,6 +220,20 @@ class GitOps {
     }
   }
 
+  // Everything the working tree changes relative to `base` (a commit hash):
+  // the branch's commits AND uncommitted edits to tracked files. GitDiff alone
+  // shows only the uncommitted part, which is empty once the coder commits.
+  async diffFrom(wsPath: string, base: string): Promise<string> {
+    if (!/^[0-9a-f]{4,64}$/.test(base)) throw new Error(`Invalid base commit: "${base}"`);
+    return await this.runGit(wsPath, `git diff ${base}`);
+  }
+
+  // Untracked, not-ignored files — new files a diff against a commit omits.
+  async untrackedFiles(wsPath: string): Promise<string[]> {
+    const out = await this.runGit(wsPath, `git ls-files --others --exclude-standard`);
+    return out.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  }
+
   // Does this ref resolve in the repo? Used to tell "the fetch failed but we
   // still have a previously fetched copy of the base branch" from "there is no
   // base branch here at all" — the two need very different handling.

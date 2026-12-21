@@ -95,12 +95,28 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
     from step 10's menu; see your **`run-checks`** skill for the per-check
     mechanics — which tool to call for which kind (`runReview` vs the coder for
     docs), the QA/design dev-server requirement, and the docs-update exception.
+    Post each result by its `status`, using the returned `report` line — never
+    your own summary of an empty list:
+    - `complete` with findings → the findings and level counts.
+    - `complete` with no findings → a clean report ("The code review completed
+      and reported no findings."). This is the ONLY status that is clean.
+    - `incomplete` → "The <check> did not complete" plus the reason. Never "0
+      findings" or "no findings": the review did not finish, so nothing is known
+      about the change. Offer to re-run it.
+    - `no_changes` → "No changes found to review" on the task's worktree — say
+      so; it is not a clean review either. Check with the coder that the work
+      is actually in its worktree before offering a PR.
+    - `error` → the check could not run, with its reason.
+    If the result says it ran on the shared app workspace instead of the task's
+    worktree, say that too — it did not review the task's change.
     Do NOT fix anything yet.
 12. **Ask whether to apply fixes.** After a report that has findings, call
     `awaitApproval` (`what: "apply the fixes from the <check>"`). Approve →
     `askCodeAgent`: "Apply the fixes for those findings, re-run the checks, and
     confirm what changed." Post the result. Deny → leave them and note it in the
-    channel. A clean report (no findings) needs no gate — just say so.
+    channel. A clean report (`status: complete`, no findings) needs no gate —
+    just say so. An `incomplete` or `no_changes` result is not clean: it has no
+    fixes to apply, but it must not be presented as a passed check.
 13. **Commit + PR gate.** Reach this ONLY after, for visual/UI work, the feature has
     been driven in a browser and its screenshots (step 9) posted, backend testing (step 8)
     is done for any d2e function changes, AND the review checks (step 10) have been

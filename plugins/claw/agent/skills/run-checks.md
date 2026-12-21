@@ -14,7 +14,13 @@ those prompts and leave no record.
 Reviews take minutes; run them one at a time, `postUpdate` which one is
 starting before each (naming what is left in the queue), and post each result
 with `postPlan` (title e.g. "Security review", the findings as `text`), noting
-the level counts.
+the level counts. Post the result's `report` line as given: only
+`status: "complete"` with no findings is a clean review. `incomplete` (the
+review stopped before reporting — no reply, step limit, timeout) and
+`no_changes` (nothing on the task's worktree to review) are NEVER "0 findings".
+
+`code` and `security` run against the thread's task worktree — the coder's
+branch — automatically; there is nothing to pass.
 
 `qa` and `design` drive a browser against the app's **dev server** — if it is
 not running, `runReview` says so; either start it and retry, or tell the
