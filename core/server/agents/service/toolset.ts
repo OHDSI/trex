@@ -441,6 +441,44 @@ export function restrictChildTools(parentAgent: LoadedAgent, childAgent: LoadedA
   return { ...childAgent, tools };
 }
 
+// A named subagent that declares no model of its own (neither `model` nor a
+// `resolveModel` hook — loader.ts leaves both undefined for an agent.edn
+// without :model and for a subagent with no agent config at all) runs on the
+// model its PARENT's turn would have used, not on the runtime default
+// (TREX_AGENTS_DEFAULT_MODEL). Without this, a parent whose model is chosen
+// per user by a resolveModel hook (devx) delegated to a child that silently
+// fell back to the deployment default — a different provider, and on a
+// stack that only configures the user's provider, a child that fails at its
+// first model call.
+//
+// The parent's hook is handed over as-is, so it runs per child turn with the
+// CHILD turn's HookCtx (same user, bearer token and metadata — see
+// handler.ts's buildSpawnCapabilities), exactly as resolveModelForTurn would
+// call it for the parent. `reasoningEffort` travels with the model it was
+// tuned for, but only when the child declares none: a subagent's own
+// :reasoning-effort stays authoritative. A subagent that declares a model
+// keeps it, and keeps its own reasoningEffort (or none) as before.
+//
+// Self-delegation is returned unchanged — the child IS the parent.
+export function inheritChildModel(parentAgent: LoadedAgent, childAgent: LoadedAgent): LoadedAgent {
+  if (childAgent === parentAgent) return childAgent;
+  const child = childAgent.config;
+  if (child.model !== undefined || child.resolveModel !== undefined) return childAgent;
+  const parent = parentAgent.config;
+  if (parent.model === undefined && parent.resolveModel === undefined) return childAgent;
+  return {
+    ...childAgent,
+    config: {
+      ...child,
+      ...(parent.model !== undefined ? { model: parent.model } : {}),
+      ...(parent.resolveModel !== undefined ? { resolveModel: parent.resolveModel } : {}),
+      ...(child.reasoningEffort === undefined && parent.reasoningEffort !== undefined
+        ? { reasoningEffort: parent.reasoningEffort }
+        : {}),
+    },
+  };
+}
+
 // Runs a delegated subtask as a real child session (see spawn.ts) and blocks
 // for its result — the `agent` tool's contract (blocking, `{text}`) is
 // unchanged; only the mechanism underneath it is now a durable session

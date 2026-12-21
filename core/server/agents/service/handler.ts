@@ -20,7 +20,7 @@ import { agentInfo } from "./agent-info.ts";
 // One newline, sent as a stream's first chunk so the response headers reach
 // the consumer immediately (see the stream route for why that matters).
 const PRIMING_CHUNK = new TextEncoder().encode("\n");
-import { buildSdkTools, buildSystemPrompt, resolveInstructions, restrictChildSkills, restrictChildTools } from "./toolset.ts";
+import { buildSdkTools, buildSystemPrompt, inheritChildModel, resolveInstructions, restrictChildSkills, restrictChildTools } from "./toolset.ts";
 import { cacheProviderOptions, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModelForTurn, withSystemCachePoint } from "./model.ts";
 import type { AgentEvent } from "./events.ts";
 import type { HookCtx, QueryFn } from "../eve-shim/types.ts";
@@ -1652,10 +1652,10 @@ function buildSpawnCapabilities(
     createdBy: parent.userId,
     startChildTurn: (o) => {
       // A named subagent's child turn must run under ITS OWN
-      // instructions/tools/model, not the parent's — mirrors the
-      // Object.hasOwn guard resolveTarget applies before a subagent name
-      // ever reaches here (toolset.ts), repeated defensively so a bogus
-      // value can never resolve through the prototype chain.
+      // instructions/tools/model (when it declares one), not the parent's —
+      // mirrors the Object.hasOwn guard resolveTarget applies before a
+      // subagent name ever reaches here (toolset.ts), repeated defensively so
+      // a bogus value can never resolve through the prototype chain.
       const rawChildAgent = o.subagent && Object.hasOwn(deps.agent.subagents, o.subagent)
         ? deps.agent.subagents[o.subagent]
         : deps.agent;
@@ -1673,7 +1673,14 @@ function buildSpawnCapabilities(
       // filterTools would run the child under a different mode than its
       // parent), a subagent still cannot be handed a tool its parent's own
       // agent definition does not carry.
-      const childAgent = restrictChildTools(deps.agent, restrictChildSkills(deps.agent, rawChildAgent));
+      //
+      // A subagent that declares no model runs on the parent's model
+      // resolution (its resolveModel hook / model), not the runtime default
+      // — see toolset.ts's inheritChildModel.
+      const childAgent = inheritChildModel(
+        deps.agent,
+        restrictChildTools(deps.agent, restrictChildSkills(deps.agent, rawChildAgent)),
+      );
       startTurn(
         { ...deps, agent: childAgent },
         o.sessionId,
