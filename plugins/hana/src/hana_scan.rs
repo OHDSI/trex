@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use crate::v2_util::{arg_string, arg_varchar, bind_error, exec_error, positional};
 use hdbconnect::{Connection as HanaConnection, PreparedStatement, ResultSet, Row};
 use crate::hana_pushdown_params::BoundParams;
-use crate::hana_pushdown::{filter_sql, plain_table_source, superset_filter_sql, table_select, FilterColumns};
+use crate::hana_pushdown::{
+    filter_sql, plain_table_source, superset_filter_sql, table_select, FilterColumns, MAX_RUNTIME_IN_LIST,
+};
 use std::fmt;
 use std::env;
 use std::panic::{self, AssertUnwindSafe};
@@ -717,11 +719,13 @@ impl HanaScanVTab {
     }
 
     /// The query to run for a scan that emits the bind-declared columns `projection`, in that order, and the output
-    /// columns that read its rows. A whole-table scan selects only those columns, under the filters pushed to it; any
-    /// other query runs as written and the projected columns are picked from its rows.
+    /// columns that read its rows. A whole-table scan selects only those columns, under the filters pushed to it and
+    /// the `runtime_filters` its joins derived (see `runtime_filters`); any other query runs as written and the
+    /// projected columns are picked from its rows.
     fn plan(
         bind_data: &HanaScanBindData,
         projection: &[usize],
+        runtime_filters: &[String],
     ) -> std::result::Result<(String, Vec<OutputColumn>), Box<dyn Error>> {
         let column_count = bind_data.column_types.len();
         if let Some(&index) = projection.iter().find(|&&index| index >= column_count) {
@@ -735,11 +739,12 @@ impl HanaScanVTab {
         match plain_table_source(&bind_data.query) {
             Some(source) if !projection.is_empty() => {
                 let names: Vec<&str> = projection.iter().map(|&index| bind_data.column_names[index].as_str()).collect();
-                let filters = bind_data
+                let mut filters = bind_data
                     .pushed_filters
                     .lock()
                     .map_err(|_| HanaError::new("Lock error: pushed_filters"))?
                     .clone();
+                filters.extend(runtime_filters.iter().cloned());
                 let columns = projection.iter().enumerate().map(|(cell, &index)| output(cell, index)).collect();
                 Ok((table_select(source, &names, &filters), columns))
             }
@@ -750,11 +755,42 @@ impl HanaScanVTab {
         }
     }
 
+    /// HANA predicates for the filters the engine's joins derived for this scan at runtime (a join's key list or key
+    /// range, see `with_dynamic_filter_pushdown`), so a scan on the probe side of a join reads only the rows that can
+    /// match. Only for a whole-table scan, whose query the scan builds itself. Each predicate holds for every row the
+    /// filter keeps and may hold for more (the engine still applies the filter and the join itself); a filter, or a
+    /// conjunct of one, that cannot be rendered exactly - an unsupported type or operator, or an `IN` list longer than
+    /// `MAX_RUNTIME_IN_LIST` - is left out rather than approximated.
+    fn runtime_filters(bind_data: &HanaScanBindData, column_data: &InitColumnData<'_>) -> duckdb_neo::Result<Vec<String>> {
+        if plain_table_source(&bind_data.query).is_none() {
+            return Ok(Vec::new());
+        }
+        // the filters' column references already are bind-declared indices
+        let resolve = |index: usize| Some(index);
+        let columns = FilterColumns {
+            names: &bind_data.column_names,
+            filterable: &bind_data.filterable_cols,
+            resolve: &resolve,
+            max_in_list: MAX_RUNTIME_IN_LIST,
+        };
+        let count = column_data.dynamic_filter_count()?;
+        let mut predicates = Vec::with_capacity(count);
+        for index in 0..count {
+            if let Some(predicate) = superset_filter_sql(&column_data.dynamic_filter(index)?, &columns) {
+                predicates.push(predicate);
+            }
+        }
+        // Never the predicates: they hold the values of the other side of the join.
+        hana_debug!("SCAN", "Pushing {} of {} runtime join filters to HANA", predicates.len(), count);
+        Ok(predicates)
+    }
+
     fn init_inner(
         bind_data_ref: &HanaScanBindData,
         projection: &[usize],
+        runtime_filters: &[String],
     ) -> std::result::Result<HanaScanInitData, Box<dyn Error>> {
-        let (query, columns) = Self::plan(bind_data_ref, projection)?;
+        let (query, columns) = Self::plan(bind_data_ref, projection, runtime_filters)?;
         let mut connection_result = None;
         let mut last_error = None;
         for attempt in 0..=bind_data_ref.max_retries {
@@ -941,7 +977,8 @@ impl TableFunctionCallbacks for HanaScanVTab {
         if projection.is_empty() {
             projection = (0..bind_data.column_types.len()).collect();
         }
-        let init_data = Self::init_inner(bind_data, &projection).map_err(exec_error)?;
+        let runtime_filters = Self::runtime_filters(bind_data, &column_data)?;
+        let init_data = Self::init_inner(bind_data, &projection, &runtime_filters).map_err(exec_error)?;
         Ok((Some(init_data), Some(1)))
     }
 
@@ -1001,17 +1038,23 @@ impl TableFilterPushdownCallbacks for HanaScanVTab {
         if plain_table_source(&bind_data.query).is_none() {
             return Ok(());
         }
-        let columns = FilterColumns { names: &bind_data.column_names, filterable: &bind_data.filterable_cols };
+        let resolve = |index: usize| pushdown_data.get_column_index(index).ok();
+        let columns = FilterColumns {
+            names: &bind_data.column_names,
+            filterable: &bind_data.filterable_cols,
+            resolve: &resolve,
+            max_in_list: usize::MAX,
+        };
         let mut pushed = bind_data
             .pushed_filters
             .lock()
             .map_err(|_| bind_error(HanaError::new("Lock error: pushed_filters")))?;
         for index in 0..pushdown_data.filter_count()? {
             let filter = pushdown_data.filter(index)?;
-            if let Some(predicate) = filter_sql(&filter, &pushdown_data, &columns) {
+            if let Some(predicate) = filter_sql(&filter, &columns) {
                 pushdown_data.accept_pushdown(index)?;
                 pushed.push(predicate);
-            } else if let Some(predicate) = superset_filter_sql(&filter, &pushdown_data, &columns) {
+            } else if let Some(predicate) = superset_filter_sql(&filter, &columns) {
                 pushed.push(predicate);
             }
         }
@@ -1338,6 +1381,49 @@ mod tests {
         assert_eq!(bind_data.column_names, cloned.column_names);
         assert_eq!(bind_data.batch_size, cloned.batch_size);
     }
+    fn table_bind_data(query: &str) -> HanaScanBindData {
+        HanaScanBindData {
+            url: "hdbsql://user:pass@host:30015/db".to_string(),
+            user: "user".to_string(),
+            password: "pass".to_string(),
+            host: "host".to_string(),
+            port: 30015,
+            database: "db".to_string(),
+            query: query.to_string(),
+            column_names: vec!["CONCEPT_ID".to_string(), "CONCEPT_NAME".to_string()],
+            column_types: vec![LogicalTypeId::Integer, LogicalTypeId::Varchar],
+            temporal_cols: vec![false, false],
+            batch_size: 1024,
+            max_retries: 3,
+            session_id: 0,
+            filterable_cols: vec![true, true],
+            pushed_filters: Arc::new(Mutex::new(vec![r#"("CONCEPT_NAME" IS NOT NULL)"#.to_string()])),
+            params: None,
+        }
+    }
+
+    #[test]
+    fn plan_adds_runtime_join_filters_to_a_whole_table_scan() {
+        let bind_data = table_bind_data(r#"SELECT * FROM "CDM"."CONCEPT""#);
+        let runtime = vec![r#"("CONCEPT_ID" IN (3, 7, 500))"#.to_string()];
+        let (query, columns) = HanaScanVTab::plan(&bind_data, &[1, 0], &runtime).unwrap();
+        assert_eq!(
+            query,
+            r#"SELECT "CONCEPT_NAME", "CONCEPT_ID" FROM "CDM"."CONCEPT" WHERE ("CONCEPT_NAME" IS NOT NULL) AND ("CONCEPT_ID" IN (3, 7, 500))"#
+        );
+        assert_eq!(columns.iter().map(|column| column.cell).collect::<Vec<_>>(), vec![0, 1]);
+        // Runtime filters are per scan: the bind data keeps only the query's own filters.
+        assert_eq!(bind_data.pushed_filters.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_runs_any_other_query_as_written() {
+        let bind_data = table_bind_data(r#"SELECT * FROM "CDM"."CONCEPT" WHERE 1 = 1"#);
+        let runtime = vec![r#"("CONCEPT_ID" IN (3))"#.to_string()];
+        let (query, _) = HanaScanVTab::plan(&bind_data, &[0], &runtime).unwrap();
+        assert_eq!(query, r#"SELECT * FROM "CDM"."CONCEPT" WHERE 1 = 1"#);
+    }
+
     #[test]
     fn test_url_parsing_edge_cases() {
         let url = "hdbsql://user:p!ss#word@host:30015/db";

@@ -90,6 +90,13 @@ read-only unless attached with `WRITABLE true` (see
 - Schemas and tables are listed lazily and cached until `DETACH`; detach and
   attach again to see new HANA tables.
 - Each table is read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
+  The scan selects only the columns the query reads and sends HANA the
+  filters it can express exactly. When such a table is joined with a
+  smaller input, the scan also sends HANA the join keys the smaller side
+  produced (their list, up to 1000 keys, or their range), so HANA returns
+  only rows that can match instead of the whole table. Only filters on
+  BOOLEAN, integer, DOUBLE and character columns reach HANA; the others
+  stay in Trex.
 - **Columns** come from HANA's catalog (`SYS.TABLE_COLUMNS`,
   `SYS.VIEW_COLUMNS`), read with one query per schema and reused for 60
   seconds, so listing a whole schema (e.g. `SHOW ALL TABLES`,
