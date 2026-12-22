@@ -8,7 +8,7 @@
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
 import { DEFAULT_ESCALATE_LIST, type EscalateList, matchEscalate, resolveApproval } from "./approval-policy.ts";
-import { autoReview, type AutoReviewStore, type GenerateFn, rootUserMessages } from "./auto-review.ts";
+import { autoReview, type AutoReviewStore, type GenerateFn, type ReviewContext, rootUserMessages } from "./auto-review.ts";
 import { coarseScopeKey } from "./scope-key.ts";
 
 // Exported for tests. An explicit approvalPollMs stays flat (tests depend on a
@@ -63,6 +63,10 @@ export interface ApprovalGateOpts {
   approvalMode?: "ask" | "auto";
   // Shown to the auto-mode reviewer (auto-review.ts's buildReviewInput).
   toolDescription?: string;
+  // Where the agent works and where its own skills live, also for the
+  // reviewer: a write inside the workspace or its scratch directory is the
+  // project's own, and a skill script the command runs is shown to it.
+  reviewContext?: ReviewContext;
   reviewer?: {
     generate: GenerateFn;
     store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
@@ -163,6 +167,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
         generate: o.reviewer.generate,
         isChild: root.isChild,
         rootUserMessages: root.isChild ? rootUserMessages(await reviewStore.getHistory(root.id)) : undefined,
+        context: o.reviewContext,
         signal: o.signal,
       });
       // A turn aborted while its action was under review runs nothing and

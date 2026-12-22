@@ -1,6 +1,7 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition } from "./types.ts";
 import { duckdb, escapeSql } from "../duckdb.ts";
+import { ensureScratchDir, scratchExportLine } from "./scratch.ts";
 
 export const BASH_DEFAULT_TIMEOUT_S = 120;
 export const BASH_MAX_TIMEOUT_S = 600;
@@ -56,6 +57,14 @@ export function formatBashResult(result: Record<string, unknown>, timeoutS: numb
   return lines.join("\n");
 }
 
+/**
+ * The script a command runs as: the scratch-directory exports
+ * (tools/scratch.ts) on the first line, then the command itself.
+ */
+export function bashScript(command: string, workspacePath: string): string {
+  return `${scratchExportLine(workspacePath)}\n${command}\n`;
+}
+
 export const bashTool: ToolDefinition<{
   command: string;
   description?: string;
@@ -63,7 +72,7 @@ export const bashTool: ToolDefinition<{
 }> = {
   name: "Bash",
   description:
-    "Execute a shell command in the workspace directory. Use for running scripts, installing packages, git operations, build commands, etc. Commands run via `sh` in the workspace. The result reports the exit code, wall time, and both stdout and stderr; a command that outlives its timeout is killed.",
+    "Execute a shell command in the workspace directory. Use for running scripts, installing packages, git operations, build commands, etc. Commands run via `sh` in the workspace. TMPDIR, TMP and TEMP point at the workspace's own scratch directory (.devx-tmp/, kept out of git): put temporary files, logs and virtual environments there, not in /tmp. The result reports the exit code, wall time, and both stdout and stderr; a command that outlives its timeout is killed.",
   parameters: {
     type: "object",
     properties: {
@@ -92,7 +101,8 @@ export const bashTool: ToolDefinition<{
     const scriptId = crypto.randomUUID().slice(0, 8);
     const scriptPath = `/tmp/.devx-bash-${scriptId}.sh`;
     try {
-      await Deno.writeTextFile(scriptPath, args.command + "\n");
+      await ensureScratchDir(ctx.workspacePath);
+      await Deno.writeTextFile(scriptPath, bashScript(args.command, ctx.workspacePath));
       const raw = await duckdb(
         `SELECT * FROM trex_devx_run_command_timeout('${escapeSql(ctx.workspacePath)}', 'sh ${escapeSql(scriptPath)}', '${timeoutMs}')`
       );

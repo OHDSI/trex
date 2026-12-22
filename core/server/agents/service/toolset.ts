@@ -17,7 +17,7 @@ import { subscribe } from "./stream.ts";
 import { deriveScopeKey, touchedPaths } from "./scope-key.ts";
 import { type EscalateList } from "./approval-policy.ts";
 import { runApprovalGate } from "./approval-gate.ts";
-import { resolveReviewerModel, reviewerGenerate } from "./auto-review.ts";
+import { resolveReviewerModel, reviewerGenerate, scratchDirFor, skillScriptRoots } from "./auto-review.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
@@ -193,6 +193,15 @@ function authoredTool(
           humanOnly: def.needsApproval === "human",
           approvalMode: ctx.approvalMode,
           toolDescription: typeof def.description === "string" ? def.description : undefined,
+          reviewContext: {
+            workspace,
+            scratchDir: scratchDirFor(workspace, ctx.agent?.config?.scratchDir),
+            // AgentConfig.scratchDir's contract: the agent's own shell tool
+            // points TMPDIR/TMP/TEMP at it.
+            scratchIsTmpdir: true,
+            agentDir: ctx.agent?.dir,
+            scriptRoots: ctx.agent ? skillScriptRoots(ctx.agent) : undefined,
+          },
           // Always offered: the gate reads the session's mode when it runs,
           // so switching auto on mid-turn reaches this turn. The model is
           // resolved only when a review actually happens.

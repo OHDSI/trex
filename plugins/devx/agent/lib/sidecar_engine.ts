@@ -18,7 +18,8 @@ import { runApprovalGate } from "eve/core/service/approval-gate.ts";
 import { toDevxToolInput } from "eve/core/service/engine/tool-input.ts";
 import { deriveScopeKey } from "eve/core/service/scope-key.ts";
 import { parseEscalateList, resolveEscalateFor } from "eve/core/service/approval-policy.ts";
-import { type GenerateFn, resolveReviewerModel, reviewerGenerate } from "eve/core/service/auto-review.ts";
+import { type GenerateFn, resolveReviewerModel, reviewerGenerate, scratchDirFor } from "eve/core/service/auto-review.ts";
+import { ensureScratchDir, SCRATCH_DIR } from "../../functions/tools/scratch.ts";
 
 export const SIDECAR_ENGINE_NAME = "claude-code";
 
@@ -262,6 +263,10 @@ async function* runSidecarTurn(
   );
   const workspace = declared ?? taskWorkspace?.path ??
     (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
+  // The scratch directory the prompt (coder_context.ts's buildScratchRule)
+  // sends the coder to. The SDK's own Bash does not export TMPDIR, so only
+  // the directory and its info/exclude line are set up here.
+  await ensureScratchDir(workspace);
   const escalate = resolveEscalateFor(authoredEscalate, parseEscalateList(ctx.env("AGENTS_ESCALATE_TOOLS")), agentName);
   // handler.ts:978 does exactly this before handing `unattended` to the tool
   // set: a channel-bound session never writes the unattended column
@@ -303,6 +308,9 @@ async function* runSidecarTurn(
       escalate,
       approvalMode,
       reviewer,
+      // No skill script roots: the SDK runs its own skills from the
+      // sidecar's home, not from this agent's staged directory.
+      reviewContext: { workspace, scratchDir: scratchDirFor(workspace, SCRATCH_DIR), scratchIsTmpdir: false },
       approvalPollMs: deps.approvalPollMs,
       approvalTimeoutMs: deps.approvalTimeoutMs,
       signal: turn.signal,

@@ -3,6 +3,7 @@ import type { ToolDefinition } from "./types.ts";
 import { duckdb, escapeSql } from "../duckdb.ts";
 import { validateBranchName } from "../git.ts";
 import { resolve } from "node:path";
+import { excludeFromGit } from "./scratch.ts";
 
 // Worktrees the coder creates itself live in the workspace's own .worktrees/
 // directory. They used to go to /tmp/devx-worktrees, outside the workspace —
@@ -61,17 +62,7 @@ async function excludeWorktreesDir(workspacePath: string): Promise<void> {
     const out = r.stdout.trim().split("\n").pop()?.trim();
     if (!r.ok || !out) return;
     // Relative to the workspace (".git") in a main tree, absolute in a linked one.
-    const common = resolve(workspacePath, out);
-    const exclude = `${common}/info/exclude`;
-    let current = "";
-    try {
-      current = await Deno.readTextFile(exclude);
-    } catch { /* created below */ }
-    const lines = current.split("\n").map((l) => l.trim());
-    if (lines.includes(`${WORKTREES_DIR}/`) || lines.includes(`/${WORKTREES_DIR}/`)) return;
-    await Deno.mkdir(`${common}/info`, { recursive: true });
-    const sep = current && !current.endsWith("\n") ? "\n" : "";
-    await Deno.writeTextFile(exclude, `${sep}${WORKTREES_DIR}/\n`, { append: true });
+    await excludeFromGit(resolve(workspacePath, out), WORKTREES_DIR);
   } catch (err) {
     console.warn("[worktree] could not add .worktrees/ to info/exclude:", err?.message || err);
   }

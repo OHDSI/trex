@@ -420,3 +420,29 @@ Deno.test("approval gate (human): with nobody to ask it is denied, not allowed",
   assertEquals(result !== null, true, "an unanswerable approval must not read as approved");
   assertEquals(store.created.length, 0);
 });
+
+Deno.test("approval gate (auto): the review context reaches the reviewer", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  const { reviewer } = reviewerFor('{"outcome":"allow"}');
+  let seen = "";
+  const capturing = {
+    ...reviewer,
+    generate: (_s: string, prompt: string) => {
+      seen = prompt;
+      return Promise.resolve('{"outcome":"allow"}');
+    },
+  };
+  assertEquals(
+    await runApprovalGate({
+      ...base(store, events),
+      input: { command: "python3 -m venv /w/.devx-tmp/venv" },
+      approvalMode: "auto",
+      reviewer: capturing,
+      reviewContext: { workspace: "/w", scratchDir: "/w/.devx-tmp", scratchIsTmpdir: true },
+    }),
+    null,
+  );
+  assertEquals(seen.includes("Workspace (the project's working tree; the agent's tools run here): /w"), true);
+  assertEquals(seen.includes("/w/.devx-tmp (TMPDIR, TMP and TEMP point here"), true);
+});
