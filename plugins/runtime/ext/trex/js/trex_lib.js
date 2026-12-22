@@ -165,8 +165,13 @@ export class DatabaseManager {
 	}
 
 	#add_databricks(name, credentials) {
-		op_execute_query("memory","INSTALL databricks FROM community",[]);
-		op_execute_query("memory","LOAD databricks",[]);
+		// Preinstalled in the image; install only when LOAD fails (e.g. a dev build).
+		try {
+			op_execute_query("memory","LOAD databricks",[]);
+		} catch (_e) {
+			op_execute_query("memory","INSTALL databricks FROM community",[]);
+			op_execute_query("memory","LOAD databricks",[]);
+		}
 		for (const sql of buildDatabricksAttachSql(name, credentials)) {
 			op_execute_query("memory", sql, []);
 		}
