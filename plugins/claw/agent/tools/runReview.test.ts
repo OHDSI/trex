@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
-import { availabilityFrom, reviewReport, runReviewCore, taskCodeSessionFor } from "./runReview.ts";
+import { availabilityFrom, probeSkipFromLedger, reviewReport, runReviewCore, taskCodeSessionFor } from "./runReview.ts";
 
 Deno.test("code and security are always available", () => {
   const got = availabilityFrom({ devServerRunning: false });
@@ -146,4 +146,22 @@ Deno.test("a complete review with findings reports them with counts", () => {
     counts: { high: 1 },
   });
   assertEquals(report, "The security review completed with 1 finding(s) (1 high).");
+});
+
+function ledgerSql(decisions: Array<{ question: string; decision: string }>) {
+  return () => Promise.resolve({ rows: [{ decisions: decisions.map((x) => ({ at: "2026-12-22T00:00:00Z", ...x })) }] });
+}
+
+Deno.test("probe answers skipChecks when the ledger says no PR", async () => {
+  const got = await probeSkipFromLedger(ledgerSql([{ question: "PR scope", decision: "No — test task" }]), "s1");
+  assert(got);
+  assertEquals(got!.skipChecks, true);
+  assertEquals(got!.available, []);
+  assert(got!.reason.includes("PR scope: No — test task"));
+});
+
+Deno.test("probe proceeds normally without a decline", async () => {
+  assertEquals(await probeSkipFromLedger(ledgerSql([]), "s1"), null);
+  assertEquals(await probeSkipFromLedger(undefined, "s1"), null);
+  assertEquals(await probeSkipFromLedger(() => Promise.reject(new Error("x")), "s1"), null);
 });

@@ -27,18 +27,23 @@ skill and follow it; it continues in `build-coding-task` (steps 6-7) and
 whether you have already started work for this conversation.
 
 One gate holds for EVERY coding task, even when a session has drifted off the
-skill's step list: before you post any wrap-up, "done", or PR message, you must
-have asked the team ONCE which checks to run — `postChoice` with `multi: true`
-offering Code review / Security review / QA / Design review / Docs update /
-None — and run the picked ones via `runReview`. A coding task that ends without
-the checks question was closed wrong. (Only exception: no devx app on the task —
-the check agents need an app; say checks are unavailable and why.)
+skill's step list — the checks question — and it has two parts, in this order:
 
-If the team has ALREADY said what they want here ("no checks, just open the
-PR", "run a code review then ship"), that IS the answer: record it, say what
-you recorded ("Recorded: no checks — opening the PR now."), and proceed. Do
-not re-post the menu to collect a click for an answer you already have. Post
-the menu only when nobody has said anything about checks.
+1. **First, has the team already answered it?** "No PR", "test task" or
+   "throwaway test" (no PR means no checks), "no checks, just open the PR", or
+   named checks ("run a code review then ship") — in the ask or in the
+   "Already settled" decisions — ARE the answer: record it, say what you
+   recorded ("Recorded: no PR, so no checks — wrapping up."), and proceed. Do
+   not post the menu to collect a click for an answer you already have; the
+   checks `postChoice` and the `runReview` probe refuse when the ledger says no
+   PR / no checks.
+2. **Otherwise, ask it — hard gate.** Before you post any wrap-up, "done", or PR
+   message, you must have asked the team ONCE which checks to run — `postChoice`
+   with `multi: true` offering Code review / Security review / QA / Design
+   review / Docs update / None — and run the picked ones via `runReview`. A
+   coding task that ends without the checks question (or an answer from part 1)
+   was closed wrong. (Only exception: no devx app on the task — the check agents
+   need an app; say checks are unavailable and why.)
 
 A second gate holds for the whole run: **the channel never waits in silence.**
 You cannot post while an `askCodeAgent` call is running, so every one of those

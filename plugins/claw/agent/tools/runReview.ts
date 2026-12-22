@@ -21,7 +21,8 @@ import { defineTool } from "eve/tools";
 import { apiBase, mintToken } from "../lib/code-stream.ts";
 import { effectiveUserId } from "./askCodeAgent.ts";
 import { isEvalMode, evalStubs } from "../lib/eval-stubs.ts";
-import { readOrchestration, type QueryFn } from "../lib/state.ts";
+import { readDecisions, readOrchestration, type QueryFn } from "../lib/state.ts";
+import { checksDeclinedBy } from "../lib/checks-decision.ts";
 
 const KINDS = ["code", "security", "qa", "design", "docs"] as const;
 export type ReviewKind = typeof KINDS[number];
@@ -147,6 +148,33 @@ export async function taskCodeSessionFor(
   return o.codeSessionId;
 }
 
+// The probe is the first step of the checks question (ship-coding-task.md step
+// 10). When the ledger already says no PR / no checks, the probe answers with
+// that instead of an availability list, so claw never reaches the menu. Null
+// (probe as normal) on any ledger read failure.
+export async function probeSkipFromLedger(
+  sql: QueryFn | undefined,
+  sessionId: string | undefined,
+): Promise<{ available: string[]; unavailable: Array<{ kind: string; reason: string }>; skipChecks: true; reason: string } | null> {
+  if (!sql || !sessionId) return null;
+  try {
+    const d = checksDeclinedBy(await readDecisions(sql, sessionId));
+    if (!d) return null;
+    return {
+      available: [],
+      unavailable: [],
+      skipChecks: true,
+      reason:
+        `The team already settled this — "${d.question}: ${d.decision}" is in the decision ledger, and no PR / ` +
+        "no checks means no checks. Do NOT post the checks menu or ask the checks question. Say in one line what " +
+        "you recorded and proceed past the checks step (skip any PR the team declined) to closing the loop.",
+    };
+  } catch (e) {
+    console.error("runReview: could not read the decision ledger, probing as normal:", e);
+    return null;
+  }
+}
+
 export async function runReviewCore(
   appId: string,
   kind: ReviewKind,
@@ -254,7 +282,8 @@ export default defineTool({
     "Report the findings; do not fix anything without asking first. Call with " +
     "`probe: true` (no `kind` needed) BEFORE offering checks: it returns which kinds " +
     "are actually runnable right now, without running anything, so you never offer a " +
-    "check that is known to fail.",
+    "check that is known to fail. If the team already said no PR / no checks, the probe " +
+    "returns `skipChecks: true` with a reason instead — then do not offer checks at all.",
   inputSchema: {
     type: "object",
     properties: {
@@ -280,6 +309,8 @@ export default defineTool({
   },
   execute: async (input, ctx) => {
     if (input.probe) {
+      const skip = await probeSkipFromLedger(ctx?.sql, ctx?.sessionId);
+      if (skip) return skip;
       if (isEvalMode(ctx)) return availabilityFrom({ devServerRunning: true });
       const userId = effectiveUserId(ctx?.userId, (k) => Deno.env.get(k));
       if (!userId) throw new Error("runReview: no user id — set CLAW_CODE_USER_ID");
