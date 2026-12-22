@@ -107,6 +107,12 @@ export interface ToolBuildCtx {
   // See runner.ts's RunTurnOpts.approvalMode.
   approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
+  // Which skills this turn has already loaded (see createSkillLoadTracker).
+  // runner.ts makes one per turn so mid-turn compaction can forget the loads
+  // it summarized away; absent, skillTool makes its own, which is the same
+  // thing whenever buildSdkTools runs once per turn (it does: runner.ts and
+  // /chat each build the tool set once per turn).
+  skillLoads?: SkillLoadTracker;
 }
 
 export function buildSystemPrompt(agent: LoadedAgent, metadata?: unknown): string {
@@ -319,22 +325,73 @@ function authoredTool(
   });
 }
 
+/**
+ * Per-turn record of the skills already loaded, so a second load of the same
+ * skill in the SAME turn can point back at the first result instead of
+ * re-sending the whole document. Only within a turn: history.ts cuts older
+ * turns' tool outputs down (staleToolOutputChars), so a later turn that loads
+ * a skill again genuinely needs the full text. Mid-turn compaction summarizes
+ * older steps of this turn too, which is what forgetToolCalls is for.
+ */
+export interface SkillLoadTracker {
+  /** The earlier load of this exact content in this turn, if the model can still see it. */
+  previous(name: string, content: string): { toolCallId?: string } | undefined;
+  record(name: string, content: string, toolCallId?: string): void;
+  /** Called with the tool calls a mid-turn compaction replaced by its summary. */
+  forgetToolCalls(ids: Iterable<string>): void;
+}
+
+export function createSkillLoadTracker(): SkillLoadTracker {
+  const loads = new Map<string, { content: string; toolCallId?: string }>();
+  return {
+    previous(name, content) {
+      const prev = loads.get(name);
+      return prev && prev.content === content ? { toolCallId: prev.toolCallId } : undefined;
+    },
+    record(name, content, toolCallId) {
+      loads.set(name, { content, toolCallId });
+    },
+    forgetToolCalls(ids) {
+      const gone = new Set(ids);
+      for (const [name, load] of loads) {
+        // A load without a call id cannot be matched, so any compaction drops it.
+        if (load.toolCallId === undefined || gone.has(load.toolCallId)) loads.delete(name);
+      }
+    },
+  };
+}
+
 function skillTool(ctx: ToolBuildCtx): any {
   const { skills } = ctx.agent;
+  const loads = ctx.skillLoads ?? createSkillLoadTracker();
   return tool({
     description: `Load a skill (an on-demand procedure) by name and follow it. Available skills:\n` +
-      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n"),
+      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n") +
+      `\nA skill loaded earlier in this same turn is still in your context: re-read that result instead of loading it again.`,
     inputSchema: jsonSchema({
       type: "object",
       properties: { name: { type: "string", description: "skill name" } },
       required: ["name"],
     }),
-    execute: async (input: unknown) => {
+    execute: async (input: unknown, options?: { toolCallId?: string }) => {
       const name = (input as { name?: string }).name;
       const skill = skills.find((s) => s.name === name);
       if (!skill) return { error: `unknown skill "${name}"`, available: skills.map((s) => s.name) };
       // EDN skills carry pre-extracted content; md skills read from disk.
       const content = skill.content ?? await Deno.readTextFile(skill.path);
+      // Same skill, same text, already loaded this turn: the full result is
+      // still in the model's context, so sending it again only bloats it.
+      const prev = loads.previous(skill.name, content);
+      if (prev) {
+        return {
+          name: skill.name,
+          alreadyLoaded: true,
+          note: `Skill "${skill.name}" was already loaded in this turn` +
+            (prev.toolCallId ? ` (tool call ${prev.toolCallId})` : "") +
+            ` — see the earlier result and keep following it.`,
+        };
+      }
+      loads.record(skill.name, content, options?.toolCallId);
       // A skills/<name>/SKILL.md skill can ship files next to it (scripts,
       // reference docs) that its content refers to by relative path.
       if (skill.path.endsWith("/SKILL.md")) {
@@ -448,6 +505,44 @@ export function restrictChildTools(parentAgent: LoadedAgent, childAgent: LoadedA
     }
   }
   return { ...childAgent, tools };
+}
+
+// A named subagent that declares no model of its own (neither `model` nor a
+// `resolveModel` hook — loader.ts leaves both undefined for an agent.edn
+// without :model and for a subagent with no agent config at all) runs on the
+// model its PARENT's turn would have used, not on the runtime default
+// (TREX_AGENTS_DEFAULT_MODEL). Without this, a parent whose model is chosen
+// per user by a resolveModel hook (devx) delegated to a child that silently
+// fell back to the deployment default — a different provider, and on a
+// stack that only configures the user's provider, a child that fails at its
+// first model call.
+//
+// The parent's hook is handed over as-is, so it runs per child turn with the
+// CHILD turn's HookCtx (same user, bearer token and metadata — see
+// handler.ts's buildSpawnCapabilities), exactly as resolveModelForTurn would
+// call it for the parent. `reasoningEffort` travels with the model it was
+// tuned for, but only when the child declares none: a subagent's own
+// :reasoning-effort stays authoritative. A subagent that declares a model
+// keeps it, and keeps its own reasoningEffort (or none) as before.
+//
+// Self-delegation is returned unchanged — the child IS the parent.
+export function inheritChildModel(parentAgent: LoadedAgent, childAgent: LoadedAgent): LoadedAgent {
+  if (childAgent === parentAgent) return childAgent;
+  const child = childAgent.config;
+  if (child.model !== undefined || child.resolveModel !== undefined) return childAgent;
+  const parent = parentAgent.config;
+  if (parent.model === undefined && parent.resolveModel === undefined) return childAgent;
+  return {
+    ...childAgent,
+    config: {
+      ...child,
+      ...(parent.model !== undefined ? { model: parent.model } : {}),
+      ...(parent.resolveModel !== undefined ? { resolveModel: parent.resolveModel } : {}),
+      ...(child.reasoningEffort === undefined && parent.reasoningEffort !== undefined
+        ? { reasoningEffort: parent.reasoningEffort }
+        : {}),
+    },
+  };
 }
 
 // Runs a delegated subtask as a real child session (see spawn.ts) and blocks

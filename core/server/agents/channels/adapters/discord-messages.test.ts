@@ -406,6 +406,27 @@ Deno.test("fetchMessagesBefore reverses to oldest-first and maps authors", async
   assertEquals(out[1], { author: "trex", bot: true, content: "reply" });
 });
 
+Deno.test("fetchMessagesBefore renders a thread's empty starter stub (type 21) as the message it references", async () => {
+  const { fn } = fakeApiFetch(() =>
+    Response.json([
+      { id: "3", type: 0, content: "on it", author: { username: "trex", bot: true } },
+      {
+        id: "2",
+        type: 21,
+        content: "",
+        author: { username: "trex", bot: true },
+        referenced_message: { id: "p1", type: 0, content: "@trex add a last sign-in column", author: { username: "alice" } },
+      },
+      { id: "1", type: 21, content: "", author: { username: "trex", bot: true } }, // no reference → dropped
+    ])
+  );
+  const out = await fetchMessagesBefore({ credentials: { botToken: "tok" }, fetch: fn }, "thread-1", { limit: 50 });
+  assertEquals(out, [
+    { author: "alice", bot: false, content: "@trex add a last sign-in column" },
+    { author: "trex", bot: true, content: "on it" },
+  ]);
+});
+
 Deno.test("fetchMessagesBefore without `before` omits the before param", async () => {
   const { fn, calls } = fakeApiFetch(() => Response.json([]));
   await fetchMessagesBefore({ credentials: { botToken: "tok" }, fetch: fn }, "thread-1", { limit: 50 });

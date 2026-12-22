@@ -67,6 +67,7 @@ import {
 import { parseJsonObject } from "../vendor/teams/shared.ts";
 import { defaultTeamsAuth } from "../vendor/teams/defaults.ts";
 import { queuedAckText } from "../queued-ack.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Teams routing threaded as the channel session `state` — set on
 // send() and read by the delivery (`events`) handlers so replies go back to the
@@ -198,15 +199,14 @@ export function teamsChannel(opts: TeamsChannelOptions = {}): ChannelDef {
     async "input.requested"(data, channelCtx) {
       const state = stateOf(channelCtx);
       if (!state.serviceUrl) return;
-      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string } }>;
+      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       try {
         for (const item of requests) {
-          const toolName = item.action?.toolName ?? "action";
           // trex's input.requested is a tool-approval request; shape an approve/deny
           // request for the vendored renderer (→ an Adaptive Card with buttons).
           const card = renderInputRequestMessage({
             requestId: item.requestId,
-            prompt: `Approve \`${toolName}\`?`,
+            prompt: approvalPrompt(item.action, "markdown"),
             display: "confirmation",
             options: [
               { id: "approve", label: "Approve", style: "primary" },

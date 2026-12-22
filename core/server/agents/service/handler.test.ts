@@ -2,7 +2,7 @@ import { assert, assertEquals, assertExists, assertRejects, assertStringIncludes
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
 import { createHandler, buildHistory, deliverChildResult, buildDeliverDeps, type DeliverDeps } from "./handler.ts";
 import { createSpawnCapabilities } from "./spawn.ts";
-import { restrictChildTools } from "./toolset.ts";
+import { inheritChildModel, restrictChildTools } from "./toolset.ts";
 import { resolveModelForTurn } from "./model.ts";
 import type { HookCtx } from "../eve-shim/types.ts";
 import { loadAgent } from "../loader.ts";
@@ -4091,6 +4091,145 @@ Deno.test("restrictChildTools: a self-delegation is returned unchanged", async (
   const parent = await loadAgent(TOY);
   assertEquals(restrictChildTools(parent, parent), parent);
 });
+
+// --- A named subagent without a model of its own ---------------------------
+//
+// devx's coder resolves its model per user through a resolveModel hook; its
+// code-explorer/code-reviewer subagents deliberately declare no :model. The
+// child turn ran under the subagent's own config — no hook, no model — so
+// resolveModelForTurn fell back to the deployment default (Bedrock), and on a
+// stack that only configures the user's provider every delegation failed at
+// its first model call. The toy's `shouter` subagent has no agent config at
+// all, which is exactly that shape.
+const childHookCtx = (sessionId: string, userId: string): HookCtx => ({
+  sessionId,
+  userId,
+  bearerToken: "child-bearer",
+  metadata: { mode: "ask" },
+  env: () => undefined,
+  sql: () => Promise.resolve({ rows: [] }),
+});
+
+Deno.test("inheritChildModel: a subagent without a model resolves through its PARENT's resolveModel hook, with the child turn's context", async () => {
+  const parent = await loadAgent(TOY);
+  const seen: HookCtx[] = [];
+  parent.config.resolveModel = (ctx: HookCtx) => {
+    if (!ctx.userId) throw new Error("devx agent requires an authenticated user");
+    seen.push(ctx);
+    return Promise.resolve({ provider: "azure", modelId: "user-deployment", apiKey: "user-key", baseURL: "https://user.example/openai" });
+  };
+  const raw = parent.subagents.shouter;
+  assertEquals(raw.config.model, undefined, "fixture: the subagent must declare no model");
+  assertEquals(raw.config.resolveModel, undefined, "fixture: the subagent must declare no resolveModel hook");
+
+  // The bug: the subagent's own config has nothing to resolve, so it falls to
+  // the deployment default — absent here, so it fails outright.
+  const ctx = childHookCtx("child-session", "user-42");
+  await assertRejects(() => resolveModelForTurn(raw.config, ctx), Error, "no model configured");
+
+  const child = inheritChildModel(parent, raw);
+  const model = await resolveModelForTurn(child.config, ctx);
+  assertEquals(seen.length, 1, "the parent's hook must run for the child's turn");
+  assertEquals(seen[0], ctx, "the hook must be called with the CHILD turn's own HookCtx");
+  assertEquals(model.provider, "azure.responses", "the child must run on the provider the parent's hook chose");
+  assertEquals(model.modelId, "user-deployment");
+  // Only the model resolution is inherited — the rest stays the subagent's.
+  assertEquals(child.dir, raw.dir);
+  assertEquals(child.instructions, raw.instructions);
+  assertEquals(child.config.maxSteps, raw.config.maxSteps);
+});
+
+Deno.test("inheritChildModel: a subagent without a model inherits the parent's configured model when it has no hook", async () => {
+  const parent = await loadAgent(TOY);
+  const child = inheritChildModel(parent, parent.subagents.shouter);
+  assertEquals(child.config.model, parent.config.model);
+  assertEquals(child.config.resolveModel, undefined);
+});
+
+Deno.test("inheritChildModel: a subagent that declares its own model keeps it", async () => {
+  const parent = await loadAgent(TOY);
+  parent.config.resolveModel = () => Promise.reject(new Error("the parent's hook must not run for this child"));
+  parent.config.reasoningEffort = "high";
+  const raw: LoadedAgent = {
+    ...parent.subagents.shouter,
+    config: { ...parent.subagents.shouter.config, model: "openai/own-model" },
+  };
+  const child = inheritChildModel(parent, raw);
+  assertEquals(child, raw, "an explicit model must leave the subagent untouched");
+  const model = await resolveModelForTurn(child.config, childHookCtx("child-session", "user-42"));
+  assertEquals(model.modelId, "own-model");
+  assertEquals(child.config.reasoningEffort, undefined, "an explicit-model subagent must not pick up the parent's effort");
+
+  // Same for a subagent with its own resolveModel hook.
+  const ownHook = () => Promise.resolve("openai/hooked-model");
+  const hooked: LoadedAgent = {
+    ...parent.subagents.shouter,
+    config: { ...parent.subagents.shouter.config, resolveModel: ownHook },
+  };
+  assertEquals(inheritChildModel(parent, hooked).config.resolveModel, ownHook);
+});
+
+Deno.test("inheritChildModel: reasoningEffort follows the inherited model unless the subagent declares its own", async () => {
+  const parent = await loadAgent(TOY);
+  parent.config.reasoningEffort = "high";
+  const raw = parent.subagents.shouter;
+  assertEquals(inheritChildModel(parent, raw).config.reasoningEffort, "high");
+  const ownEffort: LoadedAgent = { ...raw, config: { ...raw.config, reasoningEffort: "low" } };
+  assertEquals(inheritChildModel(parent, ownEffort).config.reasoningEffort, "low");
+});
+
+Deno.test("inheritChildModel: a self-delegation is returned unchanged", async () => {
+  const parent = await loadAgent(TOY);
+  assertEquals(inheritChildModel(parent, parent), parent);
+});
+
+// The wiring: a REAL delegation to a named subagent must run the child's turn
+// under the inherited model config. deps.model short-circuits model
+// resolution here, so the observable is the parent's reasoningEffort, which
+// only reaches the child's model call through that same inheritance.
+for (const [label, ownModel, expected] of [
+  ["a subagent without a model runs its turn on the parent's model config", undefined, "high"],
+  ["a subagent with its own model runs its turn on its own model config", "openai/own-model", undefined],
+] as const) {
+  Deno.test(`delegation: ${label}`, async () => {
+    const calls: unknown[] = [];
+    const responses = [
+      toolCallChunks("agent", { agent: "shouter", prompt: "shout banana" }), // parent step 1
+      textChunks("BANANA"), // the child's own turn
+      textChunks("parent done"), // parent step 2
+    ];
+    const mock = new MockLanguageModelV3({
+      provider: "openai.responses",
+      doStream: (opts: { providerOptions?: unknown }) => {
+        const chunks = responses[Math.min(calls.length, responses.length - 1)];
+        calls.push(opts.providerOptions);
+        return Promise.resolve({ stream: simulateReadableStream({ chunks }) });
+      },
+    });
+    const { handler, db } = await makeHandler({
+      model: mock,
+      mutate: (agent) => {
+        agent.config.reasoningEffort = "high";
+        if (ownModel) agent.subagents.shouter.config.model = ownModel;
+      },
+    });
+    const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-user-id": "user-42" },
+      body: JSON.stringify({ message: "delegate this" }),
+    }));
+    const parentId = res.headers.get("x-eve-session-id")!;
+    await until(() => settled(db));
+
+    const children = [...db.sessions.entries()].filter(([, s]) => s.parent_session_id === parentId);
+    assertEquals(children.length, 1, "expected exactly one child session");
+    assertEquals(children[0][1].subagent, "shouter");
+    assertEquals(db.turns.find((t) => t.session_id === children[0][0])?.status, "completed");
+    assertEquals(calls.length, 3);
+    // deno-lint-ignore no-explicit-any
+    assertEquals((calls[1] as any)?.openai?.reasoningEffort, expected);
+  });
+}
 
 // --- Final review, Important 5: the spec's headline scenario ---------------
 //

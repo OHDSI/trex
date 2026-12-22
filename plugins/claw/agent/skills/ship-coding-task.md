@@ -57,24 +57,36 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
    while edits to tracked source made only to exercise a feature must be reverted, with
    `git status` shown as evidence. Undoing a legitimate environment repair to look clean
    leaves the workspace broken for the next run.
-10. **Ask which checks to run — HARD GATE, after the screenshots are posted, before
-    any PR.** This question is NEVER optional and NEVER skipped: every coding task,
-    however small, gets the checks question exactly once before it closes — even when
-    the work is already committed, even when the change "obviously" needs no review,
-    even when the team seems in a hurry. If you catch yourself writing any wrap-up,
-    "done", or PR message and you have not yet asked the checks question, that is the
-    skipping-a-gate signal: stop and ask it now. (The one exception: a task with NO
-    devx app — the check agents run against an app, so state plainly that checks are
-    unavailable for app-less work and continue.)
+10. **Checks — FIRST check whether the team already answered, THEN the hard gate.**
+    Do these in order, after the screenshots are posted and before any PR:
 
-    If the team has ALREADY said what they want here ("no checks, just open the
-    PR", "run a code review then ship"), that IS the answer — and so is "this is a
-    throwaway test, no PR", which means no checks: record it, say what
-    you recorded ("Recorded: no checks — opening the PR now."), and proceed. Do
-    not re-post the menu to collect a click for an answer you already have. Post
-    the menu only when nobody has said anything about checks.
+    **10a. Already answered? (always do this first.)** Read the decision ledger
+    ("Already settled" in your state) and the original ask. If any of these is
+    there, the checks question is ANSWERED and the menu must NOT be posted:
+    - "no PR", "test task", "throwaway test", "just testing" — no PR means **no
+      checks**;
+    - "no checks", "skip the reviews", "just open the PR";
+    - specific checks named ("run a code review then ship") — run exactly those.
+    Record it with `recordDecision` if it is not in the ledger yet (e.g.
+    question "Checks", decision "none — test task, no PR"), say it in one line
+    ("Recorded: no PR, so no checks — wrapping up."), and go straight to step 11
+    with those picks, or for "none" to step 13 (and for "no PR", skip the PR too —
+    go to step 15). Do not post the menu to collect a click for an answer you
+    already have. The tools enforce this: when the ledger says no PR / no checks,
+    the `runReview` probe returns `skipChecks: true` and a checks `postChoice` is
+    refused — treat either as the team's answer and move on, never retry.
 
-    Otherwise, call `runReview` with `probe: true` first. Offer ONLY the checks it
+    **10b. Otherwise — HARD GATE.** If nobody has said anything about checks or a
+    PR, the checks question is NEVER optional and NEVER skipped: every coding
+    task, however small, gets it exactly once before it closes — even when the
+    work is already committed, even when the change "obviously" needs no review,
+    even when the team seems in a hurry. If you catch yourself writing any
+    wrap-up, "done", or PR message without having done 10a or asked the checks
+    question, that is the skipping-a-gate signal: stop and do it now. (The one
+    exception: a task with NO devx app — the check agents run against an app, so
+    state plainly that checks are unavailable for app-less work and continue.)
+
+    Call `runReview` with `probe: true` first. Offer ONLY the checks it
     reports available, and name the omitted ones with their reason in the same
     message ("QA and design review need the app's dev server, which isn't
     running — I've left them out"). Never offer a check that is known to be
@@ -95,16 +107,32 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
     from step 10's menu; see your **`run-checks`** skill for the per-check
     mechanics — which tool to call for which kind (`runReview` vs the coder for
     docs), the QA/design dev-server requirement, and the docs-update exception.
+    Post each result by its `status`, using the returned `report` line — never
+    your own summary of an empty list:
+    - `complete` with findings → the findings and level counts.
+    - `complete` with no findings → a clean report ("The code review completed
+      and reported no findings."). This is the ONLY status that is clean.
+    - `incomplete` → "The <check> did not complete" plus the reason. Never "0
+      findings" or "no findings": the review did not finish, so nothing is known
+      about the change. Offer to re-run it.
+    - `no_changes` → "No changes found to review" on the task's worktree — say
+      so; it is not a clean review either. Check with the coder that the work
+      is actually in its worktree before offering a PR.
+    - `error` → the check could not run, with its reason.
+    If the result says it ran on the shared app workspace instead of the task's
+    worktree, say that too — it did not review the task's change.
     Do NOT fix anything yet.
 12. **Ask whether to apply fixes.** After a report that has findings, call
     `awaitApproval` (`what: "apply the fixes from the <check>"`). Approve →
     `askCodeAgent`: "Apply the fixes for those findings, re-run the checks, and
     confirm what changed." Post the result. Deny → leave them and note it in the
-    channel. A clean report (no findings) needs no gate — just say so.
+    channel. A clean report (`status: complete`, no findings) needs no gate —
+    just say so. An `incomplete` or `no_changes` result is not clean: it has no
+    fixes to apply, but it must not be presented as a passed check.
 13. **Commit + PR gate.** Reach this ONLY after, for visual/UI work, the feature has
     been driven in a browser and its screenshots (step 9) posted, backend testing (step 8)
     is done for any d2e function changes, AND the review checks (step 10) have been
-    offered and handled. If you are about to offer a PR but have skipped any of these,
+    offered and handled (or already answered — 10a). If you are about to offer a PR but have skipped any of these,
     stop and go back and do them first. With those handled, ask whether to ship the
     work:
     call `awaitApproval` (`what: "commit the work and open a pull request"`).

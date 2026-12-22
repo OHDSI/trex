@@ -1,7 +1,20 @@
 export interface FetchOpts { botToken: string; channelId: string; limit: number }
 
 interface DiscordReaction { emoji?: { name?: string | null; id?: string | null }; count?: number; me?: boolean }
-interface DiscordMessage { id?: string; author?: { username?: string }; content?: string; reactions?: DiscordReaction[] }
+interface DiscordMessage {
+  id?: string;
+  type?: number;
+  author?: { username?: string };
+  content?: string;
+  reactions?: DiscordReaction[];
+  referenced_message?: DiscordMessage | null;
+}
+
+// A thread created from a message opens with a THREAD_STARTER_MESSAGE
+// (type 21): authored by the bot that created the thread, EMPTY content,
+// pointing at the parent-channel message that started the task. Show that
+// referenced message in its place; drop the stub when it is absent.
+const THREAD_STARTER_MESSAGE_TYPE = 21;
 
 // Render an emoji for display AND for reaction-endpoint URLs: unicode emoji are
 // the name itself; custom emoji are `name:id` (what Discord's reaction routes
@@ -34,7 +47,9 @@ export async function fetchRecentMessages(
   const res = await fetchFn(url, { headers: { Authorization: `Bot ${opts.botToken}` } });
   if (!res.ok) throw new Error(`discord history fetch failed: ${res.status}`);
   const raw = (await res.json()) as DiscordMessage[];
-  return raw.map((m) => {
+  return raw.flatMap((m) =>
+    m.type !== THREAD_STARTER_MESSAGE_TYPE ? [m] : m.referenced_message ? [m.referenced_message] : []
+  ).map((m) => {
     const reactions = (m.reactions ?? [])
       .map((r) => ({ emoji: reactionEmojiKey(r.emoji), count: r.count ?? 0 }))
       .filter((r) => r.emoji);

@@ -54,6 +54,7 @@ import { deriveTelegramInputResponse, renderTelegramInputRequest } from "../vend
 import { defaultTelegramAuth } from "../vendor/telegram/defaults.ts";
 import { getEnv, type InputResponse } from "../vendor/telegram/shared.ts";
 import { queuedAckText } from "../queued-ack.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Telegram routing threaded as the channel session `state` — set on
 // send() and read by the delivery (`events`) handlers to post into the chat.
@@ -143,12 +144,11 @@ export function telegramChannel(opts: TelegramChannelOptions = {}): ChannelDef {
       if (!state.chatId) return;
       const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       for (const item of requests) {
-        const toolName = item.action?.toolName ?? "action";
         // trex's input.requested is a tool-approval request; shape an
         // approve/deny request for the vendored renderer (→ inline keyboard).
         const request = {
           requestId: item.requestId,
-          prompt: `Approve \`${toolName}\`?`,
+          prompt: approvalPrompt(item.action, "plain"),
           action: item.action,
           display: "confirmation" as const,
           options: [

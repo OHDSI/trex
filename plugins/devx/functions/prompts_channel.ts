@@ -58,6 +58,24 @@ open localhost URLs; you are the only one with hands on this system.
   endpoint failed and how.
 </remote_channel_context>`;
 
+// Observed in channel transcripts: nearly every reply opened with "Using X and
+// Y to ..." glued to the result (using-skills and several skills say to
+// announce), and closed with the same no-commit/no-push boilerplate. The
+// facilitator relays the reply to people, so both are noise there. The
+// skills-protocol preamble sits BEFORE this prompt, so this block is what
+// wins for a channel turn; the override is spelled out rather than implied.
+export const CHANNEL_REPLY_STYLE_BLOCK = `<channel_reply_style>
+Your reply is relayed to people in a chat channel. In it:
+- Don't announce skills ("Using X to ...", "I'm using the X skill ..."): your
+  skill loads are already visible as tool calls. This overrides every
+  "announce" / "Announce at start" line in the skills protocol and in any skill.
+- Lead with the outcome (what is now true, the answer, the plan), then the
+  supporting detail.
+- Mention a safety limit (no commit, no push, no PR, shared assets untouched)
+  only when one was at risk or crossed this step, or the step asked about it.
+  Staying within them is the default and needs no statement.
+</channel_reply_style>`;
+
 // `triggers`: step 5 of facilitate-coding-task.md asks a FULL-track coder to
 // name which of the four labels apply. Carrying them as a machine-readable
 // list lets step 6 read a fact instead of re-scanning prose for the exact
@@ -108,6 +126,8 @@ ${KNOWLEDGE_BASE_BLOCK}
 ${D2E_TESTING_BLOCK}
 
 ${FINAL_ANSWER_BLOCK}
+
+${CHANNEL_REPLY_STYLE_BLOCK}
 
 ${REPLY_CONTRACT_BLOCK}
 

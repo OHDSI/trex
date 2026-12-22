@@ -5,7 +5,7 @@
 // onResult) is dropped to wrapToolWithCap(tool, config) — no callback,
 // asserted on the return value instead. See toolset.ts for why.
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
-import { buildSdkTools, createToolLock, INITIAL_POLL_MS, nextPollDelay, restrictChildSkills, wrapToolWithCap } from "./toolset.ts";
+import { buildSdkTools, createSkillLoadTracker, createToolLock, INITIAL_POLL_MS, nextPollDelay, restrictChildSkills, wrapToolWithCap } from "./toolset.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
 import { assembleHistory } from "./context/history.ts";
 import { loadAgent } from "../loader.ts";
@@ -1428,4 +1428,16 @@ Deno.test("buildSdkTools: the lock is per turn — two turns' modifying tools do
   assertEquals(await execTool(turn2, "EditB"), "ok");
   a.resolve();
   await pa;
+});
+
+Deno.test("createSkillLoadTracker: same content dedupes, changed content and compacted calls reload", () => {
+  const t = createSkillLoadTracker();
+  assertEquals(t.previous("a", "v1"), undefined);
+  t.record("a", "v1", "c-1");
+  t.record("b", "x", "c-2");
+  assertEquals(t.previous("a", "v1"), { toolCallId: "c-1" });
+  assertEquals(t.previous("a", "v2"), undefined, "an edited skill is sent again");
+  t.forgetToolCalls(["c-1"]);
+  assertEquals(t.previous("a", "v1"), undefined, "a load summarized away is sent again");
+  assertEquals(t.previous("b", "x"), { toolCallId: "c-2" }, "loads still in context stay deduped");
 });

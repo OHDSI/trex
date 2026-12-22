@@ -57,7 +57,11 @@ export const evalStubs = {
       const level = String(f.level ?? "unknown").toLowerCase();
       counts[level] = (counts[level] ?? 0) + 1;
     }
-    return { kind, reviewId: "eval-review-1", findings, counts };
+    const parts = Object.entries(counts).map(([level, n]) => `${n} ${level}`).join(", ");
+    const report = findings.length === 0
+      ? `The ${kind} review completed and reported no findings.`
+      : `The ${kind} review completed with ${findings.length} finding(s) (${parts}).`;
+    return { kind, status: "complete", reviewId: "eval-review-1", findings, counts, target: "task-worktree", report };
   },
   // Canned coder reply keyed on the instruction so the gated flow stays coherent
   // (mockups -> screenshot paths, brainstorm -> options, writing-plans -> a plan,
