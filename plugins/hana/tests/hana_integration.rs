@@ -585,6 +585,28 @@ fn pushdown_text(ptr: *mut u8, len: usize) -> Option<String> {
 
 /// Runs `sql` through the pushdown rewriter's C ABI: `Ok((alias, hana_sql, columns))` or `Err((alias, reason))`.
 fn pushdown(sql: &str) -> Result<(String, String, usize), (Option<String>, String)> {
+    pushdown_with(sql, 0, &[]).map(|(alias, hana_sql, columns, _)| (alias, hana_sql, columns))
+}
+
+/// One parameter for [`pushdown_with`]: the ABI type code and the value (`None` for NULL).
+type Param<'a> = (u32, Option<&'a str>);
+
+/// Runs `sql` with `params` through the pushdown rewriter's C ABI for session `session_id`:
+/// `Ok((alias, hana_sql, columns, params_token))` or `Err((alias, reason))`.
+fn pushdown_with(
+    sql: &str,
+    session_id: u64,
+    params: &[Param<'_>],
+) -> Result<(String, String, usize, u64), (Option<String>, String)> {
+    let abi_params: Vec<hana_scan::TrexHanaParam> = params
+        .iter()
+        .map(|&(type_code, value)| hana_scan::TrexHanaParam {
+            type_code,
+            is_null: value.is_none() as u32,
+            value_ptr: value.map_or(std::ptr::null(), str::as_ptr),
+            value_len: value.map_or(0, str::len),
+        })
+        .collect();
     let mut out = hana_scan::TrexHanaPushdown {
         alias_ptr: std::ptr::null_mut(),
         alias_len: 0,
@@ -593,11 +615,26 @@ fn pushdown(sql: &str) -> Result<(String, String, usize), (Option<String>, Strin
         columns: 0,
         reason_ptr: std::ptr::null_mut(),
         reason_len: 0,
+        params_token: 0,
     };
-    let rewritten = unsafe { hana_scan::trex_hana_pushdown_rewrite(sql.as_ptr(), sql.len(), &mut out) };
+    let rewritten = unsafe {
+        hana_scan::trex_hana_pushdown_rewrite(
+            sql.as_ptr(),
+            sql.len(),
+            session_id,
+            abi_params.as_ptr(),
+            abi_params.len(),
+            &mut out,
+        )
+    };
     let alias = pushdown_text(out.alias_ptr, out.alias_len);
     let result = if rewritten == 1 {
-        Ok((alias.expect("alias"), pushdown_text(out.hana_sql_ptr, out.hana_sql_len).expect("sql"), out.columns))
+        Ok((
+            alias.expect("alias"),
+            pushdown_text(out.hana_sql_ptr, out.hana_sql_len).expect("sql"),
+            out.columns,
+            out.params_token,
+        ))
     } else {
         Err((alias, pushdown_text(out.reason_ptr, out.reason_len).expect("reason")))
     };
@@ -674,6 +711,135 @@ fn test_pushdown_rewrite_runs_on_hana() {
     for name in ["twin", "Twin", r#""Twin""#, r#""TWIN""#] {
         let (_, hana_sql, _) = pushdown(&format!("SELECT * FROM {alias}.{lower}.{name}")).expect("rewritten");
         assert!(hana_sql.contains(&format!(r#""{schema}"."TWIN""#)), "{name}: {hana_sql}");
+    }
+
+    hana_scan::attach_registry::unregister(&alias, generation);
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+}
+
+/// A parameterised DuckDB read is rewritten with the parameters' DuckDB types into HANA SQL with `?`, and HANA, with
+/// the values the rewriter kept bound (text as NVARCHAR, integers as their declared type, NULL as a typed NULL, a
+/// repeated `$n` once per `?`), returns DuckDB's rows. A value the translation does not admit (non-ASCII under
+/// `upper`, an integer DuckDB reads differently) is declined, so that execution runs in the engine.
+#[test]
+fn test_pushdown_rewrite_binds_parameters() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_pushdown_rewrite_binds_parameters: {}", config.skip_reason);
+        return;
+    }
+    const VARCHAR: u32 = 1;
+    const INTEGER: u32 = 4;
+    const BIGINT: u32 = 5;
+    let url = config.connection_url.clone();
+    let schema = format!("ZZZ_PD_PARAM_{}", std::process::id());
+    let conn = HanaConnection::new(url.clone()).expect("connect to HANA");
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+    run_write(&conn, &format!("CREATE SCHEMA {schema}")).expect("create schema");
+    run_write(
+        &conn,
+        &format!("CREATE COLUMN TABLE {schema}.PERSON (PERSON_ID INTEGER, YEAR_OF_BIRTH INTEGER, B BIGINT, NAME NVARCHAR(20))"),
+    )
+    .expect("create table");
+    for row in [
+        "1, 1970, 10000000000, 'a'",
+        "2, 1985, -5, 'b'",
+        "3, 1990, 3, 'c'",
+        "4, 1990, NULL, NULL",
+        "5, NULL, 0, 'e'",
+        "6, 1985, 10000000000, 'Straße'",
+    ] {
+        run_write(&conn, &format!("INSERT INTO {schema}.PERSON VALUES ({row})")).expect("insert");
+    }
+    let alias = format!("pd_param_{}", std::process::id());
+    let generation = hana_scan::attach_registry::register(&alias, &url);
+    let lower = schema.to_lowercase();
+    hana_scan::attach_registry::list_and_bind_like_the_engine(&alias, generation, &url, &lower, &["person"])
+        .expect("list and bind");
+    let table = format!("{alias}.{lower}.person");
+    let session_id = 4242;
+
+    // (statement, parameters, DuckDB's person_ids in order)
+    let cases: Vec<(String, Vec<Param<'_>>, Vec<i32>)> = vec![
+        (
+            format!("SELECT person_id FROM {table} WHERE year_of_birth = $1 ORDER BY person_id"),
+            vec![(INTEGER, Some("1990"))],
+            vec![3, 4],
+        ),
+        // A NULL value compares unknown: no row.
+        (format!("SELECT person_id FROM {table} WHERE year_of_birth = $1 ORDER BY person_id"), vec![(INTEGER, None)], vec![]),
+        (format!("SELECT person_id FROM {table} WHERE name = $1 ORDER BY person_id"), vec![(VARCHAR, None)], vec![]),
+        // A NULL text parameter IS NULL; coalesce keeps the column.
+        (
+            format!("SELECT person_id FROM {table} WHERE $1 IS NULL AND coalesce(name, $1) IS NULL ORDER BY person_id"),
+            vec![(VARCHAR, None)],
+            vec![4],
+        ),
+        // A repeated $1 binds once per `?`; an IN list of parameters.
+        (
+            format!("SELECT person_id FROM {table} WHERE year_of_birth IN ($1, $2) OR person_id = $1 OR person_id = $3 ORDER BY person_id"),
+            vec![(INTEGER, Some("1970")), (INTEGER, Some("1985")), (INTEGER, Some("5"))],
+            vec![1, 2, 5, 6],
+        ),
+        (
+            format!("SELECT person_id FROM {table} WHERE person_id NOT IN ($1, $2) ORDER BY person_id"),
+            vec![(INTEGER, Some("1")), (INTEGER, Some("2"))],
+            vec![3, 4, 5, 6],
+        ),
+        // NOT IN with a NULL: no row.
+        (
+            format!("SELECT person_id FROM {table} WHERE person_id NOT IN ($1, $2) ORDER BY person_id"),
+            vec![(INTEGER, Some("1")), (INTEGER, None)],
+            vec![],
+        ),
+        // BIGINT values beyond INTEGER.
+        (
+            format!("SELECT person_id FROM {table} WHERE b = $1 ORDER BY person_id"),
+            vec![(BIGINT, Some("10000000000"))],
+            vec![1, 6],
+        ),
+        (format!("SELECT person_id FROM {table} WHERE name = $1 ORDER BY person_id"), vec![(VARCHAR, Some("Straße"))], vec![6]),
+        (
+            format!("SELECT person_id FROM {table} WHERE name IN ($1, $2) ORDER BY person_id"),
+            vec![(VARCHAR, Some("a")), (VARCHAR, Some("c"))],
+            vec![1, 3],
+        ),
+        // upper with an ASCII value.
+        (
+            format!("SELECT person_id FROM {table} WHERE upper(name) = upper($1) ORDER BY person_id"),
+            vec![(VARCHAR, Some("B"))],
+            vec![2],
+        ),
+    ];
+    for (sql, params, expected) in &cases {
+        let (_, hana_sql, columns, token) =
+            pushdown_with(sql, session_id, params).unwrap_or_else(|(_, reason)| panic!("{sql}: declined: {reason}"));
+        assert_eq!(columns, 1);
+        assert_ne!(token, 0, "{sql}");
+        assert!(hana_sql.contains('?'), "{sql}");
+        let rows = hana_scan::pushdown_params::query(&conn, token, session_id, &alias, &hana_sql)
+            .unwrap_or_else(|e| panic!("{sql}: HANA failed: {e}"));
+        let got: Vec<i32> = rows.into_iter().map(|row| row[0].clone().try_into().expect("person_id")).collect();
+        assert_eq!(&got, expected, "{sql}");
+        // Kept for this statement and session only, until released.
+        assert!(!hana_scan::pushdown_params::kept(token, session_id + 1, &alias, &hana_sql));
+        assert_eq!(hana_scan::trex_hana_pushdown_release_params(token), 1);
+        assert!(!hana_scan::pushdown_params::kept(token, session_id, &alias, &hana_sql));
+    }
+
+    // Not admitted: DuckDB must run these executions.
+    let upper = format!("SELECT person_id FROM {table} WHERE upper(name) = upper($1) ORDER BY person_id");
+    let by_year = format!("SELECT person_id FROM {table} WHERE year_of_birth = $1 ORDER BY person_id");
+    for (sql, params) in [
+        (&upper, vec![(VARCHAR, Some("straße"))]),
+        (&upper, vec![(VARCHAR, Some("İ"))]),
+        (&by_year, vec![(INTEGER, Some("01990"))]),
+        (&by_year, vec![(INTEGER, Some("1990.0"))]),
+        (&by_year, vec![(INTEGER, Some("4294967296"))]),
+    ] {
+        let declined = pushdown_with(sql, session_id, &params).map(|_| ()).expect_err("not admitted");
+        assert_eq!(declined, (Some(alias.clone()), "parameter value not admitted".to_string()), "{sql}");
     }
 
     hana_scan::attach_registry::unregister(&alias, generation);

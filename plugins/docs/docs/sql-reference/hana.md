@@ -206,7 +206,7 @@ SELECT * FROM trex_hana_scan(
 
 `hana_scan` and `trex_hana_query` are aliases — same function, three names.
 
-### `trex_hana_scan_attached(alias, hana_sql [, session_id])`
+### `trex_hana_scan_attached(alias, hana_sql [, session_id] [, params])`
 
 Run one HANA read statement on the HANA database attached as `alias`, without
 putting its credentials in the SQL text. The connection URL comes from the
@@ -218,6 +218,7 @@ pushdown runs pushed statements through it.
 | alias | VARCHAR | The name of an attached HANA database (`ATTACH ... AS <alias> (TYPE hana)`). |
 | hana_sql | VARCHAR | One HANA `SELECT` or `WITH` query, in HANA syntax. Anything else is an error. |
 | session_id | VARCHAR | Optional named parameter, as in `trex_hana_scan`. |
+| params | VARCHAR | Optional named parameter, set by the query pushdown: the token of the parameter values it keeps for `hana_sql`'s `?`. |
 
 **Returns:** TABLE (dynamic columns from the query schema).
 
@@ -310,12 +311,18 @@ Insert batching is tuned by `HANA_MATERIALIZE_BATCH_SIZE` (default 30000) and
 ## Query pushdown
 
 When the `pool` extension runs a statement, it offers it to `hana_scan` first.
-A parameterless `SELECT` (or `WITH … SELECT`) outside an explicit transaction
-that reads only tables of one attached HANA catalog, by their three-part names
+A `SELECT` (or `WITH … SELECT`) outside an explicit transaction that reads only
+tables of one attached HANA catalog, by their three-part names
 (`<alias>.<schema>.<table>`), is translated to HANA SQL and runs on HANA as one
 statement, through `trex_hana_scan_attached`. The result has the engine's own
 column names and types. Anything that cannot be translated with a verified
 result, or that fails on HANA, runs in the engine as before.
+
+Parameters `$n` of type VARCHAR or an integer type are bound to the HANA
+statement with exact types. Each execution's values are checked against the
+translation; an execution whose values are not admitted (for example a
+non-ASCII text compared under `upper`) runs in the engine and counts as
+declined.
 
 `TREX_HANA_PUSHDOWN` sets the mode, once per process:
 
@@ -334,7 +341,8 @@ counters: `pushed`, `declined`, `fell_back`, `failed`, plus `mode` and
 A pushed statement uses the HANA connection pooled for its pool session. That
 connection is closed when the session ends, so pushdown leaves no HANA
 connection open after a session. Logs name a decline's reason and a statement
-hash, never the statement's text, its literals or HANA's error text.
+hash, never the statement's text, its literals, parameter values or HANA's
+error text.
 
 See `plugins/hana/README.md` for what is pushed and what declines.
 

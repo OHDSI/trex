@@ -1,17 +1,26 @@
 //! HANA query pushdown: offer each statement to the `hana_scan` rewriter.
 //!
 //! When `TREX_HANA_PUSHDOWN` is `on` or `strict` and the `hana_scan` extension
-//! exports `trex_hana_pushdown_rewrite`, a parameterless read whose tables all
-//! live in one attached HANA catalog runs on HANA as one statement:
+//! exports `trex_hana_pushdown_rewrite`, a read whose tables all live in one
+//! attached HANA catalog runs on HANA as one statement:
 //!
 //! ```sql
 //! SELECT CAST("c1" AS <type>) AS "<name>", …
-//! FROM trex_hana_scan_attached('<alias>', '<hana sql>', session_id => '<id>')
+//! FROM trex_hana_scan_attached('<alias>', '<hana sql>', session_id => '<id>' [, params => '<token>'])
 //! ```
 //!
 //! The names and types come from `DESCRIBE <statement>` on the session
-//! connection, so the result has DuckDB's own output schema. Anything the pool
-//! cannot verify declines, and a declined statement runs as before.
+//! connection (run with the statement's parameter values), so the result has
+//! DuckDB's own output schema. Anything the pool cannot verify declines, and a
+//! declined statement runs as before.
+//!
+//! Parameters (`$n`): the rewriter translates the statement with the type
+//! DuckDB binds each parameter to, and checks this execution's values against
+//! the translation (sqlrender-core's `admits`). Values it does not admit (a
+//! non-ASCII text under `upper`, say) decline, so that execution runs on DuckDB
+//! (counted as declined; `strict` fails it). Admitted values stay in `hana_scan`
+//! under a token until the pushed statement has run; the scan binds them to the
+//! HANA statement's `?`. Values never appear in SQL text, logs, errors or stats.
 //!
 //! Only a statement that names a table of an attached HANA catalog is a
 //! candidate (`trex_hana_pushdown_classify`, and for one- or two-part names the
@@ -127,6 +136,36 @@ pub struct TrexHanaPushdown {
     pub columns: usize,
     pub reason_ptr: *mut u8,
     pub reason_len: usize,
+    /// When rewritten with parameters: the token under which `hana_scan` keeps
+    /// this execution's values (0 for none), released with
+    /// `trex_hana_pushdown_release_params` after the pushed statement ran.
+    pub params_token: u64,
+}
+
+/// One parameter passed to `trex_hana_pushdown_rewrite`: its type code (see
+/// [`param_type_code`]) and this execution's value as text.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrexHanaParam {
+    pub type_code: u32,
+    pub is_null: u32,
+    pub value_ptr: *const u8,
+    pub value_len: usize,
+}
+
+/// The ABI's code for a DuckDB parameter type (`duckdb_param_type`): 1 VARCHAR,
+/// 2 TINYINT, 3 SMALLINT, 4 INTEGER, 5 BIGINT, 0 anything else (including a
+/// parameter whose type DuckDB could not resolve).
+pub(crate) fn param_type_code(duckdb_type: u32) -> u32 {
+    use duckdb::ffi;
+    match duckdb_type {
+        ffi::DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR => 1,
+        ffi::DUCKDB_TYPE_DUCKDB_TYPE_TINYINT => 2,
+        ffi::DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT => 3,
+        ffi::DUCKDB_TYPE_DUCKDB_TYPE_INTEGER => 4,
+        ffi::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT => 5,
+        _ => 0,
+    }
 }
 
 impl TrexHanaPushdown {
@@ -139,16 +178,22 @@ impl TrexHanaPushdown {
             columns: 0,
             reason_ptr: std::ptr::null_mut(),
             reason_len: 0,
+            params_token: 0,
         }
     }
 }
 
 /// The ABI version this pool speaks; `trex_hana_pushdown_abi_version` of the
 /// loaded `hana_scan` must return the same, or the pool uses no rewriter.
-pub(crate) const ABI_VERSION: u32 = 1;
+pub(crate) const ABI_VERSION: u32 = 2;
 
 pub(crate) type AbiVersionFn = unsafe extern "C" fn() -> u32;
-pub(crate) type RewriteFn = unsafe extern "C" fn(*const u8, usize, *mut TrexHanaPushdown) -> i32;
+/// `trex_hana_pushdown_rewrite(sql, sql_len, session_id, params, params_len, out)`.
+pub(crate) type RewriteFn =
+    unsafe extern "C" fn(*const u8, usize, u64, *const TrexHanaParam, usize, *mut TrexHanaPushdown) -> i32;
+/// `trex_hana_pushdown_release_params(token)`: drops the values kept under a
+/// token; 1 when there were any.
+pub(crate) type ReleaseParamsFn = unsafe extern "C" fn(u64) -> i32;
 pub(crate) type FreeFn = unsafe extern "C" fn(*mut TrexHanaPushdown);
 /// `trex_hana_pushdown_classify`: 0 names no HANA table, 1 names one (or
 /// cannot tell), 2 has one- or two-part names only.
@@ -174,6 +219,8 @@ pub(crate) struct Rewrite {
     pub alias: String,
     pub hana_sql: String,
     pub columns: usize,
+    /// The token of the values kept for the scan; 0 for none.
+    pub params_token: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +236,7 @@ pub(crate) struct Rewriter {
     free: FreeFn,
     classify: ClassifyFn,
     release: ReleaseFn,
+    release_params: ReleaseParamsFn,
 }
 
 unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
@@ -204,8 +252,22 @@ unsafe fn owned_str(ptr: *const u8, len: usize) -> Option<String> {
 }
 
 impl Rewriter {
-    pub(crate) fn new(rewrite: RewriteFn, free: FreeFn, classify: ClassifyFn, release: ReleaseFn) -> Self {
-        Rewriter { rewrite, free, classify, release }
+    pub(crate) fn new(
+        rewrite: RewriteFn,
+        free: FreeFn,
+        classify: ClassifyFn,
+        release: ReleaseFn,
+        release_params: ReleaseParamsFn,
+    ) -> Self {
+        Rewriter { rewrite, free, classify, release, release_params }
+    }
+
+    /// Drop the parameter values kept under `token` (0: nothing kept).
+    pub(crate) fn release_params(&self, token: u64) {
+        if token != 0 {
+            // SAFETY: the ABI contract above.
+            unsafe { (self.release_params)(token) };
+        }
     }
 
     /// Close the HANA connections pooled for `session_id`; returns how many.
@@ -223,10 +285,29 @@ impl Rewriter {
         }
     }
 
-    pub(crate) fn offer(&self, sql: &str) -> Offer {
+    /// Offer `sql` for one execution in session `session_id`, with `$n` of
+    /// type code `types[n - 1]` and value `params[n - 1]`. A rewrite with a
+    /// nonzero `params_token` must be released with [`Rewriter::release_params`].
+    pub(crate) fn offer(&self, sql: &str, session_id: u64, types: &[u32], params: &[String]) -> Offer {
+        if types.len() != params.len() {
+            return Offer::Declined("parameter types and values differ in number".into());
+        }
+        let abi_params: Vec<TrexHanaParam> = types
+            .iter()
+            .zip(params)
+            .map(|(&type_code, value)| TrexHanaParam {
+                type_code,
+                is_null: 0,
+                value_ptr: value.as_ptr(),
+                value_len: value.len(),
+            })
+            .collect();
         let mut out = TrexHanaPushdown::empty();
-        // SAFETY: the ABI contract above; `out` lives until free returns.
-        let rc = unsafe { (self.rewrite)(sql.as_ptr(), sql.len(), &mut out) };
+        // SAFETY: the ABI contract above; `sql`, `params` and `abi_params` outlive the call, `out` lives until
+        // free returns.
+        let rc = unsafe {
+            (self.rewrite)(sql.as_ptr(), sql.len(), session_id, abi_params.as_ptr(), abi_params.len(), &mut out)
+        };
         let offer = unsafe {
             match rc {
                 1 => match (
@@ -234,9 +315,12 @@ impl Rewriter {
                     owned_str(out.hana_sql_ptr, out.hana_sql_len),
                 ) {
                     (Some(alias), Some(hana_sql)) if !alias.is_empty() && !hana_sql.is_empty() => {
-                        Offer::Rewritten(Rewrite { alias, hana_sql, columns: out.columns })
+                        Offer::Rewritten(Rewrite { alias, hana_sql, columns: out.columns, params_token: out.params_token })
                     }
-                    _ => Offer::Declined("rewriter returned an empty or invalid rewrite".into()),
+                    _ => {
+                        self.release_params(out.params_token);
+                        Offer::Declined("rewriter returned an empty or invalid rewrite".into())
+                    }
                 },
                 0 => match owned_str(out.reason_ptr, out.reason_len) {
                     Some(reason) if !reason.is_empty() => Offer::Declined(reason),
@@ -359,19 +443,26 @@ unsafe fn discover_rewriter() -> Lookup {
     const FREE: &[u8] = b"trex_hana_pushdown_free\0";
     const CLASSIFY: &[u8] = b"trex_hana_pushdown_classify\0";
     const RELEASE: &[u8] = b"trex_hana_pushdown_release_session\0";
+    const RELEASE_PARAMS: &[u8] = b"trex_hana_pushdown_release_params\0";
     const ABI: &[u8] = b"trex_hana_pushdown_abi_version\0";
     let lookup = |handle: *mut libc::c_void| -> Lookup {
         let rewrite = libc::dlsym(handle, REWRITE.as_ptr() as *const _);
         let free = libc::dlsym(handle, FREE.as_ptr() as *const _);
         let classify = libc::dlsym(handle, CLASSIFY.as_ptr() as *const _);
         let release = libc::dlsym(handle, RELEASE.as_ptr() as *const _);
+        let release_params = libc::dlsym(handle, RELEASE_PARAMS.as_ptr() as *const _);
         if rewrite.is_null() {
             return Lookup::Missing;
         }
         // Read the version before trusting any other symbol's signature.
         let abi = libc::dlsym(handle, ABI.as_ptr() as *const _);
         let version = (!abi.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, AbiVersionFn>(abi)());
-        if version != Some(ABI_VERSION) || free.is_null() || classify.is_null() || release.is_null() {
+        if version != Some(ABI_VERSION)
+            || free.is_null()
+            || classify.is_null()
+            || release.is_null()
+            || release_params.is_null()
+        {
             // Another ABI: the other symbols' signatures are not known.
             return Lookup::Mismatch(version);
         }
@@ -380,6 +471,7 @@ unsafe fn discover_rewriter() -> Lookup {
             std::mem::transmute::<*mut libc::c_void, FreeFn>(free),
             std::mem::transmute::<*mut libc::c_void, ClassifyFn>(classify),
             std::mem::transmute::<*mut libc::c_void, ReleaseFn>(release),
+            std::mem::transmute::<*mut libc::c_void, ReleaseParamsFn>(release_params),
         );
         check_abi(version, rewriter)
     };
@@ -568,10 +660,13 @@ pub(crate) struct DescribedColumn {
 /// The statement that runs instead of the original: the scan's columns are
 /// `c1`…`cN` (the rewriter aliases its select list that way), cast to the
 /// type and renamed to the name DuckDB reports for the original statement.
+/// A nonzero `params_token` names the parameter values `hana_scan` keeps for
+/// the HANA statement (never the values themselves).
 pub(crate) fn wrapper_sql(
     alias: &str,
     hana_sql: &str,
     session_id: u64,
+    params_token: u64,
     described: &[DescribedColumn],
 ) -> String {
     let columns: Vec<String> = described
@@ -586,12 +681,18 @@ pub(crate) fn wrapper_sql(
             )
         })
         .collect();
+    let params = if params_token == 0 {
+        String::new()
+    } else {
+        format!(", params => {}", quote_literal(&params_token.to_string()))
+    };
     format!(
-        "SELECT {} FROM trex_hana_scan_attached({}, {}, session_id => {})",
+        "SELECT {} FROM trex_hana_scan_attached({}, {}, session_id => {}{})",
         columns.join(", "),
         quote_literal(alias),
         quote_literal(hana_sql),
-        quote_literal(&session_id.to_string())
+        quote_literal(&session_id.to_string()),
+        params
     )
 }
 
@@ -604,7 +705,11 @@ pub(crate) fn wrapper_sql(
 pub(crate) trait Session {
     type Output;
     fn run(&self, sql: &str, params: &[String]) -> Result<Self::Output, String>;
-    fn describe(&self, sql: &str) -> Result<Vec<DescribedColumn>, String>;
+    /// `DESCRIBE sql`, run with the statement's parameter values.
+    fn describe(&self, sql: &str, params: &[String]) -> Result<Vec<DescribedColumn>, String>;
+    /// The type code ([`param_type_code`]) DuckDB binds each of the
+    /// statement's parameters to, in order.
+    fn param_types(&self, sql: &str) -> Result<Vec<u32>, String>;
     fn alias_attached(&self, alias: &str) -> Result<bool, String>;
     /// Whether a HANA catalog is attached, and whether the session's default
     /// database or search path names one.
@@ -712,9 +817,6 @@ pub(crate) fn execute<S: Session>(
     }
     let hash = statement_hash(sql);
     let reject = |reason: &str| decline(mode, stats, session, sql, params, reason, &hash);
-    if !params.is_empty() {
-        return reject("statement has parameters");
-    }
     // duckdb-rs `prepare` executes every statement but the last: DESCRIBE of
     // `SELECT 1; INSERT …` would run the INSERT, and a fallback would run it again.
     if !matches!(session.statement_count(sql), Ok(1)) {
@@ -729,15 +831,29 @@ pub(crate) fn execute<S: Session>(
     // Bind first: the engine then has listed and bound every name the
     // statement reads, and the rewriter resolves names to exactly what it
     // bound (case twins included; see hana_scan's hana_engine_listing).
-    let described = match session.describe(sql) {
+    let described = match session.describe(sql, params) {
         Ok(d) if !d.is_empty() => d,
         Ok(_) => return reject("DESCRIBE returned no columns"),
         Err(_) => return reject("DESCRIBE failed"),
     };
-    let rewrite = match rewriter.offer(sql) {
+    let types = if params.is_empty() {
+        Vec::new()
+    } else {
+        match session.param_types(sql) {
+            Ok(types) if types.len() == params.len() => types,
+            Ok(_) => return reject("parameter count differs from the statement's"),
+            Err(_) => return reject("parameter types could not be read"),
+        }
+    };
+    // The rewriter translates with the parameter types and checks this
+    // execution's values; values it does not admit decline (this execution
+    // runs on DuckDB).
+    let rewrite = match rewriter.offer(sql, session_id, &types, params) {
         Offer::Rewritten(r) => r,
         Offer::Declined(reason) => return reject(&reason),
     };
+    // The values kept for the scan are dropped when this returns, whatever ran.
+    let _kept = KeptParams { rewriter, token: rewrite.params_token };
     // Ruling C: the catalog may have been detached while the registry still
     // holds the alias; only a database DuckDB still lists may run the query.
     if !matches!(session.alias_attached(&rewrite.alias), Ok(true)) {
@@ -752,7 +868,7 @@ pub(crate) fn execute<S: Session>(
     if described.len() != rewrite.columns {
         return reject("rewritten column count differs from DESCRIBE");
     }
-    let wrapper = wrapper_sql(&rewrite.alias, &rewrite.hana_sql, session_id, &described);
+    let wrapper = wrapper_sql(&rewrite.alias, &rewrite.hana_sql, session_id, rewrite.params_token, &described);
     match session.run(&wrapper, &[]) {
         Ok(out) => {
             Stats::bump(&stats.pushed);
@@ -777,6 +893,18 @@ pub(crate) fn execute<S: Session>(
     }
 }
 
+/// Releases the parameter values `hana_scan` keeps under `token` when dropped.
+struct KeptParams {
+    rewriter: Rewriter,
+    token: u64,
+}
+
+impl Drop for KeptParams {
+    fn drop(&mut self) {
+        self.rewriter.release_params(self.token);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DuckDB session
 // ---------------------------------------------------------------------------
@@ -796,13 +924,13 @@ where
         (self.run)(self.conn, sql, params)
     }
 
-    fn describe(&self, sql: &str) -> Result<Vec<DescribedColumn>, String> {
+    fn describe(&self, sql: &str, params: &[String]) -> Result<Vec<DescribedColumn>, String> {
         let mut stmt = self
             .conn
             .prepare(&format!("DESCRIBE {sql}"))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(duckdb::params![], |row| {
+            .query_map(duckdb::params_from_iter(params.iter()), |row| {
                 Ok(DescribedColumn { name: row.get(0)?, data_type: row.get(1)? })
             })
             .map_err(|e| e.to_string())?;
@@ -868,6 +996,10 @@ where
         parser_statement_count(sql)
     }
 
+    fn param_types(&self, sql: &str) -> Result<Vec<u32>, String> {
+        parser_param_types(sql)
+    }
+
     fn in_explicit_transaction(&self) -> bool {
         // duckdb-rs `Connection::is_autocommit()` always returns true (it is not
         // backed by the C API), so ask DuckDB: in autocommit every statement gets
@@ -913,6 +1045,30 @@ pub(crate) fn init_parser(conn: &Connection) -> Result<(), String> {
     }
     *guard = Some(ParserConn(con));
     Ok(())
+}
+
+/// The parameter types DuckDB infers for `sql` (one statement), prepared on
+/// the parser connection: duckdb-rs exposes neither a session connection's
+/// handle nor a statement's parameter types. The rewriter pushes down only
+/// statements whose tables are all `<hana alias>.<schema>.<table>`, which bind
+/// alike on every connection of the database (the session's temporary tables
+/// are excluded separately). Errors never carry DuckDB's message (it can quote
+/// the statement).
+fn parser_param_types(sql: &str) -> Result<Vec<u32>, String> {
+    use duckdb::ffi;
+    let c_sql = std::ffi::CString::new(sql).map_err(|_| "statement contains NUL".to_string())?;
+    let guard = PARSER.lock().unwrap_or_else(|e| e.into_inner());
+    let con = guard.as_ref().map(|c| c.0).ok_or_else(|| "no parser connection".to_string())?;
+    let mut prepared: ffi::duckdb_prepared_statement = std::ptr::null_mut();
+    let rc = unsafe { ffi::duckdb_prepare(con, c_sql.as_ptr(), &mut prepared) };
+    let types = if rc == ffi::DuckDBSuccess && !prepared.is_null() {
+        let n = unsafe { ffi::duckdb_nparams(prepared) };
+        Ok((1..=n).map(|i| param_type_code(unsafe { ffi::duckdb_param_type(prepared, i) } as u32)).collect())
+    } else {
+        Err("prepare failed".to_string())
+    };
+    unsafe { ffi::duckdb_destroy_prepare(&mut prepared) };
+    types
 }
 
 fn parser_statement_count(sql: &str) -> Result<usize, String> {
@@ -1010,6 +1166,20 @@ mod tests {
 
     thread_local! {
         static RELEASED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        /// What the last rewrite call was given: session, type codes and values.
+        static OFFERED: RefCell<Option<(u64, Vec<u32>, Vec<String>)>> = const { RefCell::new(None) };
+        /// The token the next rewrite returns.
+        static TOKEN: Cell<u64> = const { Cell::new(0) };
+        static RELEASED_PARAMS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn fake_release_params(token: u64) -> i32 {
+        RELEASED_PARAMS.with(|r| r.borrow_mut().push(token));
+        1
+    }
+
+    fn released_params() -> Vec<u64> {
+        RELEASED_PARAMS.with(|r| r.borrow().clone())
     }
 
     unsafe extern "C" fn fake_release(session_id: u64) -> usize {
@@ -1033,8 +1203,25 @@ mod tests {
         (Box::into_raw(b) as *mut u8, len)
     }
 
-    unsafe extern "C" fn fake_rewrite(_sql: *const u8, _len: usize, out: *mut TrexHanaPushdown) -> i32 {
+    unsafe extern "C" fn fake_rewrite(
+        _sql: *const u8,
+        _len: usize,
+        session_id: u64,
+        params: *const TrexHanaParam,
+        params_len: usize,
+        out: *mut TrexHanaPushdown,
+    ) -> i32 {
         REWRITE_CALLS.with(|c| c.set(c.get() + 1));
+        let params: &[TrexHanaParam] = if params_len == 0 { &[] } else { std::slice::from_raw_parts(params, params_len) };
+        let types = params.iter().map(|p| p.type_code).collect();
+        let values = params
+            .iter()
+            .map(|p| {
+                assert_eq!(p.is_null, 0);
+                String::from_utf8(std::slice::from_raw_parts(p.value_ptr, p.value_len).to_vec()).unwrap()
+            })
+            .collect();
+        OFFERED.with(|o| *o.borrow_mut() = Some((session_id, types, values)));
         let (rc, alias, hana_sql, columns, reason) =
             NEXT.with(|n| n.borrow().clone()).expect("fake rewriter not primed");
         let out = &mut *out;
@@ -1042,6 +1229,9 @@ mod tests {
         (out.hana_sql_ptr, out.hana_sql_len) = leak(&hana_sql);
         out.columns = columns;
         (out.reason_ptr, out.reason_len) = leak(&reason);
+        if rc == 1 {
+            out.params_token = TOKEN.with(|t| t.get());
+        }
         rc
     }
 
@@ -1065,8 +1255,11 @@ mod tests {
         REWRITE_CALLS.with(|c| c.set(0));
         FREE_CALLS.with(|c| c.set(0));
         CLASSIFY_CALLS.with(|c| c.set(0));
+        OFFERED.with(|o| *o.borrow_mut() = None);
+        TOKEN.with(|t| t.set(0));
+        RELEASED_PARAMS.with(|r| r.borrow_mut().clear());
         classify_as(1);
-        Rewriter::new(fake_rewrite, fake_free, fake_classify, fake_release)
+        Rewriter::new(fake_rewrite, fake_free, fake_classify, fake_release, fake_release_params)
     }
 
     fn rewrite_calls() -> usize {
@@ -1085,8 +1278,13 @@ mod tests {
         statements: usize,
         in_transaction: bool,
         described_called: Cell<bool>,
+        /// The values DESCRIBE ran with.
+        described_with: RefCell<Vec<String>>,
         hana: Result<HanaAttached, String>,
         hana_attached_calls: Cell<usize>,
+        types: Result<Vec<u32>, String>,
+        /// The parameter values each `run` was given.
+        ran_with: RefCell<Vec<Vec<String>>>,
     }
 
     impl Fake {
@@ -1104,8 +1302,11 @@ mod tests {
                 statements: 1,
                 in_transaction: false,
                 described_called: Cell::new(false),
+                described_with: RefCell::new(Vec::new()),
                 hana: Ok(HanaAttached { any: true, by_default: false }),
                 hana_attached_calls: Cell::new(0),
+                types: Ok(Vec::new()),
+                ran_with: RefCell::new(Vec::new()),
             }
         }
         fn ran(&self) -> Vec<String> {
@@ -1115,16 +1316,21 @@ mod tests {
 
     impl Session for Fake {
         type Output = String;
-        fn run(&self, sql: &str, _params: &[String]) -> Result<String, String> {
+        fn run(&self, sql: &str, params: &[String]) -> Result<String, String> {
             self.ran.borrow_mut().push(sql.to_string());
+            self.ran_with.borrow_mut().push(params.to_vec());
             if self.wrapper_fails && sql.contains("trex_hana_scan_attached") {
                 return Err("HANA error".into());
             }
             Ok(sql.to_string())
         }
-        fn describe(&self, _sql: &str) -> Result<Vec<DescribedColumn>, String> {
+        fn describe(&self, _sql: &str, params: &[String]) -> Result<Vec<DescribedColumn>, String> {
             self.described_called.set(true);
+            *self.described_with.borrow_mut() = params.to_vec();
             self.described.clone()
+        }
+        fn param_types(&self, _sql: &str) -> Result<Vec<u32>, String> {
+            self.types.clone()
         }
         fn statement_count(&self, _sql: &str) -> Result<usize, String> {
             Ok(self.statements)
@@ -1191,20 +1397,106 @@ mod tests {
     }
 
     #[test]
-    fn params_skip_rewriter() {
-        let params = vec!["42".to_string()];
-        let rw = prime(1, "h", "SELECT 1 AS \"c1\" FROM DUMMY", 2, "");
-        let s = Fake::new();
+    fn parameters_are_offered_with_their_types_and_values() {
+        let params = vec!["42".to_string(), "Ann".to_string()];
+        let rw = prime(1, "h", "SELECT CAST(? AS INTEGER) AS \"c1\", CAST(? AS NVARCHAR(5000)) AS \"c2\" FROM DUMMY", 2, "");
+        TOKEN.with(|t| t.set(77));
+        let s = Fake { types: Ok(vec![4, 1]), ..Fake::new() };
         let stats = Stats::new();
-        assert_eq!(run(Mode::On, Some(rw), &s, &params, &stats), Ok(SQL.to_string()));
-        assert_eq!(rewrite_calls(), 0);
-        assert_eq!(stats.declined.load(Ordering::Relaxed), 1);
+        let out = run(Mode::Strict, Some(rw), &s, &params, &stats).unwrap();
+        // The values reach the rewriter (and DESCRIBE), never the wrapper's text.
+        assert_eq!(OFFERED.with(|o| o.borrow().clone()), Some((7, vec![4, 1], params.clone())));
+        assert_eq!(*s.described_with.borrow(), params);
+        assert!(out.ends_with("session_id => '7', params => '77')"), "{out}");
+        assert!(!out.contains("Ann") && !out.contains("42"), "{out}");
+        assert_eq!(s.ran_with.borrow().clone(), vec![Vec::<String>::new()]);
+        assert_eq!(stats.pushed.load(Ordering::Relaxed), 1);
+        // The kept values are released after the run.
+        assert_eq!(released_params(), vec![77]);
+    }
 
+    #[test]
+    fn kept_parameters_are_released_whatever_runs() {
+        let params = vec!["1".to_string()];
+        let primed = || {
+            let rw = prime(1, "h", "SELECT CAST(? AS INTEGER) AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+            TOKEN.with(|t| t.set(5));
+            rw
+        };
+        // A pool check declines after the rewrite.
+        let stats = Stats::new();
+        let rw = primed();
+        let s = Fake { types: Ok(vec![4]), attached: false, ..Fake::new() };
+        assert_eq!(run(Mode::On, Some(rw), &s, &params, &stats), Ok(SQL.to_string()));
+        assert_eq!(released_params(), vec![5]);
+        assert_eq!(s.ran_with.borrow().clone(), vec![params.clone()], "the original runs with its values");
+        // The pushed statement fails and the original runs.
+        let rw = primed();
+        let s = Fake { types: Ok(vec![4]), wrapper_fails: true, ..Fake::new() };
+        assert_eq!(run(Mode::On, Some(rw), &s, &params, &stats), Ok(SQL.to_string()));
+        assert_eq!(released_params(), vec![5]);
+        assert_eq!(stats.fell_back.load(Ordering::Relaxed), 1);
+        // Nothing kept, nothing released.
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
         let s = Fake::new();
+        assert!(run(Mode::Strict, Some(rw), &s, &[], &stats).is_ok());
+        assert!(released_params().is_empty());
+    }
+
+    #[test]
+    fn values_not_admitted_run_on_duckdb_and_count_as_declined() {
+        let params = vec!["İstanbul".to_string()];
+        let stats = Stats::new();
+        let rw = prime(0, "h", "", 0, "parameter value not admitted");
+        let s = Fake { types: Ok(vec![1]), ..Fake::new() };
+        assert_eq!(run(Mode::On, Some(rw), &s, &params, &stats), Ok(SQL.to_string()));
+        assert_eq!(s.ran_with.borrow().clone(), vec![params.clone()]);
+        assert_eq!(stats.declined.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.pushed.load(Ordering::Relaxed), 0);
+        let s = Fake { types: Ok(vec![1]), ..Fake::new() };
         let err = run(Mode::Strict, Some(rw), &s, &params, &stats).unwrap_err();
-        assert_eq!(err, "HANA pushdown declined: statement has parameters");
-        assert_eq!(rewrite_calls(), 0);
+        assert_eq!(err, "HANA pushdown declined: parameter value not admitted");
+        assert!(!err.contains("stanbul"));
         assert!(s.ran().is_empty());
+        assert_eq!(stats.declined.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn parameter_types_must_be_read() {
+        let params = vec!["1".to_string(), "2".to_string()];
+        let stats = Stats::new();
+        for (types, reason) in [
+            (Err("prepare failed".to_string()), "parameter types could not be read"),
+            (Ok(vec![4]), "parameter count differs from the statement's"),
+        ] {
+            let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+            let s = Fake { types, ..Fake::new() };
+            assert_eq!(run(Mode::Strict, Some(rw), &s, &params, &stats), Err(format!("HANA pushdown declined: {reason}")));
+            assert_eq!(rewrite_calls(), 0);
+        }
+        // Without parameters the types are not read.
+        let rw = prime(1, "h", "SELECT 1 AS \"c1\", 2 AS \"c2\" FROM DUMMY", 2, "");
+        let s = Fake { types: Err("never asked".to_string()), ..Fake::new() };
+        assert!(run(Mode::Strict, Some(rw), &s, &[], &stats).is_ok());
+    }
+
+    #[test]
+    fn parameter_type_codes() {
+        use duckdb::ffi;
+        assert_eq!(param_type_code(ffi::DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR), 1);
+        assert_eq!(param_type_code(ffi::DUCKDB_TYPE_DUCKDB_TYPE_TINYINT), 2);
+        assert_eq!(param_type_code(ffi::DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT), 3);
+        assert_eq!(param_type_code(ffi::DUCKDB_TYPE_DUCKDB_TYPE_INTEGER), 4);
+        assert_eq!(param_type_code(ffi::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT), 5);
+        for other in [
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_INVALID,
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT,
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER,
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE,
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_DATE,
+        ] {
+            assert_eq!(param_type_code(other), 0);
+        }
     }
 
     #[test]
@@ -1213,7 +1505,7 @@ mod tests {
             DescribedColumn { name: "n".into(), data_type: "BIGINT".into() },
             DescribedColumn { name: "it's \"x\"".into(), data_type: "DECIMAL(18,3)".into() },
         ];
-        let sql = wrapper_sql("h'1", "SELECT COUNT(*) AS \"c1\", 'a' AS \"c2\" FROM \"S\".\"T\"", 42, &described);
+        let sql = wrapper_sql("h'1", "SELECT COUNT(*) AS \"c1\", 'a' AS \"c2\" FROM \"S\".\"T\"", 42, 0, &described);
         assert_eq!(
             sql,
             "SELECT CAST(\"c1\" AS BIGINT) AS \"n\", CAST(\"c2\" AS DECIMAL(18,3)) AS \"it's \"\"x\"\"\" \
