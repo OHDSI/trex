@@ -17,6 +17,8 @@ import {
   writeGoogleCredentials,
   type SourceCredential,
 } from "./attach.ts";
+// Test-only import: the native builder ships in the trex binary, not in the core eszip.
+import { buildDatabricksAttachSql } from "../../../../plugins/runtime/ext/trex/js/redact.js";
 
 function captureSql(c: SourceCredential): Promise<string[]> {
   const calls: string[] = [];
@@ -582,6 +584,25 @@ Deno.test("databricks falls back to a community install when LOAD fails", async 
 Deno.test("databricks without a warehouse id or secret refuses to attach", async () => {
   await assertRejects(() => captureSql({ ...dbxBase, warehouse: undefined }), Error, "no SQL warehouse id");
   await assertRejects(() => captureSql({ ...dbxBase, adminPassword: "" }), Error, "no token or client secret");
+});
+
+Deno.test("databricks d2e and native paths emit the same SECRET and ATTACH", async () => {
+  for (const c of [
+    dbxBase,
+    { ...dbxBase, adminUsername: "sp-client-id", adminPassword: "sp-secret" },
+    { ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" },
+  ]) {
+    const d2e = (await captureSql(c)).slice(1); // drop LOAD databricks
+    const native = buildDatabricksAttachSql(`${c.id}__srcdb`, {
+      host: c.host,
+      catalog: c.name,
+      warehouse: c.warehouse,
+      schema: c.schema,
+      user: c.adminUsername,
+      secret: c.adminPassword,
+    });
+    assertEquals(d2e, native);
+  }
 });
 
 Deno.test("databricksExtrasFromRow reads warehouse / warehouseId and schema", () => {
