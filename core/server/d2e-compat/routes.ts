@@ -63,6 +63,7 @@ import {
   type ExecFn,
   type SourceCredential,
 } from "./lib/attach.ts";
+import { sessionIdleTimeoutMinutesForClient } from "../auth/session-timeout.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -589,7 +590,7 @@ export function mountD2eRoutes(app: Express): void {
       REACT_APP_USE_PUBLIC_WEBAPI_PROXY: envGet("USE_PUBLIC_WEBAPI_PROXY"),
       REACT_APP_PUBLIC_WEBAPI_PROXY_URL: envGet("PUBLIC_WEBAPI_PROXY_URL"),
       REACT_APP_PUBLIC_WEBAPI_DATASOURCE: envGet("PUBLIC_WEBAPI_DATASOURCE"),
-      REACT_APP_SESSION_IDLE_TIMEOUT_MINUTES: envGet("SESSION_IDLE_TIMEOUT_MINUTES"),
+      REACT_APP_SESSION_IDLE_TIMEOUT_MINUTES: sessionIdleTimeoutMinutesForClient(),
     };
 
     (res as any).setHeader("Content-Type", "application/javascript");

@@ -5,6 +5,7 @@ import {
   isPastIdleTimeout,
   isPastMaxLifetime,
   oidcRefreshTokenTtlSeconds,
+  sessionIdleTimeoutMinutesForClient,
   sessionIdleTimeoutSeconds,
   sessionMaxLifetimeSeconds,
 } from "./session-timeout.ts";
@@ -38,15 +39,32 @@ Deno.test("unset keeps the previous limits", () => {
     assertEquals(accessTokenTtlSeconds(), 3600);
     assertEquals(oidcRefreshTokenTtlSeconds(), 30 * 24 * 3600);
     assertEquals(engineSessionOptions(), undefined);
+    assertEquals(sessionIdleTimeoutMinutesForClient(), "");
     assertEquals(isPastIdleTimeout(NOW - 365 * 24 * HOUR, NOW), false);
     assertEquals(isPastMaxLifetime(NOW - 365 * 24 * HOUR, NOW), false);
   });
 });
 
 Deno.test("invalid values are treated as unset", () => {
-  withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "garbage", SESSION_MAX_LIFETIME_HOURS: "-1" }, () => {
-    assertEquals(sessionIdleTimeoutSeconds(), null);
-    assertEquals(sessionMaxLifetimeSeconds(), null);
+  for (const idle of ["garbage", "0x10", "1e3", "0", ""]) {
+    withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: idle, SESSION_MAX_LIFETIME_HOURS: "-1" }, () => {
+      assertEquals(sessionIdleTimeoutSeconds(), null);
+      assertEquals(sessionMaxLifetimeSeconds(), null);
+      assertEquals(sessionIdleTimeoutMinutesForClient(), "");
+    });
+  }
+});
+
+Deno.test("an idle timeout below 10 minutes is raised to 10, and the client gets that value", () => {
+  for (const idle of ["0.001", "5"]) {
+    withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: idle }, () => {
+      assertEquals(sessionIdleTimeoutSeconds(), 600);
+      assertEquals(accessTokenTtlSeconds(), 600);
+      assertEquals(sessionIdleTimeoutMinutesForClient(), "10");
+    });
+  }
+  withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: " 30 " }, () => {
+    assertEquals(sessionIdleTimeoutMinutesForClient(), "30");
   });
 });
 

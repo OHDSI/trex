@@ -3,16 +3,39 @@
 import { refreshTokenTtlDays } from "./refresh-token-ttl.ts";
 
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 3600;
+// Below this, clients refresh in a tight loop and Atlas's 7-minute early renewal never settles.
+export const MIN_IDLE_TIMEOUT_MINUTES = 10;
+
+const warned = new Set<string>();
+function warnOnce(message: string) {
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(`[auth] ${message}`);
+}
 
 function positiveNumber(name: string): number | null {
-  const raw = Deno.env.get(name);
-  const n = raw ? Number(raw) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : null;
+  const raw = Deno.env.get(name)?.trim();
+  if (!raw) return null;
+  const n = /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN;
+  if (Number.isFinite(n) && n > 0) return n;
+  warnOnce(`${name}=${raw} is not a positive decimal number; ignoring it`);
+  return null;
 }
 
 export function sessionIdleTimeoutSeconds(): number | null {
   const minutes = positiveNumber("SESSION_IDLE_TIMEOUT_MINUTES");
-  return minutes === null ? null : Math.floor(minutes * 60);
+  if (minutes === null) return null;
+  if (minutes < MIN_IDLE_TIMEOUT_MINUTES) {
+    warnOnce(`SESSION_IDLE_TIMEOUT_MINUTES=${minutes} is below ${MIN_IDLE_TIMEOUT_MINUTES}; using ${MIN_IDLE_TIMEOUT_MINUTES}`);
+    return MIN_IDLE_TIMEOUT_MINUTES * 60;
+  }
+  return Math.floor(minutes * 60);
+}
+
+// The value the server enforces, for the browser guards; "" when unset.
+export function sessionIdleTimeoutMinutesForClient(): string {
+  const idle = sessionIdleTimeoutSeconds();
+  return idle === null ? "" : String(idle / 60);
 }
 
 export function sessionMaxLifetimeSeconds(): number | null {
