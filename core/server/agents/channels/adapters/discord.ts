@@ -87,6 +87,7 @@ import { discordDeferredJson, discordJson, discordJsonBody, readMessageContent }
 import { verifyDiscordInbound } from "../vendor/discord/verifyInbound.ts";
 import { getEnv, type InputResponse } from "../vendor/discord/shared.ts";
 import type { DiscordWebhookVerifier } from "../vendor/discord/verify.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Discord routing threaded as the channel session `state` — set on
 // send() at command time and read by the delivery (`events`) handlers.
@@ -308,13 +309,12 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
       const state = stateOf(channelCtx);
       const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       for (const item of requests) {
-        const toolName = item.action?.toolName ?? "action";
         // trex's input.requested is a tool-approval (`needsApproval`) request; it
         // carries no eve-style prompt/options, so shape an approve/deny request
         // for the vendored renderer (→ approve/deny buttons).
         const request = {
           requestId: item.requestId,
-          prompt: `Approve \`${toolName}\`?`,
+          prompt: approvalPrompt(item.action, "markdown"),
           action: item.action,
           display: "confirmation" as const,
           options: [
@@ -580,7 +580,8 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
     const control = controls.find((c) => c.custom_id === customId);
     if (!control) return [...values];
     if (control.type === 2) { // button — the click IS the selection
-      return [typeof control.label === "string" && control.label ? control.label : customId];
+      if (typeof control.label === "string" && control.label) return [control.label];
+      return values.length > 0 ? [...values] : [customId];
     }
     const options = Array.isArray(control.options) ? control.options as Array<Record<string, unknown>> : [];
     return values.map((v) => {
@@ -604,6 +605,14 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
       type: UPDATE_MESSAGE_RESPONSE_TYPE,
       data: { content, components: [] },
     });
+  }
+
+  /** Outcome line for an applied HITL pick: the approve/deny verbs of a tool
+   * approval read as the decision itself; any other option as a selection. */
+  function hitlOutcome(optionId: string | undefined, labels: readonly string[]): string {
+    if (optionId === "approve") return "✅ Approved";
+    if (optionId === "deny") return "❌ Denied";
+    return `✅ Selected: **${labels.join(", ")}**`;
   }
 
   const RESUME_MISS_OUTCOME =
@@ -638,12 +647,13 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
       // Join for multi-select (max_values > 1); a single pick is just one value.
       const value = buttonChoice || (interaction.values ?? []).join(", ");
       if (value) {
-        // Always an array: labelsForSelection returns one, and the confirmation
-        // below joins it. A button has no option label to look up, so its own
-        // value is the label.
-        const labels = buttonChoice
-          ? [value]
-          : labelsForSelection(interaction.raw, interaction.customId, interaction.values);
+        // The human label shown on the picked control (the clicked button's
+        // label; the select's option labels), not the raw value the agent gets.
+        const labels = labelsForSelection(
+          interaction.raw,
+          interaction.customId,
+          buttonChoice ? [buttonChoice] : interaction.values,
+        );
         try {
           await args.send(`The team selected: ${value}`, {
             auth: toChannelAuth(interaction as unknown as DiscordCommandInteraction),
@@ -665,7 +675,14 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
           console.error("discord: choice-pick send failed:", e);
           return selectionOutcomeResponse(interaction, RESUME_MISS_OUTCOME);
         }
-        return selectionOutcomeResponse(interaction, `✅ Selected: **${labels.join(", ")}**`);
+        // claw relays the coder's own approval gates as choice buttons whose
+        // value is "approve <requestId>" / "deny <requestId>": confirm those the
+        // same way as a direct approval, not as a generic selection.
+        const verb = value.split(/\s+/)[0];
+        return selectionOutcomeResponse(
+          interaction,
+          verb === "approve" || verb === "deny" ? hitlOutcome(verb, labels) : `✅ Selected: **${labels.join(", ")}**`,
+        );
       }
       return discordJsonBody({ type: DISCORD_INTERACTION_RESPONSE_TYPE.DEFERRED_UPDATE_MESSAGE });
     }
@@ -718,7 +735,7 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
       const labels = labelsForSelection(interaction.raw, interaction.customId, picked);
       return selectionOutcomeResponse(
         interaction,
-        applied ? `✅ **${labels.join(", ")}**` : RESUME_MISS_OUTCOME,
+        applied ? hitlOutcome(inputResponses[0]?.optionId, labels) : RESUME_MISS_OUTCOME,
       );
     }
     return discordJsonBody({ type: DISCORD_INTERACTION_RESPONSE_TYPE.DEFERRED_UPDATE_MESSAGE });
