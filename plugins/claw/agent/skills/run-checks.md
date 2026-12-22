@@ -4,6 +4,10 @@ description: Per-check mechanics for running the checks a team picked (code/secu
 
 # Run the chosen checks
 
+Only for checks the team actually picked (or named up front). If the team said
+"no PR", "test task" or "no checks", there is nothing to run — that is the
+answer to the checks question (ship-coding-task step 10a), not a reason to ask.
+
 For each check the team picked, call **`runReview`** with the app id and the
 matching `kind` (`code`, `security`, `qa`, `design`). That runs devx's
 maintained review agent and stores the result in the app's review history, so
