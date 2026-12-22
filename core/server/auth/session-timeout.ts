@@ -5,6 +5,8 @@ import { refreshTokenTtlDays } from "./refresh-token-ttl.ts";
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 3600;
 // Below this, clients refresh in a tight loop and Atlas's 7-minute early renewal never settles.
 export const MIN_IDLE_TIMEOUT_MINUTES = 10;
+// Better Auth's default session expiresIn, which until now was trex's only inactivity limit.
+const DEFAULT_ENGINE_SESSION_SECONDS = 7 * 24 * 3600;
 
 const warned = new Set<string>();
 function warnOnce(message: string) {
@@ -43,10 +45,18 @@ export function sessionMaxLifetimeSeconds(): number | null {
   return hours === null ? null : Math.floor(hours * 3600);
 }
 
-// A refresh is the only activity trex sees, so a bearer must not outlive the idle window.
-export function accessTokenTtlSeconds(): number {
+// A refresh is the only activity trex sees, so a bearer must not outlive the idle
+// window, nor the session it belongs to when its sign-in time is known.
+export function accessTokenTtlSeconds(signedInAt?: Date | string | number, now: number = Date.now()): number {
+  let ttl = DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
   const idle = sessionIdleTimeoutSeconds();
-  return idle === null ? DEFAULT_ACCESS_TOKEN_TTL_SECONDS : Math.min(DEFAULT_ACCESS_TOKEN_TTL_SECONDS, idle);
+  if (idle !== null) ttl = Math.min(ttl, idle);
+  const max = sessionMaxLifetimeSeconds();
+  if (max !== null) {
+    const left = signedInAt === undefined ? max : max - elapsedSeconds(signedInAt, now);
+    ttl = Math.min(ttl, Math.max(1, Math.floor(left)));
+  }
+  return ttl;
 }
 
 // The provider plugin sets exp = iat + ttl on every rotation, so this is an idle window.
@@ -56,11 +66,12 @@ export function oidcRefreshTokenTtlSeconds(): number {
   return idle === null ? ttl : Math.min(ttl, idle);
 }
 
-// The cookie lives as long as the session may; idle is checked on updatedAt, which a
-// refresh bumps, because re-issuing the cookie from a token request is not possible.
+// The cookie lives as long as the session may, never longer than the 7-day default;
+// idle is checked on updatedAt, which a refresh bumps, because re-issuing the cookie
+// from a token request is not possible.
 export function engineSessionOptions(): { expiresIn: number } | undefined {
   const max = sessionMaxLifetimeSeconds();
-  return max === null ? undefined : { expiresIn: max };
+  return max === null ? undefined : { expiresIn: Math.min(max, DEFAULT_ENGINE_SESSION_SECONDS) };
 }
 
 function elapsedSeconds(since: Date | string | number, now: number): number {

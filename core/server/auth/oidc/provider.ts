@@ -27,6 +27,9 @@ export function trexOAuthProvider() {
     // trex's id_tokens lived 3600 seconds (the deleted claims.ts); the plugin
     // defaults to 36000.
     idTokenExpiresIn: 3600,
+    // Read once at start-up, as is refreshTokenExpiresIn: the plugin takes fixed
+    // options. Capped by the idle and max limits, so an OIDC bearer can outlive the
+    // max lifetime by at most this TTL; /auth/v1 tokens are capped exactly.
     accessTokenExpiresIn: accessTokenTtlSeconds(),
     // oidc/hooks.ts looks refresh tokens up by this exact hash.
     storeTokens: "hashed",

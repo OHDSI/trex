@@ -68,6 +68,17 @@ Deno.test("an idle timeout below 10 minutes is raised to 10, and the client gets
   });
 });
 
+Deno.test("the access token never outlives the max lifetime", () => {
+  withEnv({ SESSION_MAX_LIFETIME_HOURS: "0.5" }, () => {
+    assertEquals(accessTokenTtlSeconds(), 1800);
+  });
+  withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, () => {
+    assertEquals(accessTokenTtlSeconds(), 3600);
+    assertEquals(accessTokenTtlSeconds(new Date(NOW - 11 * HOUR - 50 * MIN), NOW), 600);
+    assertEquals(accessTokenTtlSeconds(new Date(NOW - 13 * HOUR), NOW), 1);
+  });
+});
+
 Deno.test("an idle timeout caps the access token and the OIDC refresh window", () => {
   withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, () => {
     assertEquals(accessTokenTtlSeconds(), 1800);
@@ -76,9 +87,12 @@ Deno.test("an idle timeout caps the access token and the OIDC refresh window", (
   });
 });
 
-Deno.test("the engine session and its cookie live for the max lifetime", () => {
+Deno.test("the engine session and its cookie live for the max lifetime, at most 7 days", () => {
   withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30", SESSION_MAX_LIFETIME_HOURS: "12" }, () => {
     assertEquals(engineSessionOptions(), { expiresIn: 12 * 3600 });
+  });
+  withEnv({ SESSION_MAX_LIFETIME_HOURS: "720" }, () => {
+    assertEquals(engineSessionOptions(), { expiresIn: 7 * 24 * 3600 });
   });
 });
 

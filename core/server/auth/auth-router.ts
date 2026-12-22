@@ -102,8 +102,15 @@ export function isEngineSessionGone(err: unknown): boolean {
 
 // Exported for the federation callback, which finishes an upstream sign-in by
 // issuing the very same session this grant issues.
-export async function createTokenResponse(user: DbUser, sessionId?: string, res?: any, engineSessionId: string | null = null) {
+export async function createTokenResponse(
+  user: DbUser,
+  sessionId?: string,
+  res?: any,
+  engineSessionId: string | null = null,
+  signedInAt?: Date,
+) {
   const sid = sessionId || crypto.randomUUID();
+  const ttl = accessTokenTtlSeconds(signedInAt);
   const accessToken = await signAccessToken(
     {
       id: user.id,
@@ -116,6 +123,7 @@ export async function createTokenResponse(user: DbUser, sessionId?: string, res?
       },
     },
     sid,
+    ttl,
   );
 
   const refreshToken = generateRefreshToken();
@@ -126,7 +134,6 @@ export async function createTokenResponse(user: DbUser, sessionId?: string, res?
     [tokenHash, user.id, sid, engineSessionId],
   );
 
-  const ttl = accessTokenTtlSeconds();
   const expiresAt = Math.floor(Date.now() / 1000) + ttl;
 
   // sb-access-token cookie lets same-origin iframes (Studio) pick up auth.
@@ -219,6 +226,10 @@ async function signEngineSessionToken(token: string, secret: string): Promise<st
  * one for the same user. /sync-cookie is called by every same-origin frame that
  * needs auth, and a trexdb.session row per call would be a slow accumulation of
  * credentials nothing ever ends.
+ *
+ * `signedInAt` is the original sign-in behind the credential presented, when it is
+ * not a fresh one. The provider takes a session's createdAt as the sign-in time
+ * (authTime), so a new row carries it, and none is minted past the max lifetime.
  */
 export async function attachEngineSessionCookie(
   userId: string,
@@ -226,7 +237,8 @@ export async function attachEngineSessionCookie(
   req: any,
   // deno-lint-ignore no-explicit-any
   res: any,
-): Promise<string> {
+  signedInAt?: Date,
+): Promise<string | null> {
   const auth = await engine();
   const context = await auth.$context;
 
@@ -249,10 +261,18 @@ export async function attachEngineSessionCookie(
     }
   }
 
-  const session = await context.internalAdapter.createSession(userId, undefined, {
-    ipAddress: req?.ip ?? "",
-    userAgent: req?.headers?.["user-agent"] ?? "",
-  });
+  if (signedInAt !== undefined && isPastMaxLifetime(signedInAt)) return null;
+  const session = await context.internalAdapter.createSession(
+    userId,
+    undefined,
+    {
+      ipAddress: req?.ip ?? "",
+      userAgent: req?.headers?.["user-agent"] ?? "",
+      ...(signedInAt === undefined ? {} : { createdAt: signedInAt }),
+    },
+    // Without it createSession stamps createdAt with now.
+    signedInAt !== undefined,
+  );
 
   const { name, attributes } = context.authCookies.sessionToken;
   res.cookie(name, await signEngineSessionToken(session.token, context.secret), {
@@ -730,7 +750,7 @@ async function handlePasswordGrant(req: any, res: any) {
   }
 }
 
-async function sessionSignedInAt(sessionId: string): Promise<Date> {
+async function sessionSignedInAt(sessionId: string): Promise<Date | undefined> {
   const { rows } = await pool.query(
     `SELECT MIN("createdAt") AS "signedInAt" FROM trexdb.refresh_token WHERE session_id = $1`,
     [sessionId],
@@ -772,7 +792,9 @@ async function handleRefreshGrant(req: any, res: any) {
       return;
     }
     // Each rotation inserts a new row, so the presented row's createdAt is the last refresh.
-    if (isPastIdleTimeout(createdAt) || (sessionMaxLifetimeSeconds() !== null && isPastMaxLifetime(await sessionSignedInAt(sessionId)))) {
+    // Only looked up with a max lifetime set; a missing sign-in time then fails closed.
+    const signedInAt = sessionMaxLifetimeSeconds() === null ? undefined : (await sessionSignedInAt(sessionId)) ?? new Date(NaN);
+    if (isPastIdleTimeout(createdAt) || (signedInAt !== undefined && isPastMaxLifetime(signedInAt))) {
       res.status(400).json({ error: "invalid_grant", error_description: "Session expired" });
       return;
     }
@@ -797,11 +819,11 @@ async function handleRefreshGrant(req: any, res: any) {
     // them. A browser whose engine cookie has expired still sends
     // sb-access-token, so the case this exists for is not the case it skips.
     const engineSessionId = req.headers?.cookie
-      ? await attachEngineSessionCookie(user.id, req, res)
+      ? await attachEngineSessionCookie(user.id, req, res, signedInAt)
       : previousEngineSession;
     let response;
     try {
-      response = await createTokenResponse(user, sessionId, res, engineSessionId);
+      response = await createTokenResponse(user, sessionId, res, engineSessionId, signedInAt);
     } catch (err) {
       // The old token is already revoked above; answering the same refusal it
       // would have gotten if it had lost that race a moment earlier — not a
@@ -880,7 +902,10 @@ router.post("/sync-cookie", apiLimiter, async (req, res) => {
     // The bearer has already been verified above, and it is the same credential
     // the sign-in that issued it was given, so nothing weaker is being traded
     // for a session here.
-    await attachEngineSessionCookie(claims.sub, req, res);
+    const signedInAt = sessionMaxLifetimeSeconds() === null
+      ? undefined
+      : (await sessionSignedInAt(claims.session_id)) ?? new Date(NaN);
+    await attachEngineSessionCookie(claims.sub, req, res, signedInAt);
     res.status(204).end();
   } catch (err) {
     console.error("[auth] sync-cookie error:", err);

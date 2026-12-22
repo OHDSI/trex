@@ -100,6 +100,7 @@ export async function signAccessToken(
     user_metadata?: Record<string, unknown>;
   },
   sessionId: string,
+  ttlSeconds: number = accessTokenTtlSeconds(),
 ): Promise<string> {
   const secret = await getJwtSecret();
   const now = Math.floor(Date.now() / 1000);
@@ -116,7 +117,7 @@ export async function signAccessToken(
     role: "authenticated",
     aud: "authenticated",
     iss: `${issOrigin}${BASE_PATH}/auth/v1`,
-    exp: now + accessTokenTtlSeconds(),
+    exp: now + ttlSeconds,
     iat: now,
     email: user.email,
     app_metadata: {
