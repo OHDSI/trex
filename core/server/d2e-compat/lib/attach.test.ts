@@ -597,3 +597,13 @@ Deno.test("redactSecrets strips databricks TOKEN and CLIENT_SECRET clauses", () 
   assertEquals(out.includes("shh"), false);
   assertEquals(out.includes("CLIENT_ID 'id'"), true);
 });
+
+Deno.test("redactSecrets hides the whole secret when it contains an escaped quote", () => {
+  const out = redactSecrets(
+    "CREATE SECRET s (TYPE databricks, TOKEN 'dapi''tail', CLIENT_SECRET 'ab''cd', PRIVATE_KEY 'k''ey')",
+  );
+  assertEquals(out.includes("tail"), false, out);
+  assertEquals(out.includes("cd"), false, out);
+  assertEquals(out.includes("ey'"), false, out);
+  assertEquals(out.includes("TOKEN [REDACTED], CLIENT_SECRET [REDACTED], PRIVATE_KEY [REDACTED]"), true, out);
+});

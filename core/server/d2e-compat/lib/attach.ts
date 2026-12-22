@@ -56,9 +56,9 @@ export function redactSecrets(text: string): string {
     );
   }
   // Snowflake: PRIVATE_KEY '-----BEGIN ...', PRIVATE_KEY_PASSPHRASE 'pp'.
-  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
+  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
   // Databricks: TOKEN 'dapi...', CLIENT_SECRET '...' (space-separated, no `=`).
-  out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
+  out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
   // BigQuery: SERVICE_ACCOUNT_JSON '{...}', with '' escapes inside the literal.
   out = out.replace(/(SERVICE_ACCOUNT_JSON\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
   // URI userinfo: scheme://user:secret@host
