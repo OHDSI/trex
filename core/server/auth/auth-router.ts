@@ -18,6 +18,7 @@ import { hashPassword, validatePasswordLength } from "./password.ts";
 import { authLimiter, apiLimiter } from "../middleware/rate-limit.ts";
 import { isRefreshTokenExpired } from "./refresh-token-ttl.ts";
 import { accessTokenTtlSeconds, isPastIdleTimeout, isPastMaxLifetime, sessionMaxLifetimeSeconds } from "./session-timeout.ts";
+import { slideEngineSession } from "./engine-session-idle.ts";
 import { loadExternalProviders } from "./settings-providers.ts";
 import { nativePasswordLoginEnabled } from "./federation/flags.ts";
 import { requireAdmin } from "./require-admin.ts";
@@ -818,6 +819,9 @@ async function handleRefreshGrant(req: any, res: any) {
     // for thirty days would leave several hundred of them and nothing reaps
     // them. A browser whose engine cookie has expired still sends
     // sb-access-token, so the case this exists for is not the case it skips.
+    // Keeps the engine session from going idle while this client refreshes, so the
+    // cookie check below finds it instead of minting a new row every idle window.
+    await slideEngineSession(previousEngineSession);
     const engineSessionId = req.headers?.cookie
       ? await attachEngineSessionCookie(user.id, req, res, signedInAt)
       : previousEngineSession;
