@@ -3,8 +3,9 @@
 import { refreshTokenTtlDays } from "./refresh-token-ttl.ts";
 
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 3600;
-// Below this, clients refresh in a tight loop and Atlas's 7-minute early renewal never settles.
-export const MIN_IDLE_TIMEOUT_MINUTES = 10;
+// Access tokens last half of it, and Atlas renews 7 minutes before expiry; below this
+// it would renew in a tight loop and Atlas3's own 5-minute expiry warning would show.
+export const MIN_IDLE_TIMEOUT_MINUTES = 20;
 // Better Auth's default session expiresIn, which until now was trex's only inactivity limit.
 const DEFAULT_ENGINE_SESSION_SECONDS = 7 * 24 * 3600;
 
@@ -45,12 +46,13 @@ export function sessionMaxLifetimeSeconds(): number | null {
   return hours === null ? null : Math.floor(hours * 3600);
 }
 
-// A refresh is the only activity trex sees, so a bearer must not outlive the idle
-// window, nor the session it belongs to when its sign-in time is known.
+// Half the idle window, so a client that refreshes only once its token has expired
+// still lands inside the refresh window; never past the session's max lifetime
+// either, when its sign-in time is known.
 export function accessTokenTtlSeconds(signedInAt?: Date | string | number, now: number = Date.now()): number {
   let ttl = DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
   const idle = sessionIdleTimeoutSeconds();
-  if (idle !== null) ttl = Math.min(ttl, idle);
+  if (idle !== null) ttl = Math.min(ttl, Math.floor(idle / 2));
   const max = sessionMaxLifetimeSeconds();
   if (max !== null) {
     const left = signedInAt === undefined ? max : max - elapsedSeconds(signedInAt, now);

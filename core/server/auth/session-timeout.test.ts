@@ -55,12 +55,12 @@ Deno.test("invalid values are treated as unset", () => {
   }
 });
 
-Deno.test("an idle timeout below 10 minutes is raised to 10, and the client gets that value", () => {
-  for (const idle of ["0.001", "5"]) {
+Deno.test("an idle timeout below 20 minutes is raised to 20, and the client gets that value", () => {
+  for (const idle of ["0.001", "5", "10"]) {
     withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: idle }, () => {
-      assertEquals(sessionIdleTimeoutSeconds(), 600);
+      assertEquals(sessionIdleTimeoutSeconds(), 1200);
       assertEquals(accessTokenTtlSeconds(), 600);
-      assertEquals(sessionIdleTimeoutMinutesForClient(), "10");
+      assertEquals(sessionIdleTimeoutMinutesForClient(), "20");
     });
   }
   withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: " 30 " }, () => {
@@ -79,9 +79,9 @@ Deno.test("the access token never outlives the max lifetime", () => {
   });
 });
 
-Deno.test("an idle timeout caps the access token and the OIDC refresh window", () => {
+Deno.test("access tokens last half the idle timeout, and the OIDC refresh window all of it", () => {
   withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, () => {
-    assertEquals(accessTokenTtlSeconds(), 1800);
+    assertEquals(accessTokenTtlSeconds(), 900);
     assertEquals(oidcRefreshTokenTtlSeconds(), 1800);
     assertEquals(engineSessionOptions(), undefined);
   });
@@ -96,10 +96,10 @@ Deno.test("the engine session and its cookie live for the max lifetime, at most 
   });
 });
 
-Deno.test("an idle timeout longer than an hour leaves the access token at an hour", () => {
-  withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "120" }, () => {
+Deno.test("an idle timeout over two hours leaves the access token at an hour", () => {
+  withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "180" }, () => {
     assertEquals(accessTokenTtlSeconds(), 3600);
-    assertEquals(oidcRefreshTokenTtlSeconds(), 7200);
+    assertEquals(oidcRefreshTokenTtlSeconds(), 10800);
   });
 });
 

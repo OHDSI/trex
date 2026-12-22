@@ -1057,6 +1057,22 @@ contractTest("POST /token refresh grant rejects a token idle past SESSION_IDLE_T
   });
 });
 
+contractTest("POST /token refresh grant accepts a client that refreshes only after its access token expired", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
+  // Access tokens last 15 of the 30 minutes, so 20 minutes on the token is expired yet still inside the window.
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - INTERVAL '20 minutes' WHERE token_hash = $1`,
+    [await hashRefreshToken(token)],
+  );
+
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 200);
+    assertEquals((await res.json()).expires_in, 900);
+  });
+});
+
 async function signedInAgo(pool: PgPool, userId: string, sessionId: string, interval: string): Promise<string> {
   const first = await insertRefreshToken(pool, userId, sessionId);
   await pool.query(
