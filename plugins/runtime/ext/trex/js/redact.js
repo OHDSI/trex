@@ -70,10 +70,11 @@ export function extraFields(dbExtra) {
 export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schema, user, secret }) {
 	if (!warehouse) throw new Error(`databricks source ${name} has no SQL warehouse id in extra`);
 	if (!secret) throw new Error(`databricks source ${name} has no token or client secret`);
-	const secretName = `${name}_secret`;
 	const login = String(user ?? "").trim();
+	if (!login) throw new Error(`databricks source ${name} has no username ('token' for a PAT, or the client id)`);
+	const secretName = `${name}_secret`;
 	const parts = ["TYPE databricks", `HOST ${sqlLiteral(host)}`, `WAREHOUSE_ID ${sqlLiteral(warehouse)}`];
-	if (login === "" || login.toLowerCase() === "token") {
+	if (login.toLowerCase() === "token") {
 		parts.push(`TOKEN ${sqlLiteral(secret)}`);
 	} else {
 		parts.push(`CLIENT_ID ${sqlLiteral(login)}`, `CLIENT_SECRET ${sqlLiteral(secret)}`);

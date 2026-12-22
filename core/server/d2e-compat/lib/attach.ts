@@ -368,20 +368,26 @@ export async function ensureSourceAttached(
       await opts.exec("INSTALL databricks FROM community");
       await opts.exec("LOAD databricks");
     }
-    const secretName = `${alias}_secret`;
     const user = (c.adminUsername ?? "").trim();
+    if (!user) {
+      throw new Error(`databricks source ${c.id} has no username ('token' for a PAT, or the client id)`);
+    }
+    const secretName = `${alias}_secret`;
     const parts = [
       `TYPE databricks`,
       `HOST '${sqlQuote(c.host)}'`,
       `WAREHOUSE_ID '${sqlQuote(c.warehouse)}'`,
     ];
-    // Same convention as the Databricks JDBC driver: user "token" (or blank) = PAT.
-    if (user === "" || user.toLowerCase() === "token") {
+    // Same convention as the Databricks JDBC driver: user "token" = PAT.
+    if (user.toLowerCase() === "token") {
       parts.push(`TOKEN '${sqlQuote(c.adminPassword)}'`);
     } else {
       parts.push(`CLIENT_ID '${sqlQuote(user)}'`, `CLIENT_SECRET '${sqlQuote(c.adminPassword)}'`);
     }
     await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
+    // The extension copies the secret into the catalog at ATTACH time, and
+    // IF NOT EXISTS skips a catalog that is already attached. So a rotated
+    // token or client secret takes effect only after a Trex restart.
     const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
     await opts.exec(
       `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,

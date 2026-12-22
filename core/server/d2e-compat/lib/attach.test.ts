@@ -539,9 +539,8 @@ Deno.test("databricks with a PAT creates a TOKEN secret and attaches WRITABLE", 
   ]);
 });
 
-Deno.test("databricks with a blank username also uses the PAT", async () => {
-  const calls = await captureSql({ ...dbxBase, adminUsername: " " });
-  assertEquals(calls[1].includes("TOKEN 'dapi-secret'"), true);
+Deno.test("databricks with a blank username refuses to attach", async () => {
+  await assertRejects(() => captureSql({ ...dbxBase, adminUsername: " " }), Error, "no username");
 });
 
 Deno.test("databricks with a client id uses service-principal auth", async () => {

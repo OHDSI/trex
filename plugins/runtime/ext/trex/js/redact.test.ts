@@ -159,7 +159,7 @@ Deno.test("an unquoted password is redacted up to the next whitespace", () => {
   );
 });
 
-Deno.test("databricks attach uses a PAT when the user is 'token' or blank", () => {
+Deno.test("databricks attach uses a PAT when the user is 'token'", () => {
   const [secret, attach] = buildDatabricksAttachSql(
     "dbx__srcdb",
     { host: "h.cloud.databricks.com", catalog: "work'space", warehouse: "w1", user: "token", secret: "dapi1" },
@@ -169,8 +169,6 @@ Deno.test("databricks attach uses a PAT when the user is 'token' or blank", () =
     "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'h.cloud.databricks.com', WAREHOUSE_ID 'w1', TOKEN 'dapi1')",
   );
   assertEquals(attach, "ATTACH IF NOT EXISTS 'work''space' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)");
-  assertEquals(buildDatabricksAttachSql("d", { host: "h", catalog: "c", warehouse: "w", user: "", secret: "p" })[0]
-    .includes("TOKEN 'p'"), true);
 });
 
 Deno.test("databricks attach uses client id + secret for a service principal, and the default schema", () => {
@@ -182,12 +180,12 @@ Deno.test("databricks attach uses client id + secret for a service principal, an
   assertEquals(attach.endsWith("SECRET d__srcdb_secret, SCHEMA 's')"), true);
 });
 
-Deno.test("databricks attach refuses a source without a warehouse or a secret", () => {
+Deno.test("databricks attach refuses a source without a warehouse, a secret or a username", () => {
   let threw = 0;
-  for (const c of [{ secret: "p" }, { warehouse: "w" }]) {
+  for (const c of [{ user: "token", secret: "p" }, { user: "token", warehouse: "w" }, { warehouse: "w", secret: "p" }]) {
     try { buildDatabricksAttachSql("d", { host: "h", catalog: "c", ...c }); } catch { threw++; }
   }
-  assertEquals(threw, 2);
+  assertEquals(threw, 3);
 });
 
 Deno.test("a databricks secret's token and client secret are redacted", () => {
