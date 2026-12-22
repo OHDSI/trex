@@ -270,8 +270,25 @@ Deno.test("a postgresql source attaches instead of being silently skipped", asyn
     adminPassword: "p",
   });
   assertEquals(calls, [
-    "ATTACH IF NOT EXISTS 'host=db port=5432 dbname=app user=u password=p' AS pg__srcdb (TYPE postgres)",
+    "CREATE OR REPLACE SECRET pg__srcdb_secret (TYPE postgres, PASSWORD 'p')",
+    "ATTACH IF NOT EXISTS 'host=db port=5432 dbname=app user=u' AS pg__srcdb (TYPE postgres, SECRET pg__srcdb_secret)",
+    "DROP SECRET IF EXISTS pg__srcdb_secret",
   ]);
+});
+
+Deno.test("a postgres source's secret is dropped when its ATTACH fails", async () => {
+  const calls: string[] = [];
+  const exec = (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("ATTACH")) throw new Error("connection refused");
+  };
+  await assertRejects(() =>
+    ensureSourceAttached(
+      { id: "pg", dialect: "postgres", host: "db", port: 5432, name: "app", adminUsername: "u", adminPassword: "p" },
+      { exec },
+    )
+  );
+  assertEquals(calls.at(-1), "DROP SECRET IF EXISTS pg__srcdb_secret");
 });
 
 Deno.test("ensureSourceAttached reports whether it attached anything", async () => {
@@ -298,18 +315,24 @@ Deno.test("ensureSourceAttached attaches HANA as a read-only hana catalog", asyn
     adminUsername: "ADMIN",
     adminPassword: "p'w",
   };
+  const secret = (url: string) => `SELECT * FROM trex_hana_create_secret('hanadb__srcdb_secret', url = '${url}')`;
   assertEquals(await captureSql(hana), [
-    "ATTACH IF NOT EXISTS 'hdbsql://ADMIN:p''w@hana.example:39041/HXE?db=HXE' AS hanadb__srcdb (TYPE hana)",
+    secret("hdbsql://ADMIN:p''w@hana.example:39041/HXE?db=HXE"),
+    "ATTACH IF NOT EXISTS 'hdbsql://ADMIN@hana.example:39041/HXE?db=HXE' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret')",
   ]);
   assertEquals(
     await captureSql({ ...hana, ...hanaExtrasFromRow({ Internal: { encrypt: "true", validateCertificate: false } }) }),
     [
-      "ATTACH IF NOT EXISTS 'hdbsqls://ADMIN:p''w@hana.example:39041/HXE?db=HXE&insecure_omit_server_certificate_check' AS hanadb__srcdb (TYPE hana)",
+      secret("hdbsqls://ADMIN:p''w@hana.example:39041/HXE?db=HXE&insecure_omit_server_certificate_check"),
+      "ATTACH IF NOT EXISTS 'hdbsqls://ADMIN@hana.example:39041/HXE?db=HXE&insecure_omit_server_certificate_check' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret')",
     ],
   );
   assertEquals(
     await captureSql({ ...hana, ...hanaExtrasFromRow({ useTLS: true }) }),
-    ["ATTACH IF NOT EXISTS 'hdbsqls://ADMIN:p''w@hana.example:39041/HXE?db=HXE' AS hanadb__srcdb (TYPE hana)"],
+    [
+      secret("hdbsqls://ADMIN:p''w@hana.example:39041/HXE?db=HXE"),
+      "ATTACH IF NOT EXISTS 'hdbsqls://ADMIN@hana.example:39041/HXE?db=HXE' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret')",
+    ],
   );
 });
 
@@ -323,14 +346,16 @@ Deno.test("ensureSourceAttached limits a HANA catalog to the schemas in extra.sc
     adminUsername: "ADMIN",
     adminPassword: "pw",
   };
-  const url = "hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE";
+  const url = "hdbsql://ADMIN@hana.example:39041/HXE?db=HXE";
+  const secret =
+    "SELECT * FROM trex_hana_create_secret('hanadb__srcdb_secret', url = 'hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE')";
   assertEquals(
     await captureSql({ ...hana, ...hanaExtrasFromRow({ Internal: { schemas: " CDM , VOCAB,,O'B" } }) }),
-    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM,VOCAB,O''B')`],
+    [secret, `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret', SCHEMAS 'CDM,VOCAB,O''B')`],
   );
   assertEquals(
     await captureSql({ ...hana, ...hanaExtrasFromRow({ schemas: ["CDM", " ", "CDM", 7] }) }),
-    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM')`],
+    [secret, `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret', SCHEMAS 'CDM')`],
   );
   assertEquals(hanaExtrasFromRow({ schemas: " , " }).hanaSchemas, undefined);
   assertEquals(
@@ -338,7 +363,7 @@ Deno.test("ensureSourceAttached limits a HANA catalog to the schemas in extra.sc
       "true",
       () => captureSql({ ...hana, ...hanaExtrasFromRow({ schemas: "CDM" }) }),
     ),
-    [`ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SCHEMAS 'CDM', WRITABLE true)`],
+    [secret, `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret', SCHEMAS 'CDM', WRITABLE true)`],
   );
 });
 
@@ -364,14 +389,17 @@ Deno.test("HANA ATTACH adds WRITABLE true only when TREX_HANA_WRITABLE is exactl
     adminUsername: "ADMIN",
     adminPassword: "pw",
   };
-  const url = "hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE";
-  const readOnly = `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana)`;
-  assertEquals(await withHanaWritableEnv(undefined, () => captureSql(hana)), [readOnly]);
+  const url = "hdbsql://ADMIN@hana.example:39041/HXE?db=HXE";
+  const secret =
+    "SELECT * FROM trex_hana_create_secret('hanadb__srcdb_secret', url = 'hdbsql://ADMIN:pw@hana.example:39041/HXE?db=HXE')";
+  const readOnly = `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret')`;
+  assertEquals(await withHanaWritableEnv(undefined, () => captureSql(hana)), [secret, readOnly]);
   for (const v of ["false", "TRUE", "1", ""]) {
-    assertEquals(await withHanaWritableEnv(v, () => captureSql(hana)), [readOnly]);
+    assertEquals(await withHanaWritableEnv(v, () => captureSql(hana)), [secret, readOnly]);
   }
   assertEquals(await withHanaWritableEnv("true", () => captureSql(hana)), [
-    `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, WRITABLE true)`,
+    secret,
+    `ATTACH IF NOT EXISTS '${url}' AS hanadb__srcdb (TYPE hana, SECRET 'hanadb__srcdb_secret', WRITABLE true)`,
   ]);
 });
 
@@ -389,6 +417,29 @@ Deno.test("redactSecrets strips the password DuckDB echoes back from a failed AT
   // Non-secret context is preserved so the error is still diagnosable.
   assertEquals(out.includes("host=db"), true, out);
   assertEquals(out.includes("connection refused"), true, out);
+});
+
+Deno.test("redactSecrets strips the password of a secret-creating statement", () => {
+  for (
+    const sql of [
+      "CREATE OR REPLACE SECRET pg__srcdb_secret (TYPE postgres, PASSWORD 'it''s s3cret')",
+      "SELECT * FROM trex_hana_create_secret('h__srcdb_secret', url = 'hdbsql://ADMIN:it''s-s3cret@h:39041/HXE')",
+    ]
+  ) {
+    const out = redactSecrets(`Parser Error: syntax error at or near "x"\nLINE 1: ${sql}`);
+    assertEquals(out.includes("s3cret"), false, out);
+    assertEquals(out.includes("[REDACTED]"), true, out);
+  }
+});
+
+Deno.test("no source password reaches an ATTACH statement", async () => {
+  const base = { host: "h", port: 5432, name: "db", adminUsername: "u", adminPassword: "S3CRET-pw" };
+  for (const dialect of ["postgresql", "hana"]) {
+    const calls = await captureSql({ id: "src", dialect, ...base });
+    const attach = calls.filter((sql) => sql.startsWith("ATTACH"));
+    assertEquals(attach.length, 1, calls.join("\n"));
+    assertEquals(attach[0].includes("S3CRET"), false, attach[0]);
+  }
 });
 
 Deno.test("redactSecrets strips the snowflake PEM and passphrase clauses", () => {
@@ -420,8 +471,25 @@ Deno.test("postgres branch is unchanged", async () => {
     adminPassword: "p",
   });
   assertEquals(calls, [
-    "ATTACH IF NOT EXISTS 'host=db port=5432 dbname=app user=u password=p' AS pg__srcdb (TYPE postgres)",
+    "CREATE OR REPLACE SECRET pg__srcdb_secret (TYPE postgres, PASSWORD 'p')",
+    "ATTACH IF NOT EXISTS 'host=db port=5432 dbname=app user=u' AS pg__srcdb (TYPE postgres, SECRET pg__srcdb_secret)",
+    "DROP SECRET IF EXISTS pg__srcdb_secret",
   ]);
+});
+
+Deno.test("a postgres source's secret is dropped when its ATTACH fails", async () => {
+  const calls: string[] = [];
+  const exec = (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("ATTACH")) throw new Error("connection refused");
+  };
+  await assertRejects(() =>
+    ensureSourceAttached(
+      { id: "pg", dialect: "postgres", host: "db", port: 5432, name: "app", adminUsername: "u", adminPassword: "p" },
+      { exec },
+    )
+  );
+  assertEquals(calls.at(-1), "DROP SECRET IF EXISTS pg__srcdb_secret");
 });
 
 Deno.test("snowflake creates a SECRET then ATTACHes read-only", async () => {

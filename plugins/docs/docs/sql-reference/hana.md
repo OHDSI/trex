@@ -73,9 +73,21 @@ DETACH omop;
 ## Attaching HANA
 
 ```sql
-ATTACH '<hdbsql(s) url>' AS <name> (TYPE hana [, SCHEMA '<schema>'] [, WRITABLE true]);
+ATTACH '<hdbsql(s) url>' AS <name> (TYPE hana [, SCHEMA '<schema>'] [, WRITABLE true] [, SECRET '<secret>']);
 ATTACH 'hana:<hdbsql(s) url>' AS <name>;   -- the hana: prefix selects the type too
 ```
+
+`duckdb_databases()` shows every SQL user the path (and options) of each
+attached database, so a URL with a password in it is readable by anyone who
+can run SQL. Keep the password in a secret instead:
+
+```sql
+SELECT * FROM trex_hana_create_secret('h_secret', url = 'hdbsqls://USER:PASSWORD@hana:39015/HDB');
+ATTACH 'hdbsqls://USER@hana:39015/HDB' AS h (TYPE hana, SECRET 'h_secret');
+```
+
+The ATTACH path must be the secret's URL without its password, so a secret
+only ever connects to the system it was created for.
 
 ATTACH connects once, so a bad URL or bad credentials fail the ATTACH
 itself. The attached database is a catalog of HANA's schemas and tables,
@@ -205,6 +217,19 @@ SELECT * FROM trex_hana_scan(
 ```
 
 `hana_scan` and `trex_hana_query` are aliases — same function, three names.
+
+### `trex_hana_create_secret(name, url = ...)`
+
+Keep a HANA connection URL, credentials included, under `name` for
+`ATTACH ... (TYPE hana, SECRET '<name>')`. Returns one row with the name.
+Secrets live in the server process only, are never returned by any function,
+match by name case-insensitively, and are replaced by a later call with the
+same name (a database already attached keeps the URL it was attached with).
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| name | VARCHAR | The secret's name. |
+| url | VARCHAR | Named parameter: the `hdbsql(s)://USER:PASSWORD@host:port/DB[?...]` URL. |
 
 ### `trex_hana_scan_attached(alias, hana_sql [, session_id] [, params])`
 
@@ -353,8 +378,9 @@ See `plugins/hana/README.md` for what is pushed and what declines.
   sudo sysctl -w vm.max_map_count=262144
   ```
 - **Credentials in URLs are visible** in `duckdb_databases()` (the ATTACH
-  path) and query plans. For shared environments, use the management API's database
-  registry to keep them out of SQL strings.
+  path) when attached without `SECRET`; attach with a secret (see
+  [Attaching HANA](#attaching-hana)). A URL passed to `trex_hana_scan` is part
+  of the statement text.
 - **No write replication.** This extension reads/writes to HANA on demand; it
   does not replicate HANA changes into Trex. For continuous data movement,
   build a `transform` pipeline that periodically `INSERT INTO local
