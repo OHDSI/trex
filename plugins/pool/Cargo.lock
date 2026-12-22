@@ -1067,6 +1067,7 @@ dependencies = [
  "crossbeam-channel",
  "duckdb",
  "duckdb-loadable-macros",
+ "libc",
  "libduckdb-sys",
  "serde_json",
  "tracing",
