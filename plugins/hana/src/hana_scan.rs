@@ -627,6 +627,20 @@ impl HanaScanVTab {
                     .default_value(String::new())
                     .kind(FunctionParameterKind::Named),
             )
+            // Optional row-count estimate for the optimizer; an attached catalog passes its tables' row counts.
+            .param(
+                FunctionParameter::new::<Any>("cardinality")
+                    .default_value(String::new())
+                    .kind(FunctionParameterKind::Named),
+            )
+    }
+
+    /// The `cardinality` argument: `None` when it is not given (or NULL) or `TREX_HANA_CARDINALITY` is off.
+    fn cardinality(context: &Context, arguments: &[BindArgument]) -> std::result::Result<Option<u64>, Box<dyn Error>> {
+        if !crate::hana_catalog::cardinality_enabled() {
+            return Ok(None);
+        }
+        Ok(parse_cardinality(&arg_varchar(context, arguments, 3)?).map_err(|e| HanaError::new(&e))?)
     }
 
     fn bind_inner(context: &Context, arguments: &[BindArgument]) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
@@ -812,6 +826,17 @@ impl HanaScanVTab {
     }
 }
 
+/// A `cardinality` argument as text: empty or NULL for none, otherwise a row count.
+fn parse_cardinality(value: &str) -> std::result::Result<Option<u64>, String> {
+    match value.trim() {
+        "" | "NULL" => Ok(None),
+        text => text
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("trex_hana_scan cardinality must be a non-negative row count, got \"{text}\"")),
+    }
+}
+
 /// Output type for a mapped column; anything unexpected is emitted as VARCHAR.
 fn output_type(type_id: LogicalTypeId) -> LogicalTypeId {
     match type_id {
@@ -926,6 +951,9 @@ impl TableFunctionCallbacks for HanaScanVTab {
     ) -> duckdb_neo::Result<Self::BindData> {
         let bind_data = Self::bind_inner(context, &arguments).map_err(bind_error)?;
         Self::declare_columns(context, &bind_data, &bind_handle)?;
+        if let Some(rows) = Self::cardinality(context, &arguments).map_err(bind_error)? {
+            bind_handle.set_cardinality(usize::try_from(rows).unwrap_or(usize::MAX), false)?;
+        }
         Ok(bind_data)
     }
 
@@ -1130,6 +1158,18 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn cardinality_argument_parsing() {
+        assert_eq!(parse_cardinality(""), Ok(None));
+        assert_eq!(parse_cardinality("NULL"), Ok(None));
+        assert_eq!(parse_cardinality("0"), Ok(Some(0)));
+        assert_eq!(parse_cardinality(" 11388858 "), Ok(Some(11_388_858)));
+        assert_eq!(
+            parse_cardinality("-1"),
+            Err("trex_hana_scan cardinality must be a non-negative row count, got \"-1\"".to_string())
+        );
+        assert!(parse_cardinality("many").is_err());
+    }
     #[test]
     fn failed_connect_errors_never_carry_the_password() {
         // Nothing listens on port 1, so each connect fails at once.

@@ -4,6 +4,28 @@ Trex extension for SAP HANA: `trex_hana_scan` and `trex_hana_execute` for HANA S
 (TYPE hana)` for an attached catalog, and the query pushdown rewriter that the pool extension uses. See
 [SQL Reference → hana](../docs/docs/sql-reference/hana.md) for the functions and the attach options.
 
+## Row-count estimates
+
+An attached catalog reads each schema's table row counts (`SYS.M_TABLES.RECORD_COUNT`) together with its columns, one
+query per schema, cached with them (60 s), and passes each table's count to its scan
+(`trex_hana_scan(…, cardinality => n)`), which reports it to the optimizer as an estimate. Without it every HANA scan
+is estimated at the engine's default, and a hash join may build its hash table on a table of millions of rows
+instead of on the small side. Views and tables without a count get no estimate; a failed row-count query is logged
+and leaves that schema without estimates. Pushed-down statements (`trex_hana_scan_attached`) run as one HANA
+statement and carry none.
+
+### `TREX_HANA_CARDINALITY`
+
+Read once per process.
+
+| Value | Behaviour |
+|---|---|
+| `on` (default; also when unset or blank) | Read the row counts and pass them to the scans. |
+| `off` | No row-count query, no estimates; the `cardinality` argument of `trex_hana_scan` is ignored. |
+
+Values are matched ignoring case and surrounding blanks. Any other value turns the estimates **off**, with one warning
+per process naming the accepted values (`on | off`).
+
 ## Query pushdown
 
 The pool extension (`trex_pool`) offers each statement its sessions run (pgwire and the runtime go through it) to

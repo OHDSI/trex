@@ -40,7 +40,10 @@ pub use hdbconnect::Connection as HanaConnection;
 /// HANA. Not a stable interface.
 #[doc(hidden)]
 pub mod catalog_parity {
-    pub use crate::hana_catalog::{load_schema_columns, scan_query, SchemaColumns, TableColumns};
+    pub use crate::hana_catalog::{
+        load_row_counts, load_schema, load_schema_columns, scan_query, RowCounts, SchemaCatalog, SchemaColumns,
+        TableColumns,
+    };
     pub use crate::hana_scan::scan_columns;
 }
 

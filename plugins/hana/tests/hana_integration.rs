@@ -578,6 +578,50 @@ fn test_scan_columns_of_an_empty_result() {
     assert_eq!(names, ["N", "S"]);
 }
 
+/// The row counts the attached catalog gives the optimizer: one per table of the schema, read from `SYS.M_TABLES`,
+/// none for a view; read with the columns by `load_schema`.
+#[test]
+fn test_row_counts_of_a_schema() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_row_counts_of_a_schema: {}", config.skip_reason);
+        return;
+    }
+    let connection = HanaConnection::new(config.connection_url.clone()).expect("connect to HANA");
+    let schema = format!("ZZZ_ROWCOUNT_IT_{}", std::process::id());
+    let _ = run_write(&connection, &format!("DROP SCHEMA {schema} CASCADE"));
+    run_write(&connection, &format!("CREATE SCHEMA {schema}")).expect("create schema");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_write(&connection, &format!("CREATE COLUMN TABLE {schema}.BIG (ID INTEGER)")).expect("create BIG");
+        run_write(
+            &connection,
+            &format!("INSERT INTO {schema}.BIG SELECT GENERATED_PERIOD_START FROM SERIES_GENERATE_INTEGER(1, 1, 1001)"),
+        )
+        .expect("fill BIG");
+        run_write(&connection, &format!("CREATE ROW TABLE {schema}.SMALL (ID INTEGER)")).expect("create SMALL");
+        for id in 1..=3 {
+            run_write(&connection, &format!("INSERT INTO {schema}.SMALL VALUES ({id})")).expect("fill SMALL");
+        }
+        run_write(&connection, &format!("CREATE VIEW {schema}.V AS SELECT ID FROM {schema}.SMALL")).expect("view");
+
+        let counts = hana_scan::catalog_parity::load_row_counts(&connection, &schema).expect("read row counts");
+        assert_eq!(counts.get("BIG"), Some(&1000));
+        assert_eq!(counts.get("SMALL"), Some(&3));
+        assert_eq!(counts.get("V"), None);
+
+        let catalog = hana_scan::catalog_parity::load_schema(&connection, &schema, true).expect("read the schema");
+        assert_eq!(catalog.row_counts, counts);
+        assert!(catalog.columns.contains_key("V"));
+        let without = hana_scan::catalog_parity::load_schema(&connection, &schema, false).expect("read the schema");
+        assert!(without.row_counts.is_empty());
+    }));
+    let _ = run_write(&connection, &format!("DROP SCHEMA {schema} CASCADE"));
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// The text of one buffer of a `TrexHanaPushdown`.
 fn pushdown_text(ptr: *mut u8, len: usize) -> Option<String> {
     (!ptr.is_null()).then(|| String::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()).unwrap())

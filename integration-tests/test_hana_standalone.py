@@ -6,6 +6,7 @@ and execute DDL via hana_execute against an SAP HANA Express instance.
 Start HANA before running:  make hana-up
 """
 
+import json
 import os
 import socket
 import time
@@ -725,3 +726,107 @@ def test_attach_pushes_filters_and_columns_to_hana(node_factory, monkeypatch):
     finally:
         _detach(node, "hp")
         _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Row-count estimates for tables of an attached catalog (TREX_HANA_CARDINALITY)
+# ---------------------------------------------------------------------------
+
+CARDINALITY_SCHEMA = "TREX_TEST_CARDINALITY"
+BIG_ROWS = 5000
+
+
+def _create_cardinality_tables(node):
+    """BIG (BIG_ID, BIG_K) with BIG_ROWS rows and SMALL (SMALL_ID, SMALL_K) with 3; column names tell the scans apart."""
+    _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {CARDINALITY_SCHEMA}")
+    _hana_exec(node, f"CREATE COLUMN TABLE {CARDINALITY_SCHEMA}.BIG (BIG_ID INTEGER, BIG_K INTEGER)")
+    _hana_exec(
+        node,
+        f"INSERT INTO {CARDINALITY_SCHEMA}.BIG SELECT GENERATED_PERIOD_START, MOD(GENERATED_PERIOD_START, 10) "
+        f"FROM SERIES_GENERATE_INTEGER(1, 1, {BIG_ROWS + 1})",
+    )
+    _hana_exec(node, f"CREATE COLUMN TABLE {CARDINALITY_SCHEMA}.SMALL (SMALL_ID INTEGER, SMALL_K INTEGER)")
+    _hana_exec(node, f"INSERT INTO {CARDINALITY_SCHEMA}.SMALL SELECT GENERATED_PERIOD_START, GENERATED_PERIOD_START "
+               "FROM SERIES_GENERATE_INTEGER(1, 1, 4)")
+
+
+def _explain_json(node, sql):
+    """The physical plan of sql as EXPLAIN (FORMAT JSON) renders it: a list of operator nodes."""
+    rows = node.execute(f"EXPLAIN (FORMAT JSON) {sql}")
+    return json.loads(rows[0][1])
+
+
+def _plan_nodes(nodes):
+    for plan_node in nodes:
+        yield plan_node
+        yield from _plan_nodes(plan_node.get("children", []))
+
+
+def _scan_estimates(plan):
+    """{'BIG' | 'SMALL': estimated cardinality} of the HANA scans in plan, told apart by their projected columns."""
+    estimates = {}
+    for plan_node in _plan_nodes(plan):
+        info = plan_node.get("extra_info", {})
+        if "TREX_HANA_SCAN" not in json.dumps(plan_node.get("name", "")).upper() + json.dumps(info).upper():
+            continue
+        if plan_node.get("children"):
+            continue
+        projections = json.dumps(info.get("Projections", ""))
+        table = "BIG" if "BIG_" in projections else "SMALL" if "SMALL_" in projections else None
+        if table and "Estimated Cardinality" in info:
+            estimates[table] = int(str(info["Estimated Cardinality"]).replace(",", ""))
+    return estimates
+
+
+def _hash_join_build_side(plan):
+    """'BIG' or 'SMALL': the table whose scan feeds the build (right) side of the plan's one hash join."""
+    joins = [n for n in _plan_nodes(plan) if n.get("name") == "HASH_JOIN"]
+    assert len(joins) == 1, f"expected one hash join: {json.dumps(plan)}"
+    build = json.dumps(joins[0]["children"][1])
+    assert ("BIG_" in build) != ("SMALL_" in build), f"build side reads both or neither table: {build}"
+    return "BIG" if "BIG_" in build else "SMALL"
+
+
+def test_attach_estimates_row_counts_and_builds_joins_on_the_small_side(node_factory, monkeypatch):
+    """Scans of attached tables carry HANA's row counts, so a join builds its hash table on the small table."""
+    monkeypatch.delenv("TREX_HANA_CARDINALITY", raising=False)
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _create_cardinality_tables(node)
+    try:
+        counts = node.execute(
+            "SELECT * FROM trex_hana_scan('SELECT TABLE_NAME, RECORD_COUNT FROM SYS.M_TABLES "
+            f"WHERE SCHEMA_NAME = ''{CARDINALITY_SCHEMA}'' ORDER BY TABLE_NAME', '{HANA_TEST_URL}')"
+        )
+        assert counts == [("BIG", BIG_ROWS), ("SMALL", 3)]
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hc (TYPE hana, SCHEMA '{CARDINALITY_SCHEMA}')")
+        for sql in (
+            'SELECT count(*) FROM hc."BIG" b JOIN hc."SMALL" s ON b.BIG_K = s.SMALL_K',
+            'SELECT count(*) FROM hc."SMALL" s JOIN hc."BIG" b ON b.BIG_K = s.SMALL_K',
+        ):
+            plan = _explain_json(node, sql)
+            assert _scan_estimates(plan) == {"BIG": BIG_ROWS, "SMALL": 3}, json.dumps(plan)
+            assert _hash_join_build_side(plan) == "SMALL", json.dumps(plan)
+            assert node.execute(sql) == [(1500,)]
+    finally:
+        _detach(node, "hc")
+        _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
+
+
+def test_attach_without_row_count_estimates(node_factory, monkeypatch):
+    """TREX_HANA_CARDINALITY=off: no scan of an attached table is estimated at its row count."""
+    monkeypatch.setenv("TREX_HANA_CARDINALITY", "off")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _create_cardinality_tables(node)
+    try:
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hc (TYPE hana, SCHEMA '{CARDINALITY_SCHEMA}')")
+        sql = 'SELECT count(*) FROM hc."BIG" b JOIN hc."SMALL" s ON b.BIG_K = s.SMALL_K'
+        estimates = _scan_estimates(_explain_json(node, sql))
+        assert estimates.get("BIG") != BIG_ROWS
+        assert estimates.get("SMALL") != 3
+        assert node.execute(sql) == [(1500,)]
+    finally:
+        _detach(node, "hc")
+        _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
