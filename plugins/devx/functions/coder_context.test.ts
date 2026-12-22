@@ -11,6 +11,27 @@ Deno.test("channel turn carries the gated protocol and the reply contract", asyn
   assertStringIncludes(systemPrompt, "<commit-pr-hygiene>");
 });
 
+// The skills protocol (using-skills) says to announce every skill and comes
+// FIRST in the prompt; the channel reply style must come after it and name the
+// override, or the relayed replies keep opening with "Using X to ...".
+Deno.test("channel turn: the reply style overrides skill announcements and comes after the skills protocol", async () => {
+  const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: true });
+  const protocolAt = systemPrompt.indexOf("<skills-protocol>");
+  const styleAt = systemPrompt.indexOf("<channel_reply_style>");
+  assertEquals(protocolAt >= 0 && styleAt > protocolAt, true, "reply style must follow the skills protocol");
+  assertStringIncludes(systemPrompt, "unless your reply-style instructions say not to announce skills");
+  const style = systemPrompt.slice(styleAt, systemPrompt.indexOf("</channel_reply_style>"));
+  assertStringIncludes(style, "Don't announce skills");
+  assertStringIncludes(style, "overrides every");
+  assertStringIncludes(style, "Lead with the outcome");
+  assertStringIncludes(style, "only when one was at risk or crossed");
+});
+
+Deno.test("ui turn: no channel reply style", async () => {
+  const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: false });
+  assertEquals(systemPrompt.includes("<channel_reply_style>"), false);
+});
+
 Deno.test("channel turn does NOT tell the coder to use the blocking question tool", async () => {
   const { systemPrompt } = await buildCoderContext({ ...base, remoteChannel: true, askToolAvailable: true });
   assertEquals(systemPrompt.includes("<asking-questions>"), false);

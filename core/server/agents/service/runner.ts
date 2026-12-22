@@ -19,7 +19,7 @@ import type { HookCtx, ToolDef } from "../eve-shim/types.ts";
 import type { LoadedAgent } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
-import { buildSdkTools, resolveInstructions, resolveUserMessage } from "./toolset.ts";
+import { buildSdkTools, createSkillLoadTracker, resolveInstructions, resolveUserMessage } from "./toolset.ts";
 import {
   classifyModelError,
   COMPACTION_MAX_ATTEMPTS,
@@ -268,7 +268,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // Async now that a top-level dynamic-tools.ts provider may need to run
   // (opts already carries hookCtx — see RunTurnOpts — so ToolBuildCtx picks
   // it up via the spread).
-  const tools = await buildSdkTools({ ...opts, model, toolEmit });
+  // One per turn, shared with the compactor below so a skill load it
+  // summarizes away can be loaded in full again (see createSkillLoadTracker).
+  const skillLoads = createSkillLoadTracker();
+  const tools = await buildSdkTools({ ...opts, model, toolEmit, skillLoads });
   // Cache the stable TOOLS+SYSTEM prefix on bedrock and the direct
   // anthropic provider (no-op on every other provider — see
   // withSystemCachePoint in model.ts). `system` here is identical across
@@ -330,7 +333,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
         sleep: opts.retrySleep,
         signal: opts.abortSignal,
       })),
-    persist: (checkpoint) => persist("compaction", null, checkpoint),
+    persist: (checkpoint) => {
+      skillLoads.forgetToolCalls(checkpoint.summarizedToolCallIds);
+      return persist("compaction", null, checkpoint);
+    },
     emit,
     onCompact: agent.config.onCompact,
     hookCtx: opts.hookCtx,

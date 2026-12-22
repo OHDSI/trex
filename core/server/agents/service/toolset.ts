@@ -107,6 +107,12 @@ export interface ToolBuildCtx {
   // See runner.ts's RunTurnOpts.approvalMode.
   approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
+  // Which skills this turn has already loaded (see createSkillLoadTracker).
+  // runner.ts makes one per turn so mid-turn compaction can forget the loads
+  // it summarized away; absent, skillTool makes its own, which is the same
+  // thing whenever buildSdkTools runs once per turn (it does: runner.ts and
+  // /chat each build the tool set once per turn).
+  skillLoads?: SkillLoadTracker;
 }
 
 export function buildSystemPrompt(agent: LoadedAgent, metadata?: unknown): string {
@@ -319,22 +325,73 @@ function authoredTool(
   });
 }
 
+/**
+ * Per-turn record of the skills already loaded, so a second load of the same
+ * skill in the SAME turn can point back at the first result instead of
+ * re-sending the whole document. Only within a turn: history.ts cuts older
+ * turns' tool outputs down (staleToolOutputChars), so a later turn that loads
+ * a skill again genuinely needs the full text. Mid-turn compaction summarizes
+ * older steps of this turn too, which is what forgetToolCalls is for.
+ */
+export interface SkillLoadTracker {
+  /** The earlier load of this exact content in this turn, if the model can still see it. */
+  previous(name: string, content: string): { toolCallId?: string } | undefined;
+  record(name: string, content: string, toolCallId?: string): void;
+  /** Called with the tool calls a mid-turn compaction replaced by its summary. */
+  forgetToolCalls(ids: Iterable<string>): void;
+}
+
+export function createSkillLoadTracker(): SkillLoadTracker {
+  const loads = new Map<string, { content: string; toolCallId?: string }>();
+  return {
+    previous(name, content) {
+      const prev = loads.get(name);
+      return prev && prev.content === content ? { toolCallId: prev.toolCallId } : undefined;
+    },
+    record(name, content, toolCallId) {
+      loads.set(name, { content, toolCallId });
+    },
+    forgetToolCalls(ids) {
+      const gone = new Set(ids);
+      for (const [name, load] of loads) {
+        // A load without a call id cannot be matched, so any compaction drops it.
+        if (load.toolCallId === undefined || gone.has(load.toolCallId)) loads.delete(name);
+      }
+    },
+  };
+}
+
 function skillTool(ctx: ToolBuildCtx): any {
   const { skills } = ctx.agent;
+  const loads = ctx.skillLoads ?? createSkillLoadTracker();
   return tool({
     description: `Load a skill (an on-demand procedure) by name and follow it. Available skills:\n` +
-      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n"),
+      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n") +
+      `\nA skill loaded earlier in this same turn is still in your context: re-read that result instead of loading it again.`,
     inputSchema: jsonSchema({
       type: "object",
       properties: { name: { type: "string", description: "skill name" } },
       required: ["name"],
     }),
-    execute: async (input: unknown) => {
+    execute: async (input: unknown, options?: { toolCallId?: string }) => {
       const name = (input as { name?: string }).name;
       const skill = skills.find((s) => s.name === name);
       if (!skill) return { error: `unknown skill "${name}"`, available: skills.map((s) => s.name) };
       // EDN skills carry pre-extracted content; md skills read from disk.
       const content = skill.content ?? await Deno.readTextFile(skill.path);
+      // Same skill, same text, already loaded this turn: the full result is
+      // still in the model's context, so sending it again only bloats it.
+      const prev = loads.previous(skill.name, content);
+      if (prev) {
+        return {
+          name: skill.name,
+          alreadyLoaded: true,
+          note: `Skill "${skill.name}" was already loaded in this turn` +
+            (prev.toolCallId ? ` (tool call ${prev.toolCallId})` : "") +
+            ` — see the earlier result and keep following it.`,
+        };
+      }
+      loads.record(skill.name, content, options?.toolCallId);
       // A skills/<name>/SKILL.md skill can ship files next to it (scripts,
       // reference docs) that its content refers to by relative path.
       if (skill.path.endsWith("/SKILL.md")) {
