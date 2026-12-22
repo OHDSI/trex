@@ -94,9 +94,11 @@ null and the schema is in `options.datasets[].schemaName` — code you added rea
 is the one you triggered.
 
 **Runs act on real data.** Even "info" actions write: `omop_cdm_plugin`
-`get_version_info` updates the dataset's version attributes in the portal. Prefer the
-demo dataset the cribbed run already used, and never point a create/update/delete action
-at a dataset you weren't asked to touch.
+`get_version_info` updates the dataset's version attributes in the portal. **For a test
+task, the local stack's demo dataset — the one the cribbed run already used — IS the
+disposable target**: use it without asking. Re-reading version info or writing a log
+line against it is routine. Ask only before a create/update/delete action, or before
+touching any dataset other than the demo one.
 
 ## The authtoken input
 Flows that call back into the portal wait for a Prefect **run input** named exactly

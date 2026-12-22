@@ -67,6 +67,10 @@ bunx nx run-many --targets=build --projects=@portal/components,@portal/plugin
 ```
 
 ## 1. Build, then serve the build to your browser only (the default)
+**A fresh task worktree has no submodules.** Before the first UI install/build in it, run
+`git submodule update --init plugins/ui/libs/react-notebook` (otherwise `@trex/notebook`
+is missing and the portal build fails).
+
 Each app's production build outputs to `plugins/ui/resources/<app>/` in your worktree
 (see the app's `vite.config` `build.outDir`; portal is CRA and needs
 `PUBLIC_URL=/d2e/portal`). The stack serves the deployed copy at

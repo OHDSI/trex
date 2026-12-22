@@ -9,6 +9,14 @@ For what a function IS (location, runtime, routing, auth, data access), see the
 `d2e` skill. This covers how to **test** one against the local d2e stack.
 
 ## Where you are
+**The stack under test is always this local one** — `https://localhost:41100` (the
+gateway) and `http://localhost:33001` (trex). "The deployed version", "the live route" and
+"the baseline" all mean it. Don't ask anyone which deployment or URL to use, and don't look
+for an "isolated" stack — there is none, and you don't need one: `serveFrom` (§3) runs your
+copy for your requests only, and read-only calls as the provisioned test login are the
+sanctioned way to exercise a route. Never run the `trex` binary in this container (not
+even `--help`): it starts a second server next to the running one.
+
 You run **inside the trex container** (`d2e-trex`). There is no `docker` CLI or socket
 here, so any step that says "restart trex" or "docker exec into X" is not something you
 can do — report it instead of trying.
@@ -94,6 +102,8 @@ console.log(r.status, r.body.slice(0, 200));
 ```
 - **`servedFrom` is the proof.** Only count a result as testing your edit when it equals
   your path. Show it in your report next to the status.
+- **A new route works the same way**: if you added an endpoint to an existing function,
+  `serveFrom` serves it from your copy — the deployed code simply doesn't have it (404).
 - **Pick a route that exercises your change** (one whose input reaches the code you
   edited). A route that merely responds proves nothing about the edit — run it on both
   the deployed code (no `serveFrom`) and your copy, and compare.
