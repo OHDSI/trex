@@ -396,6 +396,44 @@ Deno.test("built-in skill tool returns available list for unknown skill", async 
   assert(JSON.stringify(ev.data.result.output).includes("greeting-style"));
 });
 
+Deno.test("built-in skill tool: a second load in the same turn returns a short note, not the content again", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const events: AgentEvent[] = [];
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [],
+    message: "greet twice", store, emit: (e) => events.push(e),
+    model: sequencedModel(
+      toolCallChunks("skill", { name: "greeting-style" }, "c-1"),
+      toolCallChunks("skill", { name: "greeting-style" }, "c-2"),
+      textChunks("Ahoy!"),
+    ),
+  });
+  const outputs = events.filter((e) => e.type === "action.result")
+    .map((e) => (e as { data: { result: { output: unknown } } }).data.result.output as Record<string, unknown>);
+  assertEquals(outputs.length, 2);
+  assert(String(outputs[0].content).includes("Ahoy"), "first load carries the skill");
+  assertEquals(outputs[1].alreadyLoaded, true);
+  assertEquals(outputs[1].content, undefined, "second load must not resend the content");
+  assert(String(outputs[1].note).includes("already loaded in this turn"));
+  assert(String(outputs[1].note).includes("c-1"), "note points at the earlier call");
+});
+
+Deno.test("built-in skill tool: a later turn gets the full skill again (older outputs are truncated)", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  for (const turnId of ["t-1", "t-2"]) {
+    const events: AgentEvent[] = [];
+    await runTurn({
+      agent, sessionId: "s-1", turnId, history: [],
+      message: "how should you greet?", store, emit: (e) => events.push(e),
+      model: sequencedModel(toolCallChunks("skill", { name: "greeting-style" }), textChunks("Ahoy!")),
+    });
+    const ev = events.find((e) => e.type === "action.result") as { data: { result: { output: { content?: string } } } };
+    assert(ev.data.result.output.content?.includes("Ahoy"), `${turnId} should load the full skill`);
+  }
+});
+
 // Fix round 1 (task-6-7-report.md), Finding 1: the built-in `agent` tool now
 // ALWAYS routes through a real child session (ctx.spawn is required, no more
 // in-process fallback) — see toolset.ts's agentTool/runAsChild. A bare
@@ -1562,6 +1600,38 @@ Deno.test("mid-turn compaction: a turn over the threshold gets a compacted promp
   assertEquals((cps[0].payload as { midTurn: boolean }).midTurn, true);
   const ev = events.find((e) => e.type === "context.compacted") as { data: { midTurn?: boolean; turnId?: string } } | undefined;
   assert(ev && ev.data.midTurn === true && ev.data.turnId === "t-2");
+});
+
+Deno.test("mid-turn compaction: a skill load it summarized away is sent in full again", async () => {
+  const base = await loadAgent(TOY);
+  const agent: LoadedAgent = {
+    ...base,
+    config: { ...base.config, context: { ...DEFAULT_CONTEXT_CONFIG, compactAtTokens: 17_000 } },
+  };
+  const { store, steps } = stepCapturingStore();
+  const events: AgentEvent[] = [];
+  const { model } = capturingModel(
+    toolCallChunks("skill", { name: "greeting-style" }, "c-1"),
+    toolCallChunks("echo", { text: BIG("A") }, "c-2"),
+    toolCallChunks("echo", { text: BIG("B") }, "c-3"),
+    toolCallChunks("echo", { text: BIG("C") }, "c-4"),
+    toolCallChunks("echo", { text: BIG("D") }, "c-5"),
+    toolCallChunks("skill", { name: "greeting-style" }, "c-6"),
+    textChunks("done"),
+  );
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-2", history: [],
+    message: "greet, echo, greet", store, emit: (e) => events.push(e), model,
+    summarizer: () => Promise.resolve("SUMMARY"),
+  });
+  const cp = steps.find((st) => st.kind === "compaction")?.payload as { summarizedToolCallIds: string[] } | undefined;
+  assert(cp?.summarizedToolCallIds.includes("c-1"), "the test needs the first skill load compacted away");
+  const result = events.find((e) => e.type === "action.result" && (e as { data: { result: { callId: string } } }).data.result.callId === "c-6") as
+    | { data: { result: { output: { content?: string; alreadyLoaded?: boolean } } } }
+    | undefined;
+  assert(result, "the second skill load ran");
+  assertEquals(result!.data.result.output.alreadyLoaded, undefined);
+  assert(result!.data.result.output.content?.includes("Ahoy"));
 });
 
 Deno.test("mid-turn compaction: below the threshold nothing changes", async () => {
