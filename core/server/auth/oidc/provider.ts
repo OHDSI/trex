@@ -28,6 +28,8 @@ export function trexOAuthProvider() {
     // defaults to 36000.
     idTokenExpiresIn: 3600,
     accessTokenExpiresIn: accessTokenTtlSeconds(),
+    // oidc/hooks.ts looks refresh tokens up by this exact hash.
+    storeTokens: "hashed",
     // REFRESH_TOKEN_TTL_DAYS, the same knob trex's own refresh tokens read
     // (refresh-token-ttl.ts), so a deployment that shortened one does not find
     // the other still at 30 days. The two are not the same rule and cannot be:

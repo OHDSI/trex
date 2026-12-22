@@ -8,7 +8,8 @@ import { APIError, createAuthMiddleware } from "better-auth/api";
 import { encodeBase64Url } from "jsr:@std/encoding@^1.0/base64url";
 import { pool } from "../../db.ts";
 import { oidcIssuer } from "./config.ts";
-import { isPastMaxLifetime, sessionIdleTimeoutSeconds, sessionMaxLifetimeSeconds } from "../session-timeout.ts";
+import { isPastMaxLifetime, sessionMaxLifetimeSeconds } from "../session-timeout.ts";
+import { slideEngineSession } from "../engine-session-idle.ts";
 
 /**
  * Gives a `client_credentials` token request the RFC 8707 resource it cannot
@@ -38,8 +39,13 @@ function namesAResource(resource: unknown): boolean {
   return false;
 }
 
+// Hooks see the raw body; the plugin's schema trims grant_type only afterwards.
+function grantType(body: Record<string, unknown>): string | undefined {
+  return typeof body.grant_type === "string" ? body.grant_type.trim() : undefined;
+}
+
 function defaultServiceResource(body: Record<string, unknown>) {
-  if (body.grant_type !== "client_credentials") return;
+  if (grantType(body) !== "client_credentials") return;
   // Normalized the way the plugin does before deciding the caller named one:
   // `resource` may arrive repeated, and `normalizeResourceParam` discards an
   // array with no non-empty string in it (dist/introspect-njKASm3q.mjs:394-401).
@@ -50,29 +56,33 @@ function defaultServiceResource(body: Record<string, unknown>) {
   return { context: { body: { ...body, resource: oidcIssuer() } } };
 }
 
-// The plugin's default storeTokens: unpadded base64url SHA-256.
+// storeTokens "hashed" (pinned in provider.ts): unpadded base64url SHA-256.
 async function storedRefreshToken(token: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   return encodeBase64Url(new Uint8Array(digest));
 }
 
-async function refreshGrantSession(body: Record<string, unknown>) {
-  if (body.grant_type !== "refresh_token" || typeof body.refresh_token !== "string") return null;
+function isRefreshGrant(body: Record<string, unknown>): body is { refresh_token: string } {
+  return grantType(body) === "refresh_token" && typeof body.refresh_token === "string";
+}
+
+async function refreshGrantSession(body: { refresh_token: string }) {
   const { rows } = await pool.query(
-    `SELECT rt."sessionId" AS "sessionId", COALESCE(rt."authTime", s."createdAt", rt."createdAt") AS "signedInAt"
+    `SELECT rt."sessionId" AS "sessionId", COALESCE(rt."authTime", s."createdAt") AS "signedInAt"
        FROM trexdb."oauthRefreshToken" rt
        LEFT JOIN trexdb.session s ON s.id = rt."sessionId"
       WHERE rt.token = $1`,
     [await storedRefreshToken(body.refresh_token)],
   );
-  return rows[0] as { sessionId: string | null; signedInAt: Date } | undefined ?? null;
+  return rows[0] as { sessionId: string | null; signedInAt: Date | null } | undefined ?? null;
 }
 
 // The plugin checks only the refresh token's own rolling expiry, never how long ago the user signed in.
 async function refuseRefreshPastMaxLifetime(body: Record<string, unknown>) {
-  if (sessionMaxLifetimeSeconds() === null) return;
+  if (sessionMaxLifetimeSeconds() === null || !isRefreshGrant(body)) return;
+  // Fails closed: the plugin refuses an unknown token anyway.
   const found = await refreshGrantSession(body);
-  if (found && isPastMaxLifetime(found.signedInAt)) {
+  if (!found || isPastMaxLifetime(found.signedInAt)) {
     throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "session expired" });
   }
 }
@@ -85,20 +95,19 @@ export const beforeOAuthToken = createAuthMiddleware(async (ctx) => {
   return defaultServiceResource(body);
 });
 
-// A refresh grant never touches the engine session, so without this an active
-// user's engine session would count as idle after one idle window.
+// Runs after the plugin has rotated the refresh token, so it must not throw: a 500
+// here would drop the new tokens and the client's retry would revoke the whole family.
 async function slideEngineSessionOnRefresh(ctx: { path: string; body?: unknown; context: { returned?: unknown } }) {
-  const idle = sessionIdleTimeoutSeconds();
-  if (idle === null || ctx.path !== "/oauth2/token") return;
+  if (ctx.path !== "/oauth2/token") return;
+  const body = (ctx.body ?? {}) as Record<string, unknown>;
   const returned = ctx.context.returned as Record<string, unknown> | undefined;
-  if (!returned || typeof returned.access_token !== "string") return;
-  const found = await refreshGrantSession((ctx.body ?? {}) as Record<string, unknown>);
-  if (!found?.sessionId) return;
-  await pool.query(
-    `UPDATE trexdb.session SET "updatedAt" = NOW()
-      WHERE id = $1 AND "expiresAt" > NOW() AND "updatedAt" > NOW() - make_interval(secs => $2)`,
-    [found.sessionId, idle],
-  );
+  if (!isRefreshGrant(body) || !returned || typeof returned.access_token !== "string") return;
+  try {
+    const found = await refreshGrantSession(body);
+    await slideEngineSession(found?.sessionId);
+  } catch (err) {
+    console.warn("[oidc] engine session idle slide failed:", err);
+  }
 }
 
 /**

@@ -50,7 +50,7 @@ export function isPastIdleTimeout(lastActivity: Date | string | number, now: num
   return idle !== null && elapsedSeconds(lastActivity, now) > idle;
 }
 
-export function isPastMaxLifetime(signedInAt: Date | string | number, now: number = Date.now()): boolean {
+export function isPastMaxLifetime(signedInAt: Date | string | number | null | undefined, now: number = Date.now()): boolean {
   const max = sessionMaxLifetimeSeconds();
-  return max !== null && elapsedSeconds(signedInAt, now) > max;
+  return max !== null && elapsedSeconds(signedInAt ?? NaN, now) > max;
 }
