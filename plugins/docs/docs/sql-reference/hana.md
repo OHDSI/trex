@@ -18,8 +18,10 @@ modes:
 In healthcare and OHDSI deployments, OMOP CDM data often lives in SAP HANA.
 Pulling those tables across a network on every analytical query is slow.
 With `ATTACH ... (TYPE hana)`, HANA schemas and tables become a Trex
-catalog you can query and join with local Trex data in plain SQL. For
-selective reads, push the filter into HANA yourself with `trex_hana_scan`.
+catalog you can query and join with local Trex data in plain SQL. A read
+of the tables of one attached HANA catalog runs on HANA as one statement
+(see [Query pushdown](#query-pushdown)), and for anything else you can still
+send HANA SQL yourself with `trex_hana_scan`.
 
 ## Connection URLs
 
@@ -98,7 +100,7 @@ read-only unless attached with `WRITABLE true` (see
 - A table whose columns cannot be read from the catalog (no privilege on the
   `SYS` views, a server older than data format version 8) or whose column
   types cannot be mapped with certainty (spatial types, `BINTEXT`, arrays,
-  user-defined types) falls back to probing the table with a `LIMIT 1` query
+  user-defined types) falls back to probing the table with a `LIMIT 0` query
   on first use, as `trex_hana_scan` does; it shows up in listings as that
   probe binds it.
 - A table you cannot select from now appears in listings with its catalog
@@ -204,6 +206,30 @@ SELECT * FROM trex_hana_scan(
 
 `hana_scan` and `trex_hana_query` are aliases — same function, three names.
 
+### `trex_hana_scan_attached(alias, hana_sql [, session_id] [, params])`
+
+Run one HANA read statement on the HANA database attached as `alias`, without
+putting its credentials in the SQL text. The connection URL comes from the
+`ATTACH`. Rows are read as `trex_hana_scan` reads them. The pool's query
+pushdown runs pushed statements through it.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| alias | VARCHAR | The name of an attached HANA database (`ATTACH ... AS <alias> (TYPE hana)`). |
+| hana_sql | VARCHAR | One HANA `SELECT` or `WITH` query, in HANA syntax. Anything else is an error. |
+| session_id | VARCHAR | Optional named parameter, as in `trex_hana_scan`. |
+| params | VARCHAR | Optional named parameter, set by the query pushdown: the token of the parameter values it keeps for `hana_sql`'s `?`. |
+
+**Returns:** TABLE (dynamic columns from the query schema).
+
+```sql
+ATTACH 'hdbsqls://user:pass@hana:39015/HDB' AS h (TYPE hana);
+SELECT * FROM trex_hana_scan_attached('h', 'SELECT COUNT(*) AS N FROM "CDM"."PERSON"');
+```
+
+An alias that is not attached, or no longer attached, is an error that names
+only the alias.
+
 ### `trex_hana_execute(connection_string, sql_statement [, session_id])`
 
 Execute a HANA DDL/DML statement that doesn't return a result set —
@@ -282,11 +308,46 @@ SELECT trex_hana_materialize_cohort(
 Insert batching is tuned by `HANA_MATERIALIZE_BATCH_SIZE` (default 30000) and
 `HANA_MATERIALIZE_FETCH_SIZE` (default 100000).
 
+## Query pushdown
+
+When the `pool` extension runs a statement, it offers it to `hana_scan` first.
+A `SELECT` (or `WITH … SELECT`) outside an explicit transaction that reads only
+tables of one attached HANA catalog, by their three-part names
+(`<alias>.<schema>.<table>`), is translated to HANA SQL and runs on HANA as one
+statement, through `trex_hana_scan_attached`. The result has the engine's own
+column names and types. Anything that cannot be translated with a verified
+result, or that fails on HANA, runs in the engine as before.
+
+Parameters `$n` of type VARCHAR or an integer type are bound to the HANA
+statement with exact types. Each execution's values are checked against the
+translation; an execution whose values are not admitted (for example a
+non-ASCII text compared under `upper`) runs in the engine and counts as
+declined.
+
+`TREX_HANA_PUSHDOWN` sets the mode, once per process:
+
+| Value | Behaviour |
+|---|---|
+| `on` (default; also when unset) | Push down what can be pushed; everything else runs in the engine. |
+| `off` | Never push down. |
+| `strict` | Tests only: a statement that cannot be pushed down fails. |
+
+Any other value turns pushdown off, with one warning.
+
+`SELECT * FROM trex_hana_pushdown_stats()` returns one row of process-wide
+counters: `pushed`, `declined`, `fell_back`, `failed`, plus `mode` and
+`rewriter_loaded`.
+
+A pushed statement uses the HANA connection pooled for its pool session. That
+connection is closed when the session ends, so pushdown leaves no HANA
+connection open after a session. Logs name a decline's reason and a statement
+hash, never the statement's text, its literals, parameter values or HANA's
+error text.
+
+See `plugins/hana/README.md` for what is pushed and what declines.
+
 ## Operational notes
 
-- **No pushdown through ATTACH yet**: a query against an attached table
-  streams the whole HANA table and filters and joins in the engine. For large
-  tables, write the selective query in HANA SQL with `trex_hana_scan`.
 - **HANA Express in Docker** requires `vm.max_map_count >= 262144`:
   ```bash
   sudo sysctl -w vm.max_map_count=262144

@@ -225,6 +225,7 @@ jobs:
   #   service-down   — shell command to tear down services (runs always())
   #   libtrexsql     — true to run the nodes on libtrexsql instead of the duckdb
   #                    wheel (needed for engine APIs the wheel lacks, e.g. ATTACH ... TYPE)
+  #   pytest-args    — extra pytest arguments for every file in tests
   #
   # pg_trex is intentionally NOT in this matrix — it has unique needs
   # (different artifact paths, extra submodules, packages: write) and
@@ -289,8 +290,10 @@ jobs:
             tests: test_fhir_standalone.py
 
           - name: hana
-            exts: pool hana
-            tests: test_hana_standalone.py
+            exts: pool hana pgwire
+            tests: test_hana_standalone.py test_hana_pushdown.py
+            # -rP: show what passing tests print (the pushdown suite's counts, wall times and case-twin outcomes).
+            pytest-args: -rP
             libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |
@@ -307,6 +310,11 @@ jobs:
               docker logs trex-hana 2>&1 | tail -20
               exit 1
             service-down: docker compose -f integration-tests/docker-compose.hana.yml down -v
+            # The plugin's own tests against the live HANA (pushdown rewriter, and no password in a rejected login's error).
+            cargo-test-dir: plugins/hana
+            # Bounded, so a hang fails the step with its log instead of cancelling the job.
+            cargo-test: timeout --signal=INT --kill-after=1m 20m cargo test --test hana_integration -- test_pushdown_rewrite test_rejected_login --nocapture
+            cargo-test-env-url: hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check
     steps:
       - uses: actions/checkout@v4
 
@@ -375,6 +383,13 @@ jobs:
         if: matrix.service-wait
         run: ${{ matrix.service-wait }}
 
+      - name: Run plugin tests against the service
+        if: matrix.cargo-test
+        working-directory: ${{ matrix.cargo-test-dir }}
+        env:
+          HANA_TEST_URL: ${{ matrix.cargo-test-env-url }}
+        run: ${{ matrix.cargo-test }}
+
       - name: Setup test environment
         run: make configure
         working-directory: integration-tests
@@ -383,7 +398,7 @@ jobs:
         run: |
           for t in ${{ matrix.tests }}; do
             echo "::group::pytest $t"
-            venv/bin/pytest -v "$t"
+            venv/bin/pytest -v ${{ matrix.pytest-args }} "$t"
             echo "::endgroup::"
           done
         working-directory: integration-tests

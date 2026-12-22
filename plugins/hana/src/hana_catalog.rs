@@ -35,6 +35,19 @@ pub struct HanaCatalog {
     columns: ColumnCache,
     writable: bool,
     schemas: Option<Vec<String>>,
+    /// The database alias and attach registry generation this catalog was registered under.
+    registration: Option<(String, u64)>,
+}
+
+/// The engine drops a database's catalog state once it is detached (or replaced), which ends its registration. A
+/// later ATTACH under the same alias has a newer generation and is kept.
+impl Drop for HanaCatalog {
+    fn drop(&mut self) {
+        if let Some((alias, generation)) = &self.registration {
+            crate::hana_attach_registry::unregister(alias, *generation);
+            crate::hana_engine_listing::forget(alias, *generation);
+        }
+    }
 }
 
 /// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
@@ -317,7 +330,7 @@ fn parse_schemas(value: &str) -> Result<Vec<String>> {
 }
 
 /// The query listing the catalog's schemas: the listed ones the user can read, or every non-system one.
-fn list_schemas_query(schemas: Option<&[String]>) -> String {
+pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
     match schemas {
         None => LIST_SCHEMAS_QUERY.to_owned(),
         Some(names) => format!(
@@ -328,17 +341,70 @@ fn list_schemas_query(schemas: Option<&[String]>) -> String {
     }
 }
 
-/// Runs a one-column query and reports every non-NULL string it returns.
-fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
+/// The query listing the tables and views of `schema`, in the order the catalog reports them. The engine keeps the
+/// first of names that differ only in case and binds every spelling of the name to it, so this order decides which
+/// of HANA's case twins a DuckDB name reads (see `hana_engine_listing`).
+pub(crate) fn list_tables_query(schema: &str) -> String {
+    let schema = quote_literal(schema);
+    format!(
+        "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
+         UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
+    )
+}
+
+/// Runs a one-column query and reports every non-NULL string it returns; returns them in that order. The engine
+/// takes the names only when the callback succeeds, so they are recorded (`hana_engine_listing`) only then.
+fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<Vec<String>> {
     let connection = safe_hana_connect(url.to_owned()).map_err(neo_error)?;
     let rows = connection
         .query(query)
         .map_err(|e| NeoError::invalid_input(format!("HANA catalog query failed: {e}")))?;
+    let mut reported = Vec::new();
     for row in rows {
         let row = row.map_err(|e| NeoError::invalid_input(format!("HANA catalog row read failed: {e}")))?;
         if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
             names.add(&name)?;
+            reported.push(name);
         }
+    }
+    Ok(reported)
+}
+
+/// What the attached catalog's callbacks tell the engine when it looks up `schema.table` for each of `tables`
+/// (schema listing, table listing, bind), recorded for the registration without an engine. For tests against a live
+/// HANA only.
+pub(crate) fn list_and_bind_like_the_engine(
+    alias: &str,
+    generation: u64,
+    url: &str,
+    schema: &str,
+    tables: &[&str],
+) -> std::result::Result<(), String> {
+    use crate::hana_engine_listing as listing;
+    let connection = safe_hana_connect(url.to_owned()).map_err(|e| e.to_string())?;
+    let names = |query: &str| -> std::result::Result<Vec<String>, String> {
+        let rows = connection.query(query).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    listing::record_schemas(alias, generation, &names(&list_schemas_query(None))?);
+    let Some(listing::Spelling::Bound(schema)) = listing::schema(alias, generation, schema) else {
+        return Err("schema not listed, or ambiguous".to_owned());
+    };
+    listing::record_tables(alias, generation, &schema, &names(&list_tables_query(&schema))?);
+    let columns = load_schema_columns(&connection, &schema)?;
+    for table in tables {
+        let Some(listing::Spelling::Bound(table)) = listing::table(alias, generation, &schema, table) else {
+            return Err("table not listed, or ambiguous".to_owned());
+        };
+        let declared = columns.get(&table).cloned().flatten().unwrap_or_default();
+        listing::record_columns(alias, generation, &schema, &table, declared.into_iter().map(|(name, _)| name).collect());
     }
     Ok(())
 }
@@ -353,6 +419,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         validate_hana_connection(&url).map_err(neo_error)?;
         let mut writable = false;
         let mut schemas = None;
+        let mut default_schema = None;
         for (name, value) in info.options()? {
             match name.as_str() {
                 "schema" => {
@@ -361,6 +428,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         return Err(NeoError::invalid_input("HANA ATTACH option SCHEMA cannot be empty"));
                     }
                     info.set_default_schema(&schema)?;
+                    default_schema = Some(schema);
                 }
                 "schemas" => {
                     schemas = Some(parse_schemas(&String::from_value(&value)?.unwrap_or_default())?);
@@ -386,24 +454,35 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         }
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
-        crate::hana_passthrough::remember_catalog(info.name()?, &url);
-        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable, schemas })
+        let alias = info.name()?.to_owned();
+        let generation = crate::hana_attach_registry::register(&alias, &url, default_schema.as_deref(), schemas.as_deref());
+        Ok(HanaCatalog {
+            url,
+            columns: ColumnCache::default(),
+            writable,
+            schemas,
+            registration: Some((alias, generation)),
+        })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
-        list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)
+        let reported = list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_schemas(alias, *generation, &reported);
+        }
+        Ok(())
     }
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
-        let schema = quote_literal(schema);
-        list_names(
-            &catalog.url,
-            &format!(
-                "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
-                 UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
-            ),
-            names,
-        )
+        let reported = list_names(&catalog.url, &list_tables_query(schema), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_tables(alias, *generation, schema, &reported);
+        }
+        Ok(())
     }
 
     fn bind_table(
@@ -421,8 +500,13 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
             let connection = safe_hana_connect(catalog.url.clone()).map_err(|e| e.to_string())?;
             load_schema_columns(&connection, schema)
         });
-        for (name, engine) in columns.unwrap_or_default() {
-            bind.add_column(&name, &context.logical_type_create_from_id(engine, Parameters::None)?)?;
+        let columns = columns.unwrap_or_default();
+        for (name, engine) in &columns {
+            bind.add_column(name, &context.logical_type_create_from_id(*engine, Parameters::None)?)?;
+        }
+        if let Some((alias, generation)) = &catalog.registration {
+            let names = columns.into_iter().map(|(name, _)| name).collect();
+            crate::hana_engine_listing::record_columns(alias, *generation, schema, table, names);
         }
         Ok(())
     }
@@ -550,6 +634,7 @@ mod tests {
             columns: ColumnCache::default(),
             writable: false,
             schemas: None,
+            registration: None,
         };
         assert_eq!(
             require_writable(&read_only).unwrap_err().message,
@@ -561,8 +646,31 @@ mod tests {
             columns: ColumnCache::default(),
             writable: true,
             schemas: None,
+            registration: None,
         };
         assert!(require_writable(&writable).is_ok());
+    }
+
+    #[test]
+    fn dropping_a_catalog_ends_only_its_own_registration() {
+        let catalog = |alias: &str, url: &str| {
+            let generation = crate::hana_attach_registry::register(alias, url, None, None);
+            HanaCatalog {
+                url: url.to_owned(),
+                columns: ColumnCache::default(),
+                writable: false,
+                schemas: None,
+                registration: Some((alias.to_owned(), generation)),
+            }
+        };
+        let old = catalog("drop_test", "hdbsql://u:p@old:30015/HDB");
+        let new = catalog("drop_test", "hdbsql://u:p@new:30015/HDB");
+        // ATTACH OR REPLACE: the replaced database's state goes away after the new one is registered.
+        drop(old);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test").unwrap().url, "hdbsql://u:p@new:30015/HDB");
+        // DETACH.
+        drop(new);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test"), None);
     }
 
     #[test]

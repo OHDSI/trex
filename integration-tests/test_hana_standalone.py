@@ -9,6 +9,7 @@ Start HANA before running:  make hana-up
 import os
 import socket
 import time
+from urllib.parse import urlsplit
 
 import pytest
 import logging
@@ -633,10 +634,51 @@ def test_catalog_query_runs_on_hana_through_an_attached_catalog(node_factory):
             node.execute(f"SELECT * FROM trex_hana_catalog_query('hq', 'DELETE FROM \"{ATTACH_SCHEMA}\".\"T1\"')")
         with pytest.raises(RuntimeError, match="single SELECT or WITH"):
             node.execute("SELECT * FROM trex_hana_catalog_query('hq', 'SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY')")
-        with pytest.raises(RuntimeError, match="No HANA catalog named"):
+        with pytest.raises(RuntimeError, match="No HANA database is attached as"):
             node.execute("SELECT * FROM trex_hana_catalog_query('not_attached', 'SELECT 1 FROM DUMMY')")
     finally:
         _detach(node, "Hq")
+
+
+def test_scan_attached_reads_rows(node_factory):
+    """trex_hana_scan_attached runs HANA SQL on an attached database, named by its alias, not by its URL."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    node.execute(f"ATTACH '{HANA_TEST_URL}' AS Ha5 (TYPE hana, SCHEMA '{ATTACH_SCHEMA}')")
+    table = f'"{ATTACH_SCHEMA}"."T1"'
+    try:
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT ID, NAME FROM {table}')"
+        ) == [(42, "hello")]
+        # Aliases match case-insensitively; HANA-only syntax proves the SQL is sent as written.
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('HA5', 'SELECT COUNT(*) AS N, MAX(ID) AS M FROM {table}')"
+        ) == [(1, 42)]
+        assert node.execute(
+            "SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT TOP 1 7 AS X FROM DUMMY', session_id = '5005')"
+        ) == [(7,)]
+        node.execute("SELECT trex_hana_evict_session('5005')")
+        # Bind probes the columns without reading a row; an empty result still has them.
+        empty = f"trex_hana_scan_attached('ha5', 'SELECT ID, NAME FROM {table} WHERE 1 = 0')"
+        assert node.execute(f"SELECT * FROM {empty}") == []
+        described = node.execute(f"DESCRIBE SELECT * FROM {empty}")
+        assert [(row[0], row[1]) for row in described] == [("ID", "INTEGER"), ("NAME", "VARCHAR")]
+        with pytest.raises(RuntimeError, match="single SELECT or WITH"):
+            node.execute(f"SELECT * FROM trex_hana_scan_attached('ha5', 'DELETE FROM {table}')")
+        with pytest.raises(RuntimeError, match="No HANA database is attached as") as error:
+            node.execute("SELECT * FROM trex_hana_scan_attached('not_attached', 'SELECT 1 FROM DUMMY')")
+        message = str(error.value)
+        password = urlsplit(HANA_TEST_URL).password
+        assert HANA_TEST_URL not in message and "hdbsql" not in message
+        assert password and password not in message
+        # A second ATTACH under a taken name runs the storage callback before the engine rejects the name; the
+        # database already attached under it must stay reachable.
+        with pytest.raises(RuntimeError, match="already exists"):
+            node.execute(f"ATTACH '{HANA_TEST_URL}' AS ha5 (TYPE hana)")
+        assert node.execute("SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT 7 AS X FROM DUMMY')") == [(7,)]
+    finally:
+        _detach(node, "Ha5")
 
 
 # ---------------------------------------------------------------------------
