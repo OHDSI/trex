@@ -12,6 +12,7 @@ import {
   worktreeReuseDecision,
 } from "./worktree_guard.ts";
 import { resolveChatBranch } from "./chat_branch.ts";
+import { initWorktreeSubmodules, submoduleNote } from "./worktree_submodules.ts";
 
 // Pin a chat to a stable, isolated git worktree so a feature's work persists
 // across turns — each /stream turn otherwise resets the coder's cwd to the app
@@ -188,7 +189,6 @@ async function createChatWorktree(
       // a stale base is visible rather than silent.
       await gitOps.worktreeAdd(repoRoot, worktree, branch, await resolveStartPoint(repoRoot, branch));
     }
-    return worktree;
   } catch (err) {
     // Do NOT fall back to the shared app workspace — that is where other
     // branches'/tasks' state lives. Fail the turn loudly instead.
@@ -197,6 +197,11 @@ async function createChatWorktree(
         `Refusing to run the coder on the shared app workspace.`,
     );
   }
+  // `git worktree add` leaves every submodule empty; check them out the way
+  // the app workspace has them. Never fails the turn: what is still missing is
+  // described to the coder every turn (describeTaskWorkspace).
+  await initWorktreeSubmodules(worktree, repoRoot);
+  return worktree;
 }
 
 /**
@@ -289,12 +294,13 @@ export async function describeTaskWorkspace(
   repoRoot: string,
   path: string,
   isolated: boolean,
-): Promise<{ path: string; branch: string | null; isolated: boolean; base: WorktreeBase | null }> {
-  const [branch, base] = await Promise.all([
+): Promise<{ path: string; branch: string | null; isolated: boolean; base: WorktreeBase | null; submodules?: string }> {
+  const [branch, base, submodules] = await Promise.all([
     gitOps.revParse(path, "--abbrev-ref HEAD").then((b) => (b && b !== "HEAD" ? b : null)).catch(() => null),
     describeWorktreeBase(repoRoot, path).catch(() => null),
+    isolated ? submoduleNote(path, repoRoot).catch(() => null) : Promise.resolve(null),
   ]);
-  return { path, branch, isolated, base };
+  return { path, branch, isolated, base, ...(submodules ? { submodules } : {}) };
 }
 
 /**

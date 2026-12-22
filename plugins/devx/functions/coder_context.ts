@@ -62,6 +62,8 @@ export interface TaskWorkspace {
   branch: string | null;
   isolated: boolean;
   base: WorktreeBase | null;
+  /** Submodules missing from the tree and how to get them (worktree_submodules.ts); omitted/null when none are. */
+  submodules?: string | null;
 }
 
 function describeBase(base: WorktreeBase | null): string {
@@ -91,7 +93,8 @@ export function buildWorktreeRule(ws?: TaskWorkspace | null): string {
   if (!ws.isolated) {
     return `<worktree-hygiene>\nNo isolated worktree could be set up for this task, so you are working directly in the shared app workspace at ${ws.path}${branch}. ${describeBase(ws.base)} ${report} Other tasks use this tree too: do not switch its branch, and do not discard changes you did not make.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
   }
-  return `<worktree-hygiene>\nYou are already in the isolated git worktree created for this task, at ${ws.path}${branch}. It was set up for you automatically and stays the same across turns — do your work on it. ${describeBase(ws.base)} ${report}\nDo NOT create another worktree: no EnterWorktree, no \`git worktree add\`. If a skill (e.g. using-git-worktrees) says to create one, its "already in a linked worktree" case applies — skip that step. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
+  const submodules = ws.submodules ? ` ${ws.submodules}` : "";
+  return `<worktree-hygiene>\nYou are already in the isolated git worktree created for this task, at ${ws.path}${branch}. It was set up for you automatically and stays the same across turns — do your work on it. ${describeBase(ws.base)}${submodules} ${report}\nDo NOT create another worktree: no EnterWorktree, no \`git worktree add\`. If a skill (e.g. using-git-worktrees) says to create one, its "already in a linked worktree" case applies — skip that step. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
 }
 
 // Where throwaway files go. The shared /tmp is the server's, not the task's:

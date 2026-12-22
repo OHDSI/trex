@@ -4,6 +4,7 @@ import { duckdb, escapeSql } from "../duckdb.ts";
 import { validateBranchName } from "../git.ts";
 import { resolve } from "node:path";
 import { excludeFromGit } from "./scratch.ts";
+import { describeSubmoduleInit, initWorktreeSubmodules } from "../worktree_submodules.ts";
 
 // Worktrees the coder creates itself live in the workspace's own .worktrees/
 // directory. They used to go to /tmp/devx-worktrees, outside the workspace —
@@ -113,7 +114,14 @@ export const enterWorktreeTool: ToolDefinition<{ name?: string }> = {
       const base = await run(worktreePath, "git log -1 --format=%h|%cI HEAD").catch(() => null);
       const [commit, date] = base?.ok ? base.stdout.trim().split("|") : [];
       const baseLine = commit && date ? ` Based on ${commit} (${date.slice(0, 10)}).` : "";
-      return `Worktree created at ${worktreePath} on branch ${name}.${baseLine}\n${result.output}`;
+      // `git worktree add` leaves submodules empty; check them out like the
+      // workspace has them. Never fails the tool — what is missing is reported.
+      const subs = await initWorktreeSubmodules(worktreePath, ctx.workspacePath);
+      const subLine = [
+        subs.initialised.length ? `Submodules checked out: ${subs.initialised.join(", ")}.` : "",
+        describeSubmoduleInit(subs) ?? "",
+      ].filter(Boolean).join(" ");
+      return `Worktree created at ${worktreePath} on branch ${name}.${baseLine}${subLine ? `\n${subLine}` : ""}\n${result.output}`;
     } catch (err) {
       return `Error creating worktree: ${err.message || String(err)}`;
     }
