@@ -588,6 +588,7 @@ Deno.test("databricksExtrasFromRow reads warehouse / warehouseId and schema", ()
   assertEquals(databricksExtrasFromRow({ Internal: { warehouse: "wh1", schema: "cdm" } }), { warehouse: "wh1", schema: "cdm" });
   assertEquals(databricksExtrasFromRow({ warehouseId: "wh2" }), { warehouse: "wh2", schema: undefined });
   assertEquals(databricksExtrasFromRow(null), { warehouse: undefined, schema: undefined });
+  assertEquals(databricksExtrasFromRow({ warehouse: 123, schema: 5 }), { warehouse: "123", schema: "5" });
 });
 
 Deno.test("redactSecrets strips databricks TOKEN and CLIENT_SECRET clauses", () => {

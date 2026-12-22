@@ -168,7 +168,12 @@ export function extraFields(dbExtra: unknown): Record<string, unknown> {
 export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse" | "schema"> {
   // deno-lint-ignore no-explicit-any
   const extra: any = extraFields(dbExtra);
-  return { warehouse: extra.warehouse ?? extra.warehouseId, schema: extra.schema };
+  // Stored JSON may hold a number; sqlQuote needs a string.
+  const warehouse = extra.warehouse ?? extra.warehouseId;
+  return {
+    warehouse: warehouse == null ? undefined : String(warehouse),
+    schema: extra.schema == null ? undefined : String(extra.schema),
+  };
 }
 
 export function snowflakeExtrasFromRow(dbExtra: unknown): Pick<
