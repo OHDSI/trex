@@ -14,6 +14,13 @@ import { isNoKeyProvider, removedProviderResponse } from "../provider_support.ts
 import { classifyCoderError } from "../error_codes.ts";
 import { bearerFromRequest, denialSummary, runOnEve } from "../lib/eve_run.ts";
 import {
+  assessReviewCompletion,
+  describeTargetForReview,
+  hasNoChanges,
+  resolveReviewTarget,
+  REVIEW_COMPLETION_INSTRUCTION,
+} from "../task_review.ts";
+import {
   browserlessRefusal,
   CODE_REVIEW_TOOLS,
   DESIGN_REVIEW_TOOLS,
@@ -114,6 +121,11 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     table: string;
     eventPrefix: string;
     allowedTools: readonly string[];
+    /** A claw task's worktree (task_review.ts's resolveReviewTarget) — the
+     * review's tools then resolve there instead of the shared app workspace. */
+    taskWorktree?: string;
+    /** Response header naming what was reviewed, for callers like claw. */
+    targetHeader?: Record<string, string>;
   }) {
     // Pre-flight provider gate. The model itself is now resolved inside the
     // eve devx agent (agent.ts's resolveModel, off the same rows) — this is
@@ -237,7 +249,7 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       }
     } catch { /* ignore — first review */ }
 
-    const fullUserMessage = `${opts.userMessage}${previousContext}`;
+    const fullUserMessage = `${opts.userMessage}${previousContext}${REVIEW_COMPLETION_INSTRUCTION}`;
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -293,12 +305,30 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
             prompt: fullUserMessage,
             skillContext: opts.systemPrompt,
             allowedTools: opts.allowedTools,
+            // Validated again by the agent (session_scope.ts's
+            // acceptDeclaredWorkspace) before any tool runs there.
+            ...(opts.taskWorktree ? { workspacePathOverride: opts.taskWorktree } : {}),
             send: agentSend,
             sql,
             bearerToken: bearerFromRequest(req),
           });
 
           const findings = opts.parseFindings(result.content || "");
+          // An empty list from a run that never finished is NOT a clean
+          // review: report it as an error and store nothing, so neither the
+          // live caller nor a reload reads it as "no findings".
+          const completion = assessReviewCompletion(result, findings.length);
+          if (!completion.complete) {
+            console.warn(`[devx] ${opts.table} review did not complete: ${completion.reason}`);
+            send({
+              type: `${opts.eventPrefix}_error`,
+              error: `The review did not complete: ${completion.reason}.`,
+              incomplete: true,
+              reason: completion.reason,
+            });
+            writer.close();
+            return;
+          }
           // Deliberately NOT a _progress frame: onDone clears the progress line
           // the moment it arrives, so a denial sent that way is never displayed.
           // It rides the review object instead, which is also what reloads.
@@ -331,7 +361,13 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     });
 
     return new Response(stream, {
-      headers: { ...corsHeaders, "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
+      headers: {
+        ...corsHeaders,
+        ...(opts.targetHeader ?? {}),
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
     });
   }
 
@@ -351,8 +387,7 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
   }
 
   // Helper: build code context user message
-  async function buildCodeReviewMessage(appId: string, prefix: string) {
-    const wsPath = getAppWorkspacePath(userId, appId);
+  async function buildCodeReviewMessage(appId: string, prefix: string, wsPath = getAppWorkspacePath(userId, appId)) {
     const files = await collectCodeFiles(wsPath);
     if (files.length === 0) {
       return null;
@@ -370,6 +405,46 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       // no plan available — review proceeds without the scope check
     }
     return `${prefix}${planSection}\n\nThe project has ${files.length} code files. Use your tools (Read, Grep, GitDiff, Glob) to explore the codebase in depth. Here is a summary of the files for context:\n\n${files.map((f) => `- ${f.path} (${f.content.length} chars)`).join("\n")}`;
+  }
+
+  // Helper: what a code/security review runs against. A claw task names its
+  // coder session ({"codeSessionId": ...}); the review then targets that
+  // task's worktree, derived server-side (task_review.ts), never a path the
+  // caller supplies. Returns a Response to send instead when it must not run.
+  async function reviewTargetFor(appId: string): Promise<
+    { response: Response } | { workspacePath: string; taskWorktree?: string; context: string; header: Record<string, string> }
+  > {
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = await req.json();
+      if (parsed && typeof parsed === "object") body = parsed;
+    } catch { /* no body — the shared workspace, as before */ }
+    const target = await resolveReviewTarget({ userId, appId, codeSessionId: body.codeSessionId, sql });
+    if (target.kind === "invalid") {
+      return { response: Response.json({ error: target.error }, { status: 400, headers: corsHeaders }) };
+    }
+    if (target.kind === "shared") {
+      const header: Record<string, string> = { "X-Devx-Review-Target": "shared" };
+      if (target.note) header["X-Devx-Review-Target-Note"] = target.note;
+      return { workspacePath: target.path, context: "", header };
+    }
+    if (hasNoChanges(target)) {
+      return {
+        response: Response.json(
+          {
+            error: `No changes found to review on the task's worktree${target.branch ? ` (branch ${target.branch})` : ""}.`,
+            code: "no_changes",
+          },
+          { status: 409, headers: corsHeaders },
+        ),
+      };
+    }
+    return {
+      workspacePath: target.path,
+      taskWorktree: target.path,
+      context: describeTargetForReview(target),
+      header: { "X-Devx-Review-Target": "task-worktree", ...(target.branch ? { "X-Devx-Review-Branch": target.branch } : {}) },
+    };
   }
 
   // Helper: build QA/Design review message with git diff and app URL.
@@ -435,7 +510,10 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     if (!await checkApp(appId)) {
       return Response.json({ error: "Not found" }, { status: 404, headers: corsHeaders });
     }
-    const userMessage = await buildCodeReviewMessage(appId, "Perform a thorough security review of this codebase. Use your tools to explore files, search for patterns, and check git history.");
+    const t = await reviewTargetFor(appId);
+    if ("response" in t) return t.response;
+    const base = await buildCodeReviewMessage(appId, "Perform a thorough security review of this codebase. Use your tools to explore files, search for patterns, and check git history.", t.workspacePath);
+    const userMessage = base && `${base}${t.context}`;
     if (!userMessage) {
       return Response.json({ error: "No code files found to review" }, { status: 400, headers: corsHeaders });
     }
@@ -447,6 +525,8 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       table: "security-review",
       eventPrefix: "review",
       allowedTools: SECURITY_REVIEW_TOOLS,
+      taskWorktree: t.taskWorktree,
+      targetHeader: t.header,
     });
   }
 
@@ -469,7 +549,10 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     if (!await checkApp(appId)) {
       return Response.json({ error: "Not found" }, { status: 404, headers: corsHeaders });
     }
-    const userMessage = await buildCodeReviewMessage(appId, "Perform a thorough code review of this codebase. Use your tools to explore files, search for patterns, and check git history for recent changes.");
+    const t = await reviewTargetFor(appId);
+    if ("response" in t) return t.response;
+    const base = await buildCodeReviewMessage(appId, "Perform a thorough code review of this codebase. Use your tools to explore files, search for patterns, and check git history for recent changes.", t.workspacePath);
+    const userMessage = base && `${base}${t.context}`;
     if (!userMessage) {
       return Response.json({ error: "No code files found to review" }, { status: 400, headers: corsHeaders });
     }
@@ -481,6 +564,8 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       table: "code-review",
       eventPrefix: "code_review",
       allowedTools: CODE_REVIEW_TOOLS,
+      taskWorktree: t.taskWorktree,
+      targetHeader: t.header,
     });
   }
 

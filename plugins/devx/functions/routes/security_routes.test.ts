@@ -13,6 +13,8 @@ import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import { handleSecurityRoutes } from "./security_routes.ts";
 import { __resetMigrationCacheForTests } from "../provider_key.ts";
 import { browserlessRefusal, DELEGATED_PROVIDER, REVIEW_TOOLSETS } from "./review_tools.ts";
+import { REVIEW_COMPLETE_MARKER } from "../task_review.ts";
+import { gitOps } from "../git.ts";
 
 const CORS = { "content-type": "application/json" };
 const USER = "u-review";
@@ -78,6 +80,8 @@ function makeFakeDb(activeProviderRow: Record<string, unknown> | null, order?: s
     // The happy path continues past the gate: no previous review, the session
     // scope write, then the findings insert.
     if (q.includes("SELECT findings")) return { rows: [] };
+    // task_review.ts's root lookup: every known session is its own root.
+    if (q.includes("WITH RECURSIVE chain")) return { rows: [{ id: p[0] }] };
     // RETURNING id — a zero-row answer refuses the turn, so report the match.
     if (q.includes("UPDATE agents.sessions")) return { rows: [{ id: "s-1" }] };
     if (q.includes("INSERT INTO devx.agent_results")) {
@@ -366,7 +370,7 @@ Deno.test("security review: a hard-tier denial completes the review and is repor
         status: "completed",
       },
     };
-    await withEve(turnEvents("Reviewed what I could.", [denied]), async () => {
+    await withEve(turnEvents(`Reviewed what I could.\n${REVIEW_COMPLETE_MARKER}`, [denied]), async () => {
       const res = await handleSecurityRoutes(
         `/apps/${APP}/security/review`,
         "POST",
@@ -521,4 +525,130 @@ Deno.test("a model-loop provider still gets the dev-server precondition, unchang
   const body = await res.json();
   assertEquals(body.code, undefined, "an openai QA review must not be refused for want of browser tools");
   assertStringIncludes(body.error, "Dev server");
+});
+
+// ── claw task reviews: the task's worktree, and no false clean results ──
+
+const TASK = "sess-task";
+
+/** gitOps reaches git through DuckDB; swap its runGit seam (as
+ * chat_worktree.test.ts does). Keys match as substrings, first match wins. */
+async function withGit<T>(responses: Record<string, string>, fn: (cmds: string[]) => Promise<T>): Promise<T> {
+  const cmds: string[] = [];
+  // deno-lint-ignore no-explicit-any
+  const g = gitOps as any;
+  const original = g.runGit;
+  g.runGit = (_repo: string, cmd: string) => {
+    cmds.push(cmd);
+    const hit = Object.entries(responses).find(([k]) => cmd.includes(k));
+    return hit ? Promise.resolve(hit[1]) : Promise.reject(new Error(`unstubbed: ${cmd}`));
+  };
+  try {
+    return await fn(cmds);
+  } finally {
+    g.runGit = original;
+  }
+}
+
+function taskGit(diff: string): Record<string, string> {
+  return {
+    "git remote": "origin",
+    "--abbrev-ref origin/HEAD": "origin/develop",
+    "git merge-base": "abc1234",
+    "git log -1 --format": "abc1234|2026-12-20T00:00:00Z",
+    "git rev-list --count": "0",
+    "--abbrev-ref HEAD": `claw/${TASK}`,
+    "git diff abc1234": diff,
+    "git ls-files --others": "",
+  };
+}
+
+/** The task worktree task_worktree.ts would have created: a linked worktree
+ * (a `.git` FILE) under the app's .worktrees dir. */
+async function makeTaskWorktree(): Promise<string> {
+  const wt = `${Deno.env.get("DEVX_WORKSPACE_DIR")}/${USER}/${APP}/.worktrees/${TASK}`;
+  await Deno.mkdir(wt, { recursive: true });
+  await Deno.writeTextFile(`${wt}/.git`, "gitdir: /elsewhere\n");
+  await Deno.writeTextFile(`${wt}/feature.ts`, "export const feature = 1;\n");
+  return wt;
+}
+
+function taskReviewRequest(kind = "code") {
+  return new Request(`http://x/apps/${APP}/${kind}/review`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ codeSessionId: TASK }),
+  });
+}
+
+Deno.test("code review for a claw task runs in that task's worktree and is shown its change", async () => {
+  await withWorkspace(async () => {
+    const wt = await makeTaskWorktree();
+    const db = makeFakeDb(OPENAI_ROW);
+    await withGit(taskGit("diff --git a/feature.ts b/feature.ts\n+export const feature = 1;"), async () => {
+      await withEve(turnEvents(`Nothing wrong.\n${REVIEW_COMPLETE_MARKER}`), async (calls) => {
+        const res = await handleSecurityRoutes(`/apps/${APP}/code/review`, "POST", taskReviewRequest(), USER, db.sql, CORS);
+        assertEquals(res.headers.get("x-devx-review-target"), "task-worktree");
+        assertEquals(res.headers.get("x-devx-review-branch"), `claw/${TASK}`);
+        const frames = await sseFrames(res);
+        assert(frames.some((f) => f.type === "code_review_done"));
+
+        // The review session's declared workspace is the task worktree, so
+        // every tool (GitDiff included) resolves there.
+        const scopeIdx = db.calls.findIndex((q) => q.includes("UPDATE agents.sessions"));
+        assertEquals(db.params[scopeIdx][2], wt);
+        // And the reviewer is handed the branch's change, not the whole app.
+        const turn = JSON.parse(calls.find((c) => c.method === "POST" && c.url.endsWith("/s-rev"))!.body);
+        assertStringIncludes(turn.message, "+export const feature = 1;");
+        assertStringIncludes(turn.message, "origin/develop at abc1234");
+        assertStringIncludes(turn.message, "feature.ts");
+      });
+    });
+  });
+});
+
+Deno.test("a task review with nothing on its branch says 'no changes' and never starts a review", async () => {
+  await withWorkspace(async () => {
+    await makeTaskWorktree();
+    const db = makeFakeDb(OPENAI_ROW);
+    await withGit(taskGit(""), async () => {
+      await withEve(turnEvents("unused"), async (calls) => {
+        const res = await handleSecurityRoutes(`/apps/${APP}/security/review`, "POST", taskReviewRequest("security"), USER, db.sql, CORS);
+        assertEquals(res.status, 409);
+        const body = await res.json();
+        assertEquals(body.code, "no_changes");
+        assertStringIncludes(body.error, "No changes found to review");
+        assertEquals(calls.length, 0);
+      });
+    });
+  });
+});
+
+Deno.test("a task review without a worktree yet runs on the shared workspace and says so", async () => {
+  await withWorkspace(async () => {
+    const db = makeFakeDb(OPENAI_ROW);
+    await withEve(turnEvents(`ok\n${REVIEW_COMPLETE_MARKER}`), async () => {
+      const res = await handleSecurityRoutes(`/apps/${APP}/code/review`, "POST", taskReviewRequest(), USER, db.sql, CORS);
+      assertEquals(res.headers.get("x-devx-review-target"), "shared");
+      assertEquals(res.headers.get("x-devx-review-target-note"), "the task has no worktree yet");
+      await res.text();
+      const scopeIdx = db.calls.findIndex((q) => q.includes("UPDATE agents.sessions"));
+      assertEquals(db.params[scopeIdx][2], "");
+    });
+  });
+});
+
+Deno.test("a review that ended without a reply is an error marked incomplete, and is not stored as clean", async () => {
+  await withWorkspace(async () => {
+    const db = makeFakeDb(OPENAI_ROW);
+    await withEve(turnEvents('That step ended without a reply. Say "retry" and I\'ll run it again.'), async () => {
+      const res = await handleSecurityRoutes(`/apps/${APP}/code/review`, "POST", taskReviewRequest(), USER, db.sql, CORS);
+      const frames = await sseFrames(res);
+      assertEquals(frames.some((f) => f.type === "code_review_done"), false);
+      const err = frames.find((f) => f.type === "code_review_error");
+      assertEquals(err?.incomplete, true);
+      assertStringIncludes(String(err?.error), "did not complete");
+      assertEquals(db.calls.some((q) => q.includes("INSERT INTO devx.agent_results")), false);
+    });
+  });
 });

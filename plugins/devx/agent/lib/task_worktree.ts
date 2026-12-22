@@ -18,6 +18,7 @@ import type { QueryFn } from "eve/core/eve-shim/types.ts";
 import { describeTaskWorkspace, ensureChatWorktree } from "../../functions/chat_worktree.ts";
 import { ensureAppWorkspace, getAppWorkspacePath, getRunWorktreePath } from "../../functions/tools/workspace.ts";
 import type { TaskWorkspace } from "../../functions/coder_context.ts";
+import { ROOT_SESSION_SQL } from "../../functions/task_review.ts";
 
 /** Same reading as agent.ts's readProfile, which this module cannot import
  * without a cycle (agent.ts imports this file). */
@@ -50,17 +51,7 @@ export async function rootSessionId(sessionId: string, sql?: QueryFn): Promise<s
   if (cached) return cached;
   if (!sql) return sessionId;
   try {
-    const r = await sql(
-      `WITH RECURSIVE chain AS (
-         SELECT id, parent_session_id, 0 AS depth FROM agents.sessions WHERE id = $1
-         UNION ALL
-         SELECT s.id, s.parent_session_id, c.depth + 1
-           FROM agents.sessions s JOIN chain c ON s.id = c.parent_session_id
-          WHERE c.depth < 32
-       )
-       SELECT id FROM chain ORDER BY depth DESC LIMIT 1`,
-      [sessionId],
-    );
+    const r = await sql(ROOT_SESSION_SQL, [sessionId]);
     const root = (r.rows[0] as { id?: unknown } | undefined)?.id;
     if (typeof root !== "string" || root === "") return sessionId;
     return bounded(roots, sessionId, root);
