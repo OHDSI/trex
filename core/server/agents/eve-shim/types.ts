@@ -51,7 +51,18 @@ export interface HookCtx {
 // a per-tenant API key). `apiKey` for the bedrock provider is used as the
 // bearer token (see model.ts's resolveModelSpec).
 export interface ModelSpec {
-  provider: "anthropic" | "openai" | "google" | "bedrock";
+  // Every provider model.ts's buildModel can construct.
+  provider:
+    | "anthropic"
+    | "openai"
+    | "google"
+    | "bedrock"
+    | "bedrock-openai"
+    | "azure"
+    | "azure-anthropic"
+    | "vertex"
+    | "vertex-anthropic"
+    | "vertex-maas";
   modelId: string;
   apiKey?: string;
   baseURL?: string;

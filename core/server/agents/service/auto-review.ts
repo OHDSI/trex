@@ -20,7 +20,9 @@ import { reasoningEffortProviderOptions, resolveModel } from "./model.ts";
 import type { EscalateTier } from "./approval-policy.ts";
 import { splitSegments, SUBCOMMAND_TOOLS, tokenize } from "./scope-key.ts";
 import { isReadOnlyCommand } from "./read-only-command.ts";
-import { posix } from "node:path";
+// From @std/path, not node:path: a node: import makes `deno check` load
+// @types/node from the workspace root, which has no node_modules in CI.
+import { normalize as normalizePosix } from "jsr:@std/path@^1.0/posix";
 
 export type RiskLevel = "low" | "medium" | "high" | "critical";
 export type Authorization = "unknown" | "low" | "medium" | "high";
@@ -624,7 +626,7 @@ function absolutePathsIn(command: string, vars: Map<string, string>, depth: numb
     for (const w of words.slice(k)) {
       // `--file=/x/y` and `<redirect>/x` carry the path after the operator.
       const value = expandVars(w, vars).replace(/^[^/]*?=(?=\/)/, "").replace(/^\d*[<>]+&?(?=\/)/, "");
-      if (value.startsWith("/") && !/[$`*?]/.test(value)) out.push(posix.normalize(value));
+      if (value.startsWith("/") && !/[$`*?]/.test(value)) out.push(normalizePosix(value));
       if (depth < MAX_NESTING && /[\s;&|]/.test(w)) out.push(...absolutePathsIn(w, vars, depth + 1));
     }
   }
@@ -660,7 +662,7 @@ export async function agentScriptsInCommand(
   for (const candidate of absolutePathsIn(command, new Map(), 0)) {
     if (out.length >= MAX_SCRIPTS) break;
     // Cheap pre-check on the path as written, before touching the disk.
-    if (!roots.some((r) => within(candidate, posix.normalize(r))) && !realRoots.some((r) => within(candidate, r))) continue;
+    if (!roots.some((r) => within(candidate, normalizePosix(r))) && !realRoots.some((r) => within(candidate, r))) continue;
     let real: string;
     let size: number | null;
     try {
@@ -711,8 +713,8 @@ export function skillScriptRoots(agent: { dir?: string; skills?: Array<{ path: s
 // undefined when there is no workspace or the setting would leave it.
 export function scratchDirFor(workspace: string | undefined, scratchDir: string | undefined): string | undefined {
   if (!workspace || !scratchDir || scratchDir.startsWith("/")) return undefined;
-  const root = posix.normalize(workspace).replace(/\/+$/, "");
-  const full = posix.normalize(`${root}/${scratchDir}`).replace(/\/+$/, "");
+  const root = normalizePosix(workspace).replace(/\/+$/, "");
+  const full = normalizePosix(`${root}/${scratchDir}`).replace(/\/+$/, "");
   return full !== root && within(full, root) ? full : undefined;
 }
 
