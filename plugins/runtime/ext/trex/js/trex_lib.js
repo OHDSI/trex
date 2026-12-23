@@ -172,8 +172,15 @@ export class DatabaseManager {
 			op_execute_query("memory","INSTALL databricks FROM community",[]);
 			op_execute_query("memory","LOAD databricks",[]);
 		}
-		for (const sql of buildDatabricksAttachSql(name, credentials)) {
-			op_execute_query("memory", sql, []);
+		// ATTACH waits for a stopped warehouse to start, with no limit by default, and
+		// this call is synchronous. Cap the wait, then reset so queries keep no limit.
+		op_execute_query("memory", "SET dbx_statement_timeout_ms = 30000", []);
+		try {
+			for (const sql of buildDatabricksAttachSql(name, credentials)) {
+				op_execute_query("memory", sql, []);
+			}
+		} finally {
+			op_execute_query("memory", "RESET dbx_statement_timeout_ms", []);
 		}
 	}
 
