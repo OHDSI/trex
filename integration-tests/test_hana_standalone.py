@@ -750,12 +750,18 @@ def test_attach_with_secret_keeps_the_password_out_of_introspection(node_factory
         assert node.execute(
             f"SELECT * FROM trex_hana_scan_attached('hs', 'SELECT ID FROM \"{ATTACH_SCHEMA}\".\"T1\"')"
         ) == [(42,)]
-        databases = node.execute("SELECT * FROM duckdb_databases() WHERE database_name = 'hs'")
+        # CAST(COLUMNS(*) AS VARCHAR): the introspection functions have MAP and
+        # LIST columns (duckdb_databases().options, among them) that the test
+        # client cannot convert, and the text of every column is what has to be
+        # free of the password.
+        databases = node.execute(
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases() WHERE database_name = 'hs'"
+        )
         assert len(databases) == 1
         for sql in (
-            "SELECT * FROM duckdb_databases()",
-            "SELECT * FROM duckdb_settings()",
-            "SELECT * FROM duckdb_secrets()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_settings()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_secrets()",
             'EXPLAIN SELECT ID FROM hs."T1"',
         ):
             assert password not in repr(node.execute(sql)), sql
