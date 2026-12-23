@@ -77,6 +77,11 @@ export function normalizeDialect(dialect: string | null | undefined): string {
   return d === "postgresql" ? "postgres" : d;
 }
 
+/** Longest a Databricks ATTACH may wait for a stopped SQL warehouse to start
+ *  (a measured serverless cold start took about 8 s). Same cap as the native
+ *  #add_databricks in plugins/runtime/ext/trex/js/trex_lib.js. */
+export const DATABRICKS_ATTACH_TIMEOUT_MS = 30_000;
+
 export type ExecFn = (sql: string) => Promise<unknown> | unknown;
 
 export interface AttachOpts {
@@ -394,9 +399,16 @@ export async function ensureSourceAttached(
     // IF NOT EXISTS skips a catalog that is already attached. So a rotated
     // token or client secret takes effect only after a Trex restart.
     const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
-    await opts.exec(
-      `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
-    );
+    // ATTACH waits for a stopped warehouse to start, with no limit by default, and
+    // the exec is synchronous. Cap the wait, then reset so queries keep no limit.
+    await opts.exec(`SET dbx_statement_timeout_ms = ${DATABRICKS_ATTACH_TIMEOUT_MS}`);
+    try {
+      await opts.exec(
+        `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
+      );
+    } finally {
+      await opts.exec("RESET dbx_statement_timeout_ms");
+    }
     return true;
   }
   if (dialect === "hana") {
