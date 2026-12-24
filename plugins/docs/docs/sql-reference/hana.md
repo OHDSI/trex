@@ -109,6 +109,14 @@ read-only unless attached with `WRITABLE true` (see
   per table. A table created in HANA after its schema was read is found by
   reading the schema again. A table's columns are fixed when it is first used
   and kept until `DETACH`.
+- **Row counts** (`SYS.M_TABLES.RECORD_COUNT`) are read with the columns, one
+  query per schema, and given to the optimizer as each table's estimated row
+  count (`EXPLAIN` shows `~<n> rows` on the scan), so it can pick the smaller
+  side of a join as the hash table. `M_TABLES` shows a user the tables they
+  hold a privilege on. Views, tables whose count cannot be read, and a schema
+  whose `M_TABLES` query fails get no estimate; reads are not affected. Set
+  `TREX_HANA_CARDINALITY=off` to leave the estimates out (see
+  [`TREX_HANA_CARDINALITY`](#trex_hana_cardinality)).
 - A table whose columns cannot be read from the catalog (no privilege on the
   `SYS` views, a server older than data format version 8) or whose column
   types cannot be mapped with certainty (spatial types, `BINTEXT`, arrays,
@@ -194,7 +202,7 @@ attaches every one of them with `WRITABLE true`.
 
 ## Functions
 
-### `trex_hana_scan(query, url [, session_id])`
+### `trex_hana_scan(query, url [, session_id] [, cardinality])`
 
 Run a SQL query against HANA and return the results as a Trex table.
 Without `session_id`, connections are one-shot. Supplying one reuses that
@@ -206,6 +214,7 @@ session's HANA connection, so session-local state survives between statements:
 | query | VARCHAR | SAP HANA SQL. The remote side parses it, so use HANA syntax. |
 | url | VARCHAR | `hdbsqls://...` connection URL. |
 | session_id | VARCHAR | Optional named parameter identifying a pooled HANA session. |
+| cardinality | BIGINT | Optional named parameter: the row count the optimizer assumes for the result. An attached catalog sets it to the table's row count. Ignored when `TREX_HANA_CARDINALITY=off`. |
 
 **Returns:** TABLE (dynamic columns from the query schema).
 
@@ -370,6 +379,18 @@ hash, never the statement's text, its literals, parameter values or HANA's
 error text.
 
 See `plugins/hana/README.md` for what is pushed and what declines.
+
+### `TREX_HANA_CARDINALITY`
+
+Whether tables of an attached HANA catalog carry a row-count estimate, read
+once per process:
+
+| Value | Behaviour |
+|---|---|
+| `on` (default; also when unset) | Read `SYS.M_TABLES` row counts with each schema's columns and pass them to the scan. |
+| `off` | No row-count query; every scan of an attached table is estimated as the engine's default. The `cardinality` argument of `trex_hana_scan` is ignored. |
+
+Any other value turns the estimates off, with one warning.
 
 ## Operational notes
 
