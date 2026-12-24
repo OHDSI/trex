@@ -41,14 +41,17 @@ const SECRET_SQL_KEYS = ["password", "passwd", "secret", "token", "credential", 
 
 /**
  * Strip credential values out of a DuckDB/libpq error string before it is
- * returned to a caller or logged. The postgres ATTACH below embeds the
- * decrypted source password in its connection string, and DuckDB echoes the
- * whole DSN back in "Unable to connect to Postgres at ..." errors.
+ * returned to a caller or logged. The statements below that create secrets
+ * carry decrypted source passwords, and DuckDB echoes a failing statement and
+ * the whole DSN back in its errors ("Unable to connect to Postgres at ...").
  * Mirrors redactSecrets() in plugins/runtime/ext/trex/js/trex_lib.js, plus the
  * Snowflake PEM/passphrase clauses that use `KEY '...'` rather than `key=...`.
  */
 export function redactSecrets(text: string): string {
   let out = text;
+  // A password SQL literal, '' escapes included: CREATE SECRET ... (TYPE postgres, PASSWORD 'pw'). Before the
+  // key=value pass, which stops at the first quote.
+  out = out.replace(/(\bPASSWORD\s*=?\s*)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
   for (const key of SECRET_SQL_KEYS) {
     out = out.replace(
       new RegExp(`(${key}\\s*[=:]\\s*)('[^']*'|"[^"]*"|[^\\s'",;)]+)`, "gi"),
@@ -203,12 +206,24 @@ export function hanaExtrasFromRow(dbExtra: unknown): Pick<
  * by the URL validator.
  */
 export function hanaConnectionUrl(c: SourceCredential): string {
+  return hanaUrl(c, `${c.adminUsername}:${c.adminPassword}`);
+}
+
+/**
+ * hanaConnectionUrl without the password, for `ATTACH ... (TYPE hana, SECRET ...)`: the extension takes the
+ * password from the secret, so duckdb_databases().path never shows it.
+ */
+export function hanaAttachUrl(c: SourceCredential): string {
+  return hanaUrl(c, c.adminUsername);
+}
+
+function hanaUrl(c: SourceCredential, userinfo: string): string {
   const params = [`db=${c.name}`];
   if (c.hanaTls && c.hanaValidateCertificate === false) {
     params.push("insecure_omit_server_certificate_check");
   }
   const scheme = c.hanaTls ? "hdbsqls" : "hdbsql";
-  return `${scheme}://${c.adminUsername}:${c.adminPassword}@${c.host}:${c.port}/${c.name}?${params.join("&")}`;
+  return `${scheme}://${userinfo}@${c.host}:${c.port}/${c.name}?${params.join("&")}`;
 }
 
 export function bigqueryCredentialsFromRow(dbExtra: unknown): Record<string, unknown> | undefined {
@@ -263,16 +278,26 @@ export async function ensureSourceAttached(
   const alias = `${c.id}${SRCDB_SUFFIX}`;
   const dialect = normalizeDialect(c.dialect);
   if (dialect === "postgres") {
-    // Credentials are quote-escaped because they're interpolated inside the
-    // single-quoted DuckDB ATTACH connection string. Identifier alias is
-    // already validated above.
+    // Credentials are quote-escaped because they're interpolated inside
+    // single-quoted DuckDB strings. Identifier alias is already validated above.
+    // The password goes into a secret, so it never shows in the path that
+    // duckdb_databases() reports to every SQL user. The attached catalog keeps
+    // the connection string it built, so the secret is dropped right after:
+    // left in place, any SQL user could name it in an ATTACH to another host,
+    // which would then be sent the password.
     const host = sqlQuote(c.host);
     const name = sqlQuote(c.name);
     const user = sqlQuote(c.adminUsername);
-    const password = sqlQuote(c.adminPassword);
-    const sql =
-      `ATTACH IF NOT EXISTS 'host=${host} port=${c.port} dbname=${name} user=${user} password=${password}' AS ${alias} (TYPE postgres)`;
-    await opts.exec(sql);
+    await opts.exec(
+      `CREATE OR REPLACE SECRET ${alias}_secret (TYPE postgres, PASSWORD '${sqlQuote(c.adminPassword)}')`,
+    );
+    try {
+      await opts.exec(
+        `ATTACH IF NOT EXISTS 'host=${host} port=${c.port} dbname=${name} user=${user}' AS ${alias} (TYPE postgres, SECRET ${alias}_secret)`,
+      );
+    } finally {
+      await opts.exec(`DROP SECRET IF EXISTS ${alias}_secret`);
+    }
     return true;
   }
   if (dialect === "bigquery") {
@@ -340,7 +365,14 @@ export async function ensureSourceAttached(
     // `<id>__srcdb.<schema>`. Every session routed to this server copies the
     // whole catalog, so limiting it keeps those sessions cheap. The catalog
     // is read-only (reads go through trex_hana_scan) unless TREX_HANA_WRITABLE=true.
-    const attachOptions = ["TYPE hana"];
+    // The URL with the password goes into a secret the hana extension keeps;
+    // the ATTACH names it without, since duckdb_databases() shows every SQL
+    // user the path.
+    const secretName = `${alias}_secret`;
+    await opts.exec(
+      `SELECT * FROM trex_hana_create_secret('${secretName}', url = '${sqlQuote(hanaConnectionUrl(c))}')`,
+    );
+    const attachOptions = ["TYPE hana", `SECRET '${secretName}'`];
     if (c.hanaSchemas?.length) {
       attachOptions.push(`SCHEMAS '${sqlQuote(c.hanaSchemas.join(","))}'`);
     }
@@ -348,7 +380,7 @@ export async function ensureSourceAttached(
       attachOptions.push("WRITABLE true");
     }
     await opts.exec(
-      `ATTACH IF NOT EXISTS '${sqlQuote(hanaConnectionUrl(c))}' AS ${alias} (${attachOptions.join(", ")})`,
+      `ATTACH IF NOT EXISTS '${sqlQuote(hanaAttachUrl(c))}' AS ${alias} (${attachOptions.join(", ")})`,
     );
     return true;
   }
