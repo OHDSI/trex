@@ -400,14 +400,19 @@ export async function ensureSourceAttached(
     // token or client secret takes effect only after a Trex restart.
     const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
     // ATTACH waits for a stopped warehouse to start, with no limit by default, and
-    // the exec is synchronous. Cap the wait, then reset so queries keep no limit.
+    // the exec is synchronous. Cap the wait, then put back the previous value
+    // (RESET would drop an operator's SET GLOBAL to the extension default).
+    const rows = await opts.exec("SELECT current_setting('dbx_statement_timeout_ms') AS v");
+    const previous = Number((rows as Array<{ v?: unknown }> | undefined)?.[0]?.v);
     await opts.exec(`SET dbx_statement_timeout_ms = ${DATABRICKS_ATTACH_TIMEOUT_MS}`);
     try {
       await opts.exec(
         `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
       );
     } finally {
-      await opts.exec("RESET dbx_statement_timeout_ms");
+      await opts.exec(
+        `SET dbx_statement_timeout_ms = ${Number.isInteger(previous) && previous >= 0 ? previous : 0}`,
+      );
     }
     return true;
   }

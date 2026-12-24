@@ -24,6 +24,7 @@ function captureSql(c: SourceCredential): Promise<string[]> {
   const calls: string[] = [];
   const exec = (sql: string) => {
     calls.push(sql);
+    return sql.startsWith("SELECT current_setting") ? [{ v: 0 }] : [];
   };
   return ensureSourceAttached(c, { exec }).then(() => calls);
 }
@@ -537,20 +538,33 @@ Deno.test("databricks with a PAT creates a TOKEN secret and attaches WRITABLE", 
   assertEquals(await captureSql(dbxBase), [
     "LOAD databricks",
     "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'adb-123.azuredatabricks.net', WAREHOUSE_ID 'wh123', TOKEN 'dapi-secret')",
+    "SELECT current_setting('dbx_statement_timeout_ms') AS v",
     "SET dbx_statement_timeout_ms = 30000",
     "ATTACH IF NOT EXISTS 'omop_catalog' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)",
-    "RESET dbx_statement_timeout_ms",
+    "SET dbx_statement_timeout_ms = 0",
   ]);
 });
 
-Deno.test("databricks resets the statement timeout when the ATTACH fails", async () => {
+Deno.test("databricks restores the statement timeout when the ATTACH fails", async () => {
   const calls: string[] = [];
   const exec = (sql: string) => {
     calls.push(sql);
     if (sql.startsWith("ATTACH")) throw new Error("warehouse did not start");
+    return sql.startsWith("SELECT current_setting") ? [{ v: 0 }] : [];
   };
   await assertRejects(() => ensureSourceAttached(dbxBase, { exec }), Error, "warehouse did not start");
-  assertEquals(calls.at(-1), "RESET dbx_statement_timeout_ms");
+  assertEquals(calls.at(-1), "SET dbx_statement_timeout_ms = 0");
+});
+
+Deno.test("databricks restores an operator's global timeout instead of the default", async () => {
+  const calls: string[] = [];
+  const exec = (sql: string) => {
+    calls.push(sql);
+    return sql.startsWith("SELECT current_setting") ? [{ v: "120000" }] : [];
+  };
+  await ensureSourceAttached(dbxBase, { exec });
+  assertEquals(calls.at(-1), "SET dbx_statement_timeout_ms = 120000");
+  assertEquals(calls.some((c) => c.startsWith("RESET")), false);
 });
 
 Deno.test("databricks with a blank username refuses to attach", async () => {
@@ -569,7 +583,7 @@ Deno.test("databricks adds SCHEMA when set and quote-escapes values", async () =
   const calls = await captureSql({ ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" });
   assertEquals(calls[1].includes("TOKEN 'a''b'"), true);
   assertEquals(
-    calls[3],
+    calls[4],
     "ATTACH IF NOT EXISTS 'o''cat' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret, SCHEMA 'cdm')",
   );
 });
@@ -604,7 +618,7 @@ Deno.test("databricks d2e and native paths emit the same SECRET and ATTACH", asy
     { ...dbxBase, adminUsername: "sp-client-id", adminPassword: "sp-secret" },
     { ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" },
   ]) {
-    // Only the SECRET and ATTACH: LOAD and the timeout SET/RESET wrap them on both paths.
+    // Only the SECRET and ATTACH: LOAD and the timeout save/SET/restore wrap them on both paths.
     const d2e = (await captureSql(c)).filter((s) => /^(CREATE OR REPLACE SECRET|ATTACH)/.test(s));
     const native = buildDatabricksAttachSql(`${c.id}__srcdb`, {
       host: c.host,
