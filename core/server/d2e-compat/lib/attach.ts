@@ -56,7 +56,9 @@ export function redactSecrets(text: string): string {
     );
   }
   // Snowflake: PRIVATE_KEY '-----BEGIN ...', PRIVATE_KEY_PASSPHRASE 'pp'.
-  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
+  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
+  // Databricks: TOKEN 'dapi...', CLIENT_SECRET '...' (space-separated, no `=`).
+  out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
   // BigQuery: SERVICE_ACCOUNT_JSON '{...}', with '' escapes inside the literal.
   out = out.replace(/(SERVICE_ACCOUNT_JSON\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
   // URI userinfo: scheme://user:secret@host
@@ -74,6 +76,11 @@ export function normalizeDialect(dialect: string | null | undefined): string {
   const d = (dialect ?? "").trim().toLowerCase();
   return d === "postgresql" ? "postgres" : d;
 }
+
+/** Longest a Databricks ATTACH may wait for a stopped SQL warehouse to start
+ *  (a measured serverless cold start took about 8 s). Same cap as the native
+ *  #add_databricks in plugins/runtime/ext/trex/js/trex_lib.js. */
+export const DATABRICKS_ATTACH_TIMEOUT_MS = 30_000;
 
 export type ExecFn = (sql: string) => Promise<unknown> | unknown;
 
@@ -118,7 +125,7 @@ export async function ensureCacheAttached(
 
 export interface SourceCredential {
   id: string;
-  dialect: "postgres" | "bigquery" | "snowflake" | string;
+  dialect: "postgres" | "bigquery" | "snowflake" | "databricks" | string;
   host: string;
   port?: number;
   name: string;
@@ -154,6 +161,24 @@ export function extraFields(dbExtra: unknown): Record<string, unknown> {
     return inner as Record<string, unknown>;
   }
   return extra as Record<string, unknown>;
+}
+
+/**
+ * Databricks extras from `extra`: `warehouse` = SQL warehouse id (required),
+ * `schema` = optional default schema. Credentials stay in the normal columns:
+ * host = workspace host, databaseName = Unity Catalog catalog,
+ * username "token" + password = personal access token, or
+ * username = service-principal client id + password = client secret.
+ */
+export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse" | "schema"> {
+  // deno-lint-ignore no-explicit-any
+  const extra: any = extraFields(dbExtra);
+  // Stored JSON may hold a number; sqlQuote needs a string.
+  const warehouse = extra.warehouse ?? extra.warehouseId;
+  return {
+    warehouse: warehouse == null ? undefined : String(warehouse),
+    schema: extra.schema == null ? undefined : String(extra.schema),
+  };
 }
 
 export function snowflakeExtrasFromRow(dbExtra: unknown): Pick<
@@ -333,6 +358,57 @@ export async function ensureSourceAttached(
     await opts.exec(
       `ATTACH IF NOT EXISTS '' AS ${alias} (TYPE snowflake, SECRET ${secretName}, READ_ONLY)`,
     );
+    return true;
+  }
+  if (dialect === "databricks") {
+    // Community `databricks` extension (altertable-ai/duckdb-databricks): one
+    // ATTACH = one Unity Catalog catalog, through the SQL Statement Execution API
+    // of a SQL warehouse. Attached WRITABLE (no READ_ONLY), like postgres: d2e
+    // writes cohort / DC results to the source via `<id>__srcdb` (#3142).
+    if (!c.warehouse) {
+      throw new Error(`databricks source ${c.id} has no SQL warehouse id in extra`);
+    }
+    if (!c.adminPassword) {
+      throw new Error(`databricks source ${c.id} has no token or client secret`);
+    }
+    // Not autoloaded (community extension): preinstalled in the image, else install.
+    try {
+      await opts.exec("LOAD databricks");
+    } catch (_e) {
+      await opts.exec("INSTALL databricks FROM community");
+      await opts.exec("LOAD databricks");
+    }
+    const user = (c.adminUsername ?? "").trim();
+    if (!user) {
+      throw new Error(`databricks source ${c.id} has no username ('token' for a PAT, or the client id)`);
+    }
+    const secretName = `${alias}_secret`;
+    const parts = [
+      `TYPE databricks`,
+      `HOST '${sqlQuote(c.host)}'`,
+      `WAREHOUSE_ID '${sqlQuote(c.warehouse)}'`,
+    ];
+    // Same convention as the Databricks JDBC driver: user "token" = PAT.
+    if (user.toLowerCase() === "token") {
+      parts.push(`TOKEN '${sqlQuote(c.adminPassword)}'`);
+    } else {
+      parts.push(`CLIENT_ID '${sqlQuote(user)}'`, `CLIENT_SECRET '${sqlQuote(c.adminPassword)}'`);
+    }
+    await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
+    // The extension copies the secret into the catalog at ATTACH time, and
+    // IF NOT EXISTS skips a catalog that is already attached. So a rotated
+    // token or client secret takes effect only after a Trex restart.
+    const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
+    // ATTACH waits for a stopped warehouse to start, with no limit by default, and
+    // the exec is synchronous. Cap the wait, then reset so queries keep no limit.
+    await opts.exec(`SET dbx_statement_timeout_ms = ${DATABRICKS_ATTACH_TIMEOUT_MS}`);
+    try {
+      await opts.exec(
+        `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
+      );
+    } finally {
+      await opts.exec("RESET dbx_statement_timeout_ms");
+    }
     return true;
   }
   if (dialect === "hana") {

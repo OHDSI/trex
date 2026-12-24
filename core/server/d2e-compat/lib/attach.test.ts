@@ -2,6 +2,7 @@ import { assertEquals, assertRejects } from "jsr:@std/assert";
 import {
   bigqueryCredentialsFromRow,
   bigquerySecretSql,
+  databricksExtrasFromRow,
   ensureCacheAttached,
   ensureSourceAttached,
   extraFields,
@@ -16,6 +17,8 @@ import {
   writeGoogleCredentials,
   type SourceCredential,
 } from "./attach.ts";
+// Test-only import: the native builder ships in the trex binary, not in the core eszip.
+import { buildDatabricksAttachSql } from "../../../../plugins/runtime/ext/trex/js/redact.js";
 
 function captureSql(c: SourceCredential): Promise<string[]> {
   const calls: string[] = [];
@@ -518,4 +521,123 @@ Deno.test("removeGoogleCredentials leaves a file trex did not write", async () =
     await removeGoogleCredentials();
     assertEquals(await exists(path), true);
   });
+});
+
+const dbxBase: SourceCredential = {
+  id: "dbx",
+  dialect: "databricks",
+  host: "adb-123.azuredatabricks.net",
+  name: "omop_catalog",
+  adminUsername: "token",
+  adminPassword: "dapi-secret",
+  warehouse: "wh123",
+};
+
+Deno.test("databricks with a PAT creates a TOKEN secret and attaches WRITABLE", async () => {
+  assertEquals(await captureSql(dbxBase), [
+    "LOAD databricks",
+    "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'adb-123.azuredatabricks.net', WAREHOUSE_ID 'wh123', TOKEN 'dapi-secret')",
+    "SET dbx_statement_timeout_ms = 30000",
+    "ATTACH IF NOT EXISTS 'omop_catalog' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)",
+    "RESET dbx_statement_timeout_ms",
+  ]);
+});
+
+Deno.test("databricks resets the statement timeout when the ATTACH fails", async () => {
+  const calls: string[] = [];
+  const exec = (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("ATTACH")) throw new Error("warehouse did not start");
+  };
+  await assertRejects(() => ensureSourceAttached(dbxBase, { exec }), Error, "warehouse did not start");
+  assertEquals(calls.at(-1), "RESET dbx_statement_timeout_ms");
+});
+
+Deno.test("databricks with a blank username refuses to attach", async () => {
+  await assertRejects(() => captureSql({ ...dbxBase, adminUsername: " " }), Error, "no username");
+});
+
+Deno.test("databricks with a client id uses service-principal auth", async () => {
+  const calls = await captureSql({ ...dbxBase, adminUsername: "sp-client-id", adminPassword: "sp-secret" });
+  assertEquals(
+    calls[1],
+    "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'adb-123.azuredatabricks.net', WAREHOUSE_ID 'wh123', CLIENT_ID 'sp-client-id', CLIENT_SECRET 'sp-secret')",
+  );
+});
+
+Deno.test("databricks adds SCHEMA when set and quote-escapes values", async () => {
+  const calls = await captureSql({ ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" });
+  assertEquals(calls[1].includes("TOKEN 'a''b'"), true);
+  assertEquals(
+    calls[3],
+    "ATTACH IF NOT EXISTS 'o''cat' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret, SCHEMA 'cdm')",
+  );
+});
+
+Deno.test("databricks never attaches READ_ONLY", async () => {
+  const calls = await captureSql(dbxBase);
+  assertEquals(calls.some((c) => c.includes("READ_ONLY")), false);
+});
+
+Deno.test("databricks falls back to a community install when LOAD fails", async () => {
+  const calls: string[] = [];
+  let first = true;
+  const exec = (sql: string) => {
+    calls.push(sql);
+    if (sql === "LOAD databricks" && first) {
+      first = false;
+      throw new Error("not installed");
+    }
+  };
+  await ensureSourceAttached(dbxBase, { exec });
+  assertEquals(calls.slice(0, 3), ["LOAD databricks", "INSTALL databricks FROM community", "LOAD databricks"]);
+});
+
+Deno.test("databricks without a warehouse id or secret refuses to attach", async () => {
+  await assertRejects(() => captureSql({ ...dbxBase, warehouse: undefined }), Error, "no SQL warehouse id");
+  await assertRejects(() => captureSql({ ...dbxBase, adminPassword: "" }), Error, "no token or client secret");
+});
+
+Deno.test("databricks d2e and native paths emit the same SECRET and ATTACH", async () => {
+  for (const c of [
+    dbxBase,
+    { ...dbxBase, adminUsername: "sp-client-id", adminPassword: "sp-secret" },
+    { ...dbxBase, name: "o'cat", schema: "cdm", adminPassword: "a'b" },
+  ]) {
+    // Only the SECRET and ATTACH: LOAD and the timeout SET/RESET wrap them on both paths.
+    const d2e = (await captureSql(c)).filter((s) => /^(CREATE OR REPLACE SECRET|ATTACH)/.test(s));
+    const native = buildDatabricksAttachSql(`${c.id}__srcdb`, {
+      host: c.host,
+      catalog: c.name,
+      warehouse: c.warehouse,
+      schema: c.schema,
+      user: c.adminUsername,
+      secret: c.adminPassword,
+    });
+    assertEquals(d2e, native);
+  }
+});
+
+Deno.test("databricksExtrasFromRow reads warehouse / warehouseId and schema", () => {
+  assertEquals(databricksExtrasFromRow({ Internal: { warehouse: "wh1", schema: "cdm" } }), { warehouse: "wh1", schema: "cdm" });
+  assertEquals(databricksExtrasFromRow({ warehouseId: "wh2" }), { warehouse: "wh2", schema: undefined });
+  assertEquals(databricksExtrasFromRow(null), { warehouse: undefined, schema: undefined });
+  assertEquals(databricksExtrasFromRow({ warehouse: 123, schema: 5 }), { warehouse: "123", schema: "5" });
+});
+
+Deno.test("redactSecrets strips databricks TOKEN and CLIENT_SECRET clauses", () => {
+  const out = redactSecrets("CREATE SECRET s (TYPE databricks, TOKEN 'dapi123', CLIENT_ID 'id', CLIENT_SECRET 'shh')");
+  assertEquals(out.includes("dapi123"), false);
+  assertEquals(out.includes("shh"), false);
+  assertEquals(out.includes("CLIENT_ID 'id'"), true);
+});
+
+Deno.test("redactSecrets hides the whole secret when it contains an escaped quote", () => {
+  const out = redactSecrets(
+    "CREATE SECRET s (TYPE databricks, TOKEN 'dapi''tail', CLIENT_SECRET 'ab''cd', PRIVATE_KEY 'k''ey')",
+  );
+  assertEquals(out.includes("tail"), false, out);
+  assertEquals(out.includes("cd"), false, out);
+  assertEquals(out.includes("ey'"), false, out);
+  assertEquals(out.includes("TOKEN [REDACTED], CLIENT_SECRET [REDACTED], PRIVATE_KEY [REDACTED]"), true, out);
 });

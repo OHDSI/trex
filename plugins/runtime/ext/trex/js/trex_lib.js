@@ -8,7 +8,7 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildPostgresAttachSql, redactSecrets } from "ext:trex/redact.js";
+import { buildDatabricksAttachSql, buildPostgresAttachSql, extraFields, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 
 const ops = core.ops;
@@ -164,6 +164,26 @@ export class DatabaseManager {
         );
 	}
 
+	#add_databricks(name, credentials) {
+		// Preinstalled in the image; install only when LOAD fails (e.g. a dev build).
+		try {
+			op_execute_query("memory","LOAD databricks",[]);
+		} catch (_e) {
+			op_execute_query("memory","INSTALL databricks FROM community",[]);
+			op_execute_query("memory","LOAD databricks",[]);
+		}
+		// ATTACH waits for a stopped warehouse to start, with no limit by default, and
+		// this call is synchronous. Cap the wait, then reset so queries keep no limit.
+		op_execute_query("memory", "SET dbx_statement_timeout_ms = 30000", []);
+		try {
+			for (const sql of buildDatabricksAttachSql(name, credentials)) {
+				op_execute_query("memory", sql, []);
+			}
+		} finally {
+			op_execute_query("memory", "RESET dbx_statement_timeout_ms", []);
+		}
+	}
+
 	#add_duckdb(
 		name
     ) {
@@ -203,6 +223,23 @@ export class DatabaseManager {
 					const key = `${c.id}`
 					if(!(key in this.getPublications())) {
 						this.#add_bigquery(`${key}__srcdb`, {project: c.host, dataset: c.name});
+						const pub = this.getPublications();
+						pub[key] = true;
+						this.#setPublications(pub);
+					}
+				} else if (c.dialect == 'databricks') {
+					console.log(`TREX ADD DATABRICKS ${c.id}`)
+					const key = `${c.id}`
+					if(!(key in this.getPublications())) {
+						const extra = extraFields(c.extra ?? c.db_extra);
+						this.#add_databricks(`${key}__srcdb`, {
+							host: c.host,
+							catalog: c.name,
+							warehouse: extra.warehouse ?? extra.warehouseId,
+							schema: extra.schema,
+							user: adminCredentials?.username,
+							secret: adminCredentials?.password,
+						});
 						const pub = this.getPublications();
 						pub[key] = true;
 						this.#setPublications(pub);
