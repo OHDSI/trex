@@ -28,6 +28,26 @@ Postgres instead of the bundled one, it must run with `wal_level = logical`
 `DATABASE_URL` needs the `REPLICATION` attribute so trex can open its logical
 replication slot.
 
+### Reload local D2E functions after source edits
+
+Mount the D2E functions source at the registered plugin directory and set this
+environment variable on the local trex service, then recreate the service once.
+
+```yaml
+environment:
+  WATCH: '{"demo":true,"jobplugins":true}'
+```
+
+Keys are function directory names under `@data2evidence/d2e-functions`.
+Use `WATCH: "true"` for all D2E functions. Leave it unset in production.
+
+The first request builds from source. Later requests check file metadata in the
+function and `_shared` directories, the import map and root `deno.json` and
+`package.json`. An edit rebuilds the worker on the next request and resets
+its in-memory state. Dependencies under `node_modules` and prebuilt eszip
+bundles are ignored. Restart trex for changes to route registrations.
+DevX workspace overrides still create a fresh worker on every request.
+
 ## What you get
 
 - **Auth**: signup, sign-in, magic links, OAuth/OIDC, sessions, API keys.
