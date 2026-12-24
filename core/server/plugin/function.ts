@@ -10,6 +10,7 @@ import { apiLimiter } from "../middleware/rate-limit.ts";
 import { buildDatabaseCredentials, getRegistrationEpoch } from "../d2e-compat/dbm-sync.ts";
 import { d2eWorkerEnv } from "./d2e-worker-env.ts";
 import { ensureAuthKeys } from "../auth/api-keys.ts";
+import { serializeHotReload, watchEnabled, WatchedWorkers } from "./function-watch.ts";
 import { deferInit } from "./deferred-init.ts";
 import {
   devxWorkspaceDir,
@@ -283,18 +284,10 @@ function isStreamingContentType(contentType: string): boolean {
   return contentType.includes("text/event-stream") || contentType.includes("application/x-ndjson");
 }
 
-// Serialize hot-reload worker (re)creation per servicePath. A forceCreate worker
-// recompiles the function into the shared /var/tmp/sb-compile-trex/<fn> dir, so
-// two parallel requests recreating the SAME function at once would race and
-// clobber each other's build. Chain them per path so each waits its turn; the
-// fetch runs once the worker exists. Bounded: one tail-promise per servicePath.
-const _hotReloadGate = new Map<string, Promise<unknown>>();
-function serializeHotReload<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const prev = _hotReloadGate.get(key) ?? Promise.resolve();
-  const run = prev.then(task, task); // run after the previous holder settles (ok or error)
-  _hotReloadGate.set(key, run.then(() => {}, () => {}));
-  return run;
-}
+type FunctionWorker = {
+  fetch(req: globalThis.Request, options: { signal: AbortSignal }): Promise<globalThis.Response>;
+};
+const watchedWorkers = new WatchedWorkers<FunctionWorker>();
 
 async function _callWorker(
   req: globalThis.Request,
@@ -357,7 +350,10 @@ async function _callWorker(
   const _wsDir = devxWorkspaceDir();
   const _hotReload = devxOverride || (Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
     (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir)));
-  if (_hotReload) forceCreate = true;
+  // Local WATCH reuses DevX source builds, without enabling serve-from
+  // or changing DevX's own fresh-worker-per-request contract.
+  const watched = !_hotReload && watchEnabled(Deno.env.get("WATCH"), pluginName, fncfg.function);
+  const fromSource = _hotReload || watched;
 
   const options: any = {
     servicePath,
@@ -375,10 +371,10 @@ async function _callWorker(
     // Hot-reload needs BOTH a fresh worker (forceCreate) AND a source re-read:
     // with the module cache on, a fresh worker still loads the cached module, so
     // the file edit is invisible. Bypass the cache only for hot-reloaded workers.
-    noModuleCache: _hotReload,
+    noModuleCache: fromSource,
     importMapPath: imports,
     envVars: _myenv,
-    forceCreate,
+    forceCreate: fromSource || forceCreate,
     netAccessDisabled: false,
     cpuTimeSoftLimitMs: fncfg.cpuTimeSoftLimitMs ?? 60_000_000,
     cpuTimeHardLimitMs: fncfg.cpuTimeHardLimitMs ?? 120_000_000,
@@ -403,7 +399,7 @@ async function _callWorker(
     },
   };
 
-  if (fncfg.eszip && !_hotReload) {
+  if (fncfg.eszip && !fromSource) {
     // Prebuilt eszip; fall back to source if absent (e.g. unbundled dev plugin).
     // Skipped under hot-reload so edits to source are always what runs.
     try {
@@ -420,20 +416,29 @@ async function _callWorker(
   const fetchSignal = signal ?? new AbortController().signal;
 
   // deno-lint-ignore no-explicit-any
-  const spawn = () => (globalThis as any).EdgeRuntime.userWorkers.create(options);
-  // Under hot-reload every request forceCreates a fresh worker (recompile), so
-  // serialize creation per servicePath; otherwise reuse the pool as before.
-  const makeWorker = () => (_hotReload ? serializeHotReload(servicePath, spawn) : spawn());
+  const spawn = (): Promise<FunctionWorker> => (globalThis as any).EdgeRuntime.userWorkers.create(options);
+  const makeWorker = () => {
+    if (watched) return watchedWorkers.acquire(servicePath, dir, imports, forceCreate, spawn);
+    return _hotReload ? serializeHotReload(servicePath, spawn) : spawn();
+  };
+  let current: FunctionWorker | undefined;
+  // A watched handle may have expired between calls. Keep the request body
+  // available for the existing single retry if the pool rejects that handle.
+  const retryReq = watched && req.body ? req.clone() : req;
   try {
-    const worker = await makeWorker();
-    return await worker.fetch(req, { signal: fetchSignal });
+    current = await makeWorker();
+    return await current.fetch(req, { signal: fetchSignal });
   } catch (e: any) {
-    // Retry once on WorkerRequestCancelled, same as before — but only if
-    // the caller's own signal isn't already aborted (client gone): retrying
-    // a dead request just wastes a worker slot on a response nobody reads.
-    if (e instanceof (Deno.errors as any).WorkerRequestCancelled && !fetchSignal.aborted) {
-      const worker = await makeWorker();
-      return await worker.fetch(req, { signal: fetchSignal });
+    const expired = watched && current && (e?.message === "user worker not available" ||
+      e?.message === "request cannot be handled because the worker has already retired");
+    const Cancelled = (Deno.errors as any).WorkerRequestCancelled;
+    const cancelled = Cancelled && e instanceof Cancelled;
+    if (expired || cancelled) {
+      if (watched && current) watchedWorkers.invalidate(servicePath, current);
+      if (!fetchSignal.aborted) {
+        const worker = await makeWorker();
+        return await worker.fetch(retryReq, { signal: fetchSignal });
+      }
     }
     console.error("Worker call error:", e);
     return new globalThis.Response(JSON.stringify({ msg: e.toString() }), {
