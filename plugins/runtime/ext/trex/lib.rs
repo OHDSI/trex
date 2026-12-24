@@ -1342,8 +1342,8 @@ deno_core::extension!(
     // lazy-loaded as it was not included in the binary" and the whole
     // `Trex` namespace silently collapses to `{}`.
     //
-    // All four files go here, not just the entry point: `trex_lib.js`
-    // statically imports the other three, and those imports are resolved by
+    // All files go here, not just the entry point: `trex_lib.js`
+    // statically imports its dependencies, and those imports are resolved by
     // `LazyEsmModuleLoader`, which likewise only sees `lazy_loaded_esm`
     // sources. (Same reason `ext/node` registers `internal_binding/mod.ts`
     // as `lazy_loaded_esm`.) That loader also has no `ext:`-relative
@@ -1360,6 +1360,7 @@ deno_core::extension!(
         "dbconnection.js",
         "db_resolve.js",
         "hana_sql.js",
+        "query_params.js",
         "redact.js"
     ]
 );
