@@ -173,14 +173,24 @@ export class DatabaseManager {
 			op_execute_query("memory","LOAD databricks",[]);
 		}
 		// ATTACH waits for a stopped warehouse to start, with no limit by default, and
-		// this call is synchronous. Cap the wait, then reset so queries keep no limit.
-		op_execute_query("memory", "SET dbx_statement_timeout_ms = 30000", []);
+		// this call is synchronous. Cap the wait, then put back the previous value.
+		// One session for all of it: op_execute_query gives each non-SELECT its own
+		// short-lived session, so a SET there would be gone before the ATTACH runs.
+		const sid = op_create_session();
 		try {
-			for (const sql of buildDatabricksAttachSql(name, credentials)) {
-				op_execute_query("memory", sql, []);
+			const run = (sql) => JSON.parse(op_execute_query_session(sid, "memory", sql, []));
+			const [row] = run("SELECT current_setting('dbx_statement_timeout_ms') AS v");
+			const previous = Number(row?.v);
+			run("SET dbx_statement_timeout_ms = 30000");
+			try {
+				for (const sql of buildDatabricksAttachSql(name, credentials)) {
+					run(sql);
+				}
+			} finally {
+				run(`SET dbx_statement_timeout_ms = ${Number.isInteger(previous) && previous >= 0 ? previous : 0}`);
 			}
 		} finally {
-			op_execute_query("memory", "RESET dbx_statement_timeout_ms", []);
+			op_destroy_session(sid);
 		}
 	}
 
