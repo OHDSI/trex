@@ -5,7 +5,6 @@
 use duckdb_neo::{
     expression::{Expression, ExpressionType},
     logical_type::LogicalTypeID as LogicalTypeId,
-    table_function::PushdownData,
     value::Value,
 };
 
@@ -82,21 +81,40 @@ fn literal(value: &Value) -> Option<String> {
     }
 }
 
-/// The columns a pushed filter may reference: names by bind-declared index, `None` for a column HANA would not
-/// compare the way the engine does.
+/// The width of a signed integer type, `None` for any other type.
+fn integer_width(type_id: LogicalTypeId) -> Option<u8> {
+    match type_id {
+        LogicalTypeId::TinyInt => Some(1),
+        LogicalTypeId::SmallInt => Some(2),
+        LogicalTypeId::Integer => Some(4),
+        LogicalTypeId::BigInt => Some(8),
+        LogicalTypeId::HugeInt => Some(16),
+        _ => None,
+    }
+}
+
+/// The most values a runtime join filter's `IN` list may carry into a HANA statement; a longer list is left to the
+/// engine, so that a join against many keys does not turn into a statement HANA struggles to parse.
+pub(crate) const MAX_RUNTIME_IN_LIST: usize = 1000;
+
+/// The columns a pushed filter may reference: names by bind-declared index, `false` in `filterable` for a column HANA
+/// would not compare the way the engine does. `resolve` maps a column reference of the filter to its bind-declared
+/// index, and `max_in_list` bounds the `IN` lists the filter may render.
 pub(crate) struct FilterColumns<'a> {
     pub names: &'a [String],
     pub filterable: &'a [bool],
+    pub resolve: &'a dyn Fn(usize) -> Option<usize>,
+    pub max_in_list: usize,
 }
 
 /// `expression` as an equivalent HANA predicate, or `None` when any part of it cannot be expressed exactly.
-pub(crate) fn filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_>, columns: &FilterColumns<'_>) -> Option<String> {
+pub(crate) fn filter_sql(expression: &Expression<'_>, columns: &FilterColumns<'_>) -> Option<String> {
     let children = expression.children().ok()?;
-    let child = |index: usize| filter_sql(children.get(index)?, pushdown, columns);
+    let child = |index: usize| filter_sql(children.get(index)?, columns);
     let binary = |operator: &str| (children.len() == 2).then(|| Some(format!("({} {operator} {})", child(0)?, child(1)?)))?;
     match expression.expression_type().ok()? {
         ExpressionType::BoundColumnRef => {
-            let index = pushdown.get_column_index(expression.reference_index().ok()?).ok()?;
+            let index = (columns.resolve)(expression.reference_index().ok()?)?;
             columns
                 .filterable
                 .get(index)
@@ -106,6 +124,13 @@ pub(crate) fn filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_
                 .map(|name| quote_identifier(name))
         }
         ExpressionType::ValueConstant => literal(&expression.get_constant_value().ok()?),
+        // A widening integer cast keeps every value, so the operand compares as the cast does: the engine puts one on
+        // a column that is joined with a wider integer column.
+        ExpressionType::OperatorCast if children.len() == 1 => {
+            let from = integer_width(children[0].return_type().ok()?.id().ok()?)?;
+            let to = integer_width(expression.return_type().ok()?.id().ok()?)?;
+            (to >= from).then(|| child(0))?
+        }
         ExpressionType::CompareEqual => binary("="),
         ExpressionType::CompareNotEqual => binary("<>"),
         ExpressionType::CompareLessThan => binary("<"),
@@ -113,7 +138,7 @@ pub(crate) fn filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_
         ExpressionType::CompareLessThanOrEqualTo => binary("<="),
         ExpressionType::CompareGreaterThanOrEqualTo => binary(">="),
         kind @ (ExpressionType::CompareIn | ExpressionType::CompareNotIn) => {
-            if children.len() < 2 {
+            if children.len() < 2 || children.len() - 1 > columns.max_in_list {
                 return None;
             }
             let candidates = (1..children.len()).map(child).collect::<Option<Vec<_>>>()?;
@@ -138,20 +163,20 @@ pub(crate) fn filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_
 /// A HANA predicate that every row matching `expression` satisfies, possibly matching more; the engine must still
 /// apply `expression` itself. `BETWEEN` widens to inclusive bounds, since the expression API does not report
 /// whether each bound is inclusive, and conjuncts that cannot be expressed are dropped.
-pub(crate) fn superset_filter_sql(expression: &Expression<'_>, pushdown: &PushdownData<'_>, columns: &FilterColumns<'_>) -> Option<String> {
-    if let Some(exact) = filter_sql(expression, pushdown, columns) {
+pub(crate) fn superset_filter_sql(expression: &Expression<'_>, columns: &FilterColumns<'_>) -> Option<String> {
+    if let Some(exact) = filter_sql(expression, columns) {
         return Some(exact);
     }
     let children = expression.children().ok()?;
     match expression.expression_type().ok()? {
         ExpressionType::CompareBetween if children.len() == 3 => {
-            let operand = |index: usize| filter_sql(&children[index], pushdown, columns);
+            let operand = |index: usize| filter_sql(&children[index], columns);
             let (value, lower, upper) = (operand(0)?, operand(1)?, operand(2)?);
             Some(format!("({value} >= {lower} AND {value} <= {upper})"))
         }
         ExpressionType::ConjunctionAnd => {
             let operands: Vec<String> =
-                children.iter().filter_map(|child| superset_filter_sql(child, pushdown, columns)).collect();
+                children.iter().filter_map(|child| superset_filter_sql(child, columns)).collect();
             (!operands.is_empty()).then(|| format!("({})", operands.join(" AND ")))
         }
         _ => None,

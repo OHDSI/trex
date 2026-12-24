@@ -728,6 +728,57 @@ def test_attach_pushes_filters_and_columns_to_hana(node_factory, monkeypatch):
         _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)
 
 
+JOIN_FILTER_SCHEMA = "TREX_TEST_JOIN_FILTER"
+
+
+def test_attach_pushes_join_keys_to_hana(node_factory, monkeypatch):
+    """A join hands the keys of its build side to the HANA scan on its probe side, so HANA returns only the rows
+    that can match: a scan that streamed the whole table would exceed HANA_MAX_ROWS."""
+    monkeypatch.setenv("HANA_MAX_ROWS", "5")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _hana_exec(node, f"DROP SCHEMA {JOIN_FILTER_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {JOIN_FILTER_SCHEMA}")
+    try:
+        _hana_exec(
+            node,
+            f"CREATE COLUMN TABLE {JOIN_FILTER_SCHEMA}.J1 (ID INTEGER, NAME NVARCHAR(20), CREATED DATE)",
+        )
+        _hana_exec(
+            node,
+            f"INSERT INTO {JOIN_FILTER_SCHEMA}.J1 "
+            "SELECT GENERATED_PERIOD_START, 'n' || TO_VARCHAR(GENERATED_PERIOD_START), "
+            "ADD_DAYS(TO_DATE('2024-01-01'), GENERATED_PERIOD_START) "
+            "FROM SERIES_GENERATE_INTEGER(1, 1, 51)",
+        )
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hj (TYPE hana, SCHEMA '{JOIN_FILTER_SCHEMA}')")
+        table = 'hj."J1"'
+        # Keep the plan fixed without cardinality estimates: the HANA table probes a hash join built on the keys.
+        node.execute("SET disabled_optimizers = 'join_order,build_side_probe_side'")
+        # A few keys reach HANA as an IN list.
+        assert node.execute(
+            f"SELECT j.NAME FROM {table} j JOIN (VALUES (3), (7), (40)) k(id) ON j.ID = k.id ORDER BY j.ID"
+        ) == [("n3",), ("n7",), ("n40",)]
+        # Keys joined as a wider integer type still reach HANA.
+        assert node.execute(
+            f"SELECT j.ID FROM {table} j JOIN (VALUES (3::BIGINT), (9::BIGINT)) k(id) ON j.ID = k.id ORDER BY 1"
+        ) == [(3,), (9,)]
+        # More keys than the engine lists (dynamic_or_filter_threshold) reach HANA as their range: 60 keys, of which
+        # ids 46 to 50 exist.
+        assert node.execute(
+            f"SELECT count(*) FROM {table} j JOIN range(46, 106) k(id) ON j.ID = k.id"
+        ) == [(5,)]
+        # A join on a DATE column, which the scan emits as text HANA would compare differently, stays in the engine,
+        # which then reads every row.
+        with pytest.raises(RuntimeError, match="HANA_MAX_ROWS"):
+            node.execute(
+                f"SELECT count(*) FROM {table} j JOIN (VALUES ('2024-01-10')) k(d) ON j.CREATED = k.d"
+            )
+    finally:
+        _detach(node, "hj")
+        _hana_exec(node, f"DROP SCHEMA {JOIN_FILTER_SCHEMA} CASCADE", ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Row-count estimates for tables of an attached catalog (TREX_HANA_CARDINALITY)
 # ---------------------------------------------------------------------------

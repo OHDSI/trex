@@ -889,3 +889,38 @@ fn test_pushdown_rewrite_binds_parameters() {
     hana_scan::attach_registry::unregister(&alias, generation);
     let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
 }
+
+/// The longest statement a scan issues for a join's runtime filters - an `IN` list of `MAX_RUNTIME_IN_LIST` (1000)
+/// keys next to a key range, over a widened integer column - runs on HANA and returns exactly the matching rows.
+#[test]
+fn test_runtime_join_filter_statement_runs_on_hana() {
+    common::setup();
+    let config = common::HanaTestConfig::new();
+    if config.should_skip {
+        println!("Skipping test_runtime_join_filter_statement_runs_on_hana: {}", config.skip_reason);
+        return;
+    }
+    let conn = HanaConnection::new(config.connection_url.clone()).expect("connect to HANA");
+    let schema = format!("ZZZ_JF_IT_{}", std::process::id());
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+    run_write(&conn, &format!("CREATE SCHEMA {schema}")).expect("create schema");
+    run_write(&conn, &format!("CREATE COLUMN TABLE {schema}.K (ID INTEGER, NAME NVARCHAR(20))")).expect("create table");
+    run_write(
+        &conn,
+        &format!(
+            "INSERT INTO {schema}.K SELECT GENERATED_PERIOD_START, 'n' || TO_VARCHAR(GENERATED_PERIOD_START) \
+             FROM SERIES_GENERATE_INTEGER(1, 1, 5001)"
+        ),
+    )
+    .expect("insert");
+
+    // Every third id up to 3000, plus keys that do not exist.
+    let keys: Vec<String> = (1..=1000).map(|i| (i * 3 + if i > 990 { 10_000 } else { 0 }).to_string()).collect();
+    let sql = format!(
+        r#"SELECT "NAME", "ID" FROM "{schema}"."K" WHERE ("ID" IN ({})) AND (("ID" >= 3) AND ("ID" <= 13000))"#,
+        keys.join(", ")
+    );
+    assert_eq!(count_rows(&conn, &sql).expect("HANA runs the statement"), 990);
+
+    let _ = run_write(&conn, &format!("DROP SCHEMA {schema} CASCADE"));
+}

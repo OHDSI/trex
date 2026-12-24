@@ -657,7 +657,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.PKGPATH == './plugins/bao'
         with:
-          version: v2.0.0-trex.6
+          version: v2.0.0-trex.7
       - name: Build bao native library
         if: matrix.PKGPATH == './plugins/bao'
         run: |
@@ -920,7 +920,7 @@ jobs:
           - PKGPATH: ./plugins/runtime
             SWAP: true
             CARGO_BUILD_JOBS: 4
-            PREBUILD: "sudo apt-get update && sudo apt-get install -y curl unzip clang libclang-dev libopenblas-dev libglib2.0-dev && curl -L -O https://github.com/p-hoffmann/trexsql-rs/releases/download/v2.0.0-trex.6/libtrexsql-linux-arm64.zip && unzip -o libtrexsql-linux-arm64.zip && sudo cp duckdb.h /usr/local/include/ && sudo cp libtrexsql.so /usr/local/lib/ && sudo ldconfig"
+            PREBUILD: "sudo apt-get update && sudo apt-get install -y curl unzip clang libclang-dev libopenblas-dev libglib2.0-dev && curl -L -O https://github.com/p-hoffmann/trexsql-rs/releases/download/v2.0.0-trex.7/libtrexsql-linux-arm64.zip && unzip -o libtrexsql-linux-arm64.zip && sudo cp duckdb.h /usr/local/include/ && sudo cp libtrexsql.so /usr/local/lib/ && sudo ldconfig"
 
     runs-on: ubuntu-24.04-arm
 
@@ -1835,6 +1835,16 @@ jobs:
         run: |
           mkdir -p d2e/.ci-overlay
           cp ./trex-artifacts/*.trex d2e/.ci-overlay/
+          # The extensions above are built against this branch's trexsql; the
+          # pulled image carries the trexsql of the last published develop. Mount
+          # the branch's libtrexsql too, so a branch that bumps TREXSQL_VERSION
+          # does not load its extensions into an older runtime (which crashes
+          # trex at load).
+          v=$(sed -n 's/^ARG TREXSQL_VERSION=//p' Dockerfile | head -1)
+          curl -fsSL --retry 3 -o /tmp/libtrexsql-e2e.zip \
+            "https://github.com/p-hoffmann/trexsql-rs/releases/download/${v}/libtrexsql-linux-amd64.zip"
+          unzip -o -j /tmp/libtrexsql-e2e.zip libtrexsql.so -d d2e/.ci-overlay/
+          echo "libtrexsql ${v}"
           ls -l d2e/.ci-overlay/
 
       # d2e publishes its service images only as <prefix><sha> tags (no moving
@@ -2090,6 +2100,7 @@ jobs:
                 - ./.ci-overlay/fhir.trex:/usr/src/node_modules/@trex/fhir/fhir.trex:ro
                 - ./.ci-overlay/pool.trex:/usr/src/node_modules/@trex/pool/pool.trex:ro
                 - ./.ci-overlay/tpm.trex:/usr/src/node_modules/@trex/tpm/tpm.trex:ro
+                - ./.ci-overlay/libtrexsql.so:/usr/lib/libtrexsql.so:ro
                 # This branch's freshly-rebundled core (main) — so the e2e tests our core.
                 - ./.ci-overlay/core-server.eszip:/usr/src/core/server/index.eszip:ro
                 - ./.ci-overlay/core-event.eszip:/usr/src/core/event/index.eszip:ro
@@ -2185,6 +2196,14 @@ jobs:
                 docker logs --tail 100 "$TREX" 2>&1 || true
                 exit 1 ;;
             esac
+            # A crash loop (trex dying while it loads an extension, say) shows as
+            # restarting/running forever; stop after a few restarts.
+            RESTARTS=$(docker inspect -f '{{.RestartCount}}' "$TREX" 2>/dev/null || echo 0)
+            if [ "${RESTARTS:-0}" -ge 3 ]; then
+              echo "::error::${TREX} restarted ${RESTARTS} times; it is crash-looping"
+              docker logs --tail 100 "$TREX" 2>&1 || true
+              exit 1
+            fi
             sleep 5
           done
           echo "$TREX is healthy"

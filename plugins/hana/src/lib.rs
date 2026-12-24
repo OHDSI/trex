@@ -105,6 +105,7 @@ fn scan_builder(name: &str) -> TableFunctionBuilder<HanaScanVTab> {
     TableFunctionBuilder::new(name, HanaScanVTab::signature(), HanaScanVTab)
         .with_projection_pushdown(true)
         .with_filter_pushdown()
+        .with_dynamic_filter_pushdown(true)
 }
 
 #[duckdb_entrypoint_c_api_v2(extension_name = "hana_scan", api_version = "v2.0.0")]
@@ -116,6 +117,7 @@ pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>>
     TableFunctionBuilder::new("trex_hana_scan_attached", HanaScanAttachedVTab::signature(), HanaScanAttachedVTab)
         .with_projection_pushdown(true)
         .with_filter_pushdown()
+        .with_dynamic_filter_pushdown(true)
         .register(extension)?;
     TableFunctionBuilder::new(
         "trex_hana_create_secret",
