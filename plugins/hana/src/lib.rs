@@ -16,6 +16,7 @@ mod hana_passthrough;
 mod hana_pushdown;
 mod hana_pushdown_params;
 mod hana_rewrite;
+mod hana_secrets;
 mod hana_write;
 mod v2_util;
 pub mod hana_session_pool;
@@ -116,6 +117,12 @@ pub fn hana_scan_entrypoint(extension: &Extension) -> Result<(), Box<dyn Error>>
         .with_projection_pushdown(true)
         .with_filter_pushdown()
         .register(extension)?;
+    TableFunctionBuilder::new(
+        "trex_hana_create_secret",
+        hana_secrets::HanaCreateSecretVTab::signature(),
+        hana_secrets::HanaCreateSecretVTab,
+    )
+    .register(extension)?;
     TableFunctionBuilder::new(
         "trex_hana_catalog_query",
         hana_passthrough::HanaCatalogQueryVTab::signature(),

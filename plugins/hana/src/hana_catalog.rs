@@ -1,7 +1,9 @@
-//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, SCHEMAS 'A,B'] [, WRITABLE true])`: a catalog of HANA
-//! schemas, tables and views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`. `SCHEMAS`
-//! limits the catalog to the listed schemas; without it every schema the user can read is in it. Read-only unless
-//! attached with `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`).
+//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, SCHEMAS 'A,B'] [, WRITABLE true] [, SECRET 'name'])`: a
+//! catalog of HANA schemas, tables and views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
+//! `SCHEMAS` limits the catalog to the listed schemas; without it every schema the user can read is in it. Read-only
+//! unless attached with `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`). With `SECRET`, the URL has
+//! no password (`hdbsql://USER@host:port/DB`) and the connection takes it from that secret (see `hana_secrets`), so
+//! `duckdb_databases()` never shows it.
 //!
 //! A table's columns are declared from HANA's catalog (`SYS.TABLE_COLUMNS`, `SYS.VIEW_COLUMNS`), read once per
 //! schema, so listing tables does not probe each one. A table whose columns cannot be read or whose types cannot be
@@ -520,8 +522,8 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
     const WRITABLE: bool = WRITES;
 
     fn attach(&self, context: &Context, info: &AttachInfo<'_>) -> Result<HanaCatalog> {
-        let url = info.path()?.to_owned();
-        validate_hana_connection(&url).map_err(neo_error)?;
+        let mut url = info.path()?.to_owned();
+        let mut secret = None;
         let mut writable = false;
         let mut schemas = None;
         let mut default_schema = None;
@@ -550,13 +552,20 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         ));
                     }
                 }
+                "secret" => {
+                    secret = Some(String::from_value(&value)?.unwrap_or_default());
+                }
                 other => {
                     return Err(NeoError::invalid_input(format!(
-                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, SCHEMAS, WRITABLE)"
+                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, SCHEMAS, WRITABLE, SECRET)"
                     )));
                 }
             }
         }
+        if let Some(name) = secret {
+            url = crate::hana_secrets::url_for_attach(&url, &name).map_err(|e| neo_error(e))?;
+        }
+        validate_hana_connection(&url).map_err(neo_error)?;
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
         let alias = info.name()?.to_owned();

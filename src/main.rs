@@ -5,16 +5,20 @@ use std::process;
 
 use duckdb::{Config, Connection};
 
+mod config_db;
+
 /// Redact credentials from error messages to avoid leaking them in logs
 fn redact_url(msg: &str) -> String {
     let mut result = msg.to_string();
     for key in ["password=", "user="] {
-        while let Some(start) = result.find(key) {
+        let mut from = 0;
+        while let Some(start) = result[from..].find(key).map(|i| from + i) {
             let val_start = start + key.len();
             let end = result[val_start..].find(|c: char| c.is_whitespace() || c == '&' || c == '\'' || c == '"')
                 .map(|i| val_start + i)
                 .unwrap_or(result.len());
             result.replace_range(val_start..end, "***");
+            from = val_start + 3;
         }
     }
     result
@@ -253,10 +257,38 @@ fn main() {
         ) {
             println!("WARN: failed to set pg_connection_limit: {e}");
         }
-        let attach_sql = format!("ATTACH '{safe_url}' AS _config (TYPE postgres)");
+        // The password goes into a secret, not the path, which duckdb_databases() shows to every SQL user.
+        let secret = config_db::split_password(&database_url).and_then(|(conninfo, password)| {
+            let create = format!(
+                "CREATE OR REPLACE SECRET {} (TYPE postgres, PASSWORD '{}')",
+                config_db::SECRET_NAME,
+                password.replace('\'', "''")
+            );
+            match conn.execute(&create, []) {
+                Ok(_) => Some(conninfo),
+                // Not the error: it may quote the statement, password included.
+                Err(_) => {
+                    print!("WARN: cannot create a postgres secret, the password stays in the path ... ");
+                    None
+                }
+            }
+        });
+        let attach_sql = match &secret {
+            Some(conninfo) => format!(
+                "ATTACH '{}' AS _config (TYPE postgres, SECRET {})",
+                conninfo.replace('\'', "''"),
+                config_db::SECRET_NAME
+            ),
+            None => format!("ATTACH '{safe_url}' AS _config (TYPE postgres)"),
+        };
         match conn.execute(&attach_sql, []) {
             Ok(_) => println!("ok"),
             Err(e) => println!("FAILED: {}", redact_url(&e.to_string())),
+        }
+        if secret.is_some() {
+            if let Err(e) = conn.execute(&format!("DROP SECRET IF EXISTS {}", config_db::SECRET_NAME), []) {
+                println!("WARN: failed to drop the config database secret: {e}");
+            }
         }
     }
 
@@ -335,6 +367,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_url_masks_every_value() {
+        assert_eq!(
+            redact_url("failed: host=h user=u password=pw dbname=d password=again"),
+            "failed: host=h user=*** password=*** dbname=d password=***"
+        );
+    }
 
     #[test]
     fn parse_extension_dirs_splits_on_colon() {
