@@ -400,10 +400,10 @@ def test_declines_keep_duckdb_results_when_on(node_factory, monkeypatch):
         _close(off, on)
 
 
-# Each is declined because DuckDB and HANA are not proven to agree: text order (UTF-8 against UTF-16 code units),
-# the sign of zero, and BOOLEAN min/max. The seed has no TINYINT column, so TINYINT arithmetic has no case here.
+# Each is declined because DuckDB and HANA are not proven to agree: text comparison and min/max (UTF-8 against
+# UTF-16 code units), the sign of zero, and BOOLEAN min/max. The seed has no TINYINT column, so TINYINT arithmetic
+# has no case here. Text ORDER BY is pushed with a guard instead (test_text_order_by_pushes_with_an_ascii_guard).
 DECLINED_QUERIES = [
-    ("text-order-by", True, f"SELECT id, s FROM h.{SCHEMA}.texts ORDER BY s, id"),
     ("text-range-comparison", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s < s2"),
     ("text-between", False, f"SELECT id FROM h.{SCHEMA}.texts WHERE s BETWEEN s2 AND s"),
     ("text-min-max", False, f"SELECT min(s), max(s) FROM h.{SCHEMA}.texts"),
@@ -412,6 +412,37 @@ DECLINED_QUERIES = [
     ("double-divide", True, f"SELECT id, f / f FROM h.{SCHEMA}.nums ORDER BY id"),
     ("boolean-min-max", False, f"SELECT min(flag), max(flag) FROM h.{SCHEMA}.nums"),
 ]
+
+
+def test_text_order_by_pushes_with_an_ascii_guard(node_factory, monkeypatch):
+    """Text ORDER BY runs on HANA when every sorted text is ASCII, where DuckDB and HANA order alike. HANA refuses
+    the statement when a text is not ASCII: an error under strict, the DuckDB result under on, counted fell back."""
+    off = _node(node_factory, monkeypatch, "off")
+    strict = _node(node_factory, monkeypatch, "strict")
+    on = _node(node_factory, monkeypatch, "on")
+    try:
+        _seed(off)
+        _attach(off, strict, on)
+        ascii_only = f"SELECT id, s FROM h.{SCHEMA}.texts WHERE id IN (1, 3, 4, 5, 7, 9) ORDER BY s, id"
+        expected = _query(off, ascii_only)
+        assert expected
+        for node in (strict, on):
+            before = _stats(node)
+            assert _query(node, ascii_only) == expected
+            assert _delta(before, _stats(node)) == {"pushed": 1, "declined": 0, "fell_back": 0, "failed": 0}
+
+        all_texts = f"SELECT id, s FROM h.{SCHEMA}.texts ORDER BY s, id"
+        expected = _query(off, all_texts)
+        before = _stats(strict)
+        outcome = _outcome(strict, all_texts)
+        assert outcome[0] == "error" and "HANA could not run the pushed statement" in outcome[1], outcome
+        assert _delta(before, _stats(strict)) == {"pushed": 0, "declined": 0, "fell_back": 0, "failed": 1}
+        before = _stats(on)
+        assert _query(on, all_texts) == expected
+        assert _delta(before, _stats(on)) == {"pushed": 0, "declined": 0, "fell_back": 1, "failed": 0}
+        _report_stats("text order by", on)
+    finally:
+        _close(off, strict, on)
 
 
 def test_new_declines_fail_under_strict_and_keep_duckdb_results_when_on(node_factory, monkeypatch):
