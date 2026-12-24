@@ -8,7 +8,7 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildPostgresAttachSql, redactSecrets } from "ext:trex/redact.js";
+import { buildPostgresAttachSql, buildPostgresSecretSql, postgresSecretName, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 
 const ops = core.ops;
@@ -144,7 +144,12 @@ export class DatabaseManager {
         
 		op_execute_query("memory","INSTALL postgres",[]);
 		op_execute_query("memory","LOAD postgres",[]);
-		op_execute_query("memory", buildPostgresAttachSql(name, credentials), []);
+		op_execute_query("memory", buildPostgresSecretSql(name, credentials.password), []);
+		try {
+			op_execute_query("memory", buildPostgresAttachSql(name, credentials), []);
+		} finally {
+			op_execute_query("memory", `DROP SECRET IF EXISTS ${postgresSecretName(name)}`, []);
+		}
     }
 
 	#add_bigquery(

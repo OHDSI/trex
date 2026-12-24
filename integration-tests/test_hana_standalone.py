@@ -776,3 +776,51 @@ def test_attach_pushes_join_keys_to_hana(node_factory, monkeypatch):
     finally:
         _detach(node, "hj")
         _hana_exec(node, f"DROP SCHEMA {JOIN_FILTER_SCHEMA} CASCADE", ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# ATTACH ... (TYPE hana, SECRET ...): no password in the catalog's introspection
+# ---------------------------------------------------------------------------
+
+
+def test_attach_with_secret_keeps_the_password_out_of_introspection(node_factory):
+    """With SECRET, duckdb_databases() (and the other introspection functions) never show the password."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    password = urlsplit(HANA_TEST_URL).password
+    assert password
+    path = HANA_TEST_URL.replace(f":{password}@", "@", 1)
+    escaped_url = HANA_TEST_URL.replace("'", "''")
+    assert node.execute(
+        f"SELECT * FROM trex_hana_create_secret('hs_secret', url = '{escaped_url}')"
+    ) == [("hs_secret",)]
+    node.execute(f"ATTACH '{path}' AS hs (TYPE hana, SECRET 'HS_SECRET', SCHEMA '{ATTACH_SCHEMA}')")
+    try:
+        assert node.execute('SELECT ID, NAME FROM hs."T1"') == [(42, "hello")]
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('hs', 'SELECT ID FROM \"{ATTACH_SCHEMA}\".\"T1\"')"
+        ) == [(42,)]
+        # CAST(COLUMNS(*) AS VARCHAR): the introspection functions have MAP and
+        # LIST columns (duckdb_databases().options, among them) that the test
+        # client cannot convert, and the text of every column is what has to be
+        # free of the password.
+        databases = node.execute(
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases() WHERE database_name = 'hs'"
+        )
+        assert len(databases) == 1
+        for sql in (
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_settings()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_secrets()",
+            'EXPLAIN SELECT ID FROM hs."T1"',
+        ):
+            assert password not in repr(node.execute(sql)), sql
+        # A secret only connects to the system it was created for.
+        with pytest.raises(RuntimeError, match="must name the secret's URL without its password") as error:
+            node.execute("ATTACH 'hdbsql://SYSTEM@127.0.0.1:1/HDB' AS hx (TYPE hana, SECRET 'hs_secret')")
+        assert password not in str(error.value)
+        with pytest.raises(RuntimeError, match='No HANA secret named "no_such_secret"'):
+            node.execute(f"ATTACH '{path}' AS hx (TYPE hana, SECRET 'no_such_secret')")
+    finally:
+        _detach(node, "hs")
