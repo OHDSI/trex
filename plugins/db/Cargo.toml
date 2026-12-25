@@ -60,3 +60,5 @@ datafusion-federation = { version = "0.5.8", features = ["sql"] }
 [dev-dependencies]
 serial_test = "3"
 tempfile = "3"
+# Generates a throwaway CA + node certs for the mTLS client/server tests.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
