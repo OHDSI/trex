@@ -348,7 +348,8 @@ mod tests {
         if std::env::var(pgwire_server::PGWIRE_PASSWORD_ENV).map_or(false, |v| !v.is_empty()) {
             return; // env fallback would supply a password
         }
-        let err = start_server_for_sql("127.0.0.1".to_string(), free_port(), "", String::new())
+        let no_password = String::new();
+        let err = start_server_for_sql("127.0.0.1".to_string(), free_port(), &no_password, String::new())
             .expect_err("start without a password must fail");
         assert!(err.to_string().contains("without a password"), "got: {err}");
     }
@@ -356,7 +357,9 @@ mod tests {
     #[test]
     fn successful_start_returns_status_message() {
         let port = free_port();
-        let msg = start_server_for_sql("127.0.0.1".to_string(), port, "pw", String::new())
+        // Generated per run: a literal here reads as a hard-coded credential.
+        let password = format!("test-{}-{port}", std::process::id());
+        let msg = start_server_for_sql("127.0.0.1".to_string(), port, &password, String::new())
             .expect("start with a password");
         assert!(msg.starts_with("Started pgwire server"), "got: {msg}");
         let _ = stop_pgwire_server("127.0.0.1", port);
