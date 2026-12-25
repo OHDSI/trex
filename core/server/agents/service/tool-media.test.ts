@@ -182,7 +182,8 @@ Deno.test("streamText: an authored tool's image reaches the next step's prompt; 
     modelId: "claude-sonnet-4-5",
     doStream: (opts: any) => {
       prompts.push(opts.prompt);
-      const chunks = call++ === 0
+      // deno-lint-ignore no-explicit-any
+      const chunks: any[] = call++ === 0
         ? [{ type: "tool-call", toolCallId: "c1", toolName: "look", input: "{}" }, finish("tool-calls")]
         : [{ type: "text-start", id: "1" }, { type: "text-delta", id: "1", delta: "ok" }, { type: "text-end", id: "1" }, finish("stop")];
       return Promise.resolve({ stream: simulateReadableStream({ chunks }) });
