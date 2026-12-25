@@ -751,6 +751,7 @@ mod bg_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -768,12 +769,19 @@ mod tests {
         let _ = process_stop(process_id, "");
     }
 
-    /// Concurrent polls of two distinct managed processes must not serialize
-    /// through the global Registry mutex. Before the fix, `process_output`
-    /// held the Registry lock while iterating up to ~1000 buffered stdout
-    /// lines and JSON-serializing each one, so polls on process B blocked on
-    /// the slow buffer walk for process A — exactly the failure mode that
-    /// stalled the DB worker pool and made every HTTP route time out.
+    /// Polls of one managed process must not wait behind the buffer walk of
+    /// another. Before the fix, `process_output` held the global Registry lock
+    /// while iterating every buffered line and JSON-serializing it, so a poll
+    /// of process B blocked on the slow walk for process A — exactly the
+    /// failure mode that stalled the DB worker pool and made every HTTP route
+    /// time out.
+    ///
+    /// Measured relative to one full read of A on this machine rather than
+    /// against a fixed wall-clock bound, which depended on CPU speed and build
+    /// profile: a cheap status call on B while threads hammer A's output must
+    /// take a small fraction of one A read (about 1/2000 on a dev machine; the
+    /// bound is 1/20). Holding the Registry lock during the walk makes it wait
+    /// for a large part of one.
     #[test]
     fn process_output_does_not_serialize_across_processes() {
         let a = "test-contention-a";
@@ -781,50 +789,66 @@ mod tests {
         start_chatty_process(a, 19911);
         start_chatty_process(b, 19912);
 
-        // Let stdout readers fill the per-process buffers.
+        // Let stdout readers fill the buffers.
         thread::sleep(Duration::from_millis(500));
 
-        const POLLS_PER_THREAD: usize = 200;
-        const THREADS_PER_PROCESS: usize = 8;
+        let median = |mut v: Vec<Duration>| {
+            v.sort();
+            v[v.len() / 2]
+        };
 
-        let start = Instant::now();
-        let mut handles = Vec::new();
-        for _ in 0..THREADS_PER_PROCESS {
-            let id = a.to_string();
-            handles.push(thread::spawn(move || {
-                for _ in 0..POLLS_PER_THREAD {
-                    let _ = process_output(&id, "0").unwrap();
-                    let _ = process_status(&id, "").unwrap();
-                }
-            }));
-            let id = b.to_string();
-            handles.push(thread::spawn(move || {
-                for _ in 0..POLLS_PER_THREAD {
-                    let _ = process_output(&id, "0").unwrap();
-                    let _ = process_status(&id, "").unwrap();
-                }
-            }));
-        }
+        // One full read of A, uncontended by other pollers.
+        let read_a = median(
+            (0..20)
+                .map(|_| {
+                    let t = Instant::now();
+                    let _ = process_output(a, "0").unwrap();
+                    t.elapsed()
+                })
+                .collect(),
+        );
+
+        const POLLERS: usize = 4;
+        let stop = Arc::new(AtomicBool::new(false));
+        let handles: Vec<_> = (0..POLLERS)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                let id = a.to_string();
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = process_output(&id, "0").unwrap();
+                    }
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+
+        let status_b = median(
+            (0..200)
+                .map(|_| {
+                    let t = Instant::now();
+                    let _ = process_status(b, "").unwrap();
+                    let d = t.elapsed();
+                    thread::sleep(Duration::from_millis(1));
+                    d
+                })
+                .collect(),
+        );
+
+        stop.store(true, Ordering::Relaxed);
         for h in handles {
             h.join().unwrap();
         }
-        let elapsed = start.elapsed();
-
         cleanup(a);
         cleanup(b);
 
-        // 8 threads/process × 2 processes × 200 iterations × 2 calls = 6400 calls.
-        // Measured against the original code (Registry mutex held during O(buffer)
-        // JSON serialization): ~2.4s. Measured against the current fixed code
-        // (O(1) critical section, per-process buffer locks): ~0.3s. The 1s
-        // bound flags any regression that puts slow work back under the global
-        // Registry lock.
+        eprintln!("one read of A = {:?}, status of B while A is polled = {:?}", read_a, status_b);
         assert!(
-            elapsed < Duration::from_secs(1),
-            "concurrent polling took {:?}; likely serializing on the global Registry lock",
-            elapsed
+            status_b * 20 < read_a,
+            "status of B took {:?} while A was polled (one read of A takes {:?}); likely serializing on the global Registry lock",
+            status_b,
+            read_a
         );
-        eprintln!("concurrent poll test elapsed = {:?}", elapsed);
     }
 
     /// env_clear() must run BEFORE the allowlist, and PORT must be set AFTER
