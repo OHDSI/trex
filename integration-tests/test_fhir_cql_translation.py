@@ -174,3 +174,77 @@ def test_cql_text_missing_extension_message(fhir_with_cql2elm):
     status, body, _ = client.post(f"/{did}/$cql", {"cql": "not valid cql"})
     # Should get 400 because translation will fail
     assert status == 400
+
+
+# ---------------------------------------------------------------------------
+# $evaluate-measure with a text/cql Library (translated via cql2elm)
+# ---------------------------------------------------------------------------
+
+def _post_cql_library_and_measure(client, dataset_id, cql_text, name):
+    import base64
+    library_url = f"http://example.org/Library/{name}"
+    measure_url = f"http://example.org/Measure/{name}"
+    s, body, _ = client.post(f"/{dataset_id}/Library", {
+        "resourceType": "Library",
+        "url": library_url,
+        "version": "1.0.0",
+        "status": "active",
+        "type": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/library-type", "code": "logic-library"}]},
+        "content": [{
+            "contentType": "text/cql",
+            "data": base64.b64encode(cql_text.encode("utf-8")).decode("ascii"),
+        }],
+    })
+    assert s == 201, f"POST Library failed ({s}): {body}"
+    s, body, _ = client.post(f"/{dataset_id}/Measure", {
+        "resourceType": "Measure",
+        "url": measure_url,
+        "version": "1.0.0",
+        "status": "active",
+        "scoring": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/measure-scoring", "code": "cohort"}]},
+        "library": [library_url],
+        "group": [{"population": [{
+            "code": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/measure-population", "code": "initial-population"}]},
+            "criteria": {"language": "text/cql-identifier", "expression": "InInitialPopulation"},
+        }]}],
+    })
+    assert s == 201, f"POST Measure failed ({s}): {body}"
+    return measure_url
+
+
+def test_measure_with_text_cql_library(fhir_with_cql2elm):
+    """$evaluate-measure translates a text/cql Library through trex_fhir_cql_translate."""
+    client = fhir_with_cql2elm
+    did = _create_dataset(client)
+    p1, _ = _seed_patients(client, did)
+    client.post(f"/{did}/Condition", {
+        "resourceType": "Condition",
+        "subject": {"reference": f"Patient/{p1}"},
+        "code": {"coding": [{"system": "http://fhir.de/CodeSystem/dimdi/icd-10-gm", "code": "C71.1"}]},
+    })
+
+    cql_text = (
+        "library MeasureCql version '1.0.0' "
+        "using FHIR version '4.0.1' "
+        "context Patient "
+        "define InInitialPopulation: exists [Condition]"
+    )
+    measure_url = _post_cql_library_and_measure(client, did, cql_text, "text-cql")
+    status, body, _ = client.get(f"/{did}/Measure/$evaluate-measure?measure={measure_url}")
+    assert status == 200, f"evaluate-measure failed ({status}): {body}"
+    assert body["resourceType"] == "MeasureReport"
+    assert body["group"][0]["population"][0]["count"] == 1
+
+
+def test_measure_with_invalid_text_cql_library(fhir_with_cql2elm):
+    """Translator errors surface as an OperationOutcome, not as 'extension missing'."""
+    client = fhir_with_cql2elm
+    did = _create_dataset(client)
+
+    measure_url = _post_cql_library_and_measure(client, did, "not valid cql", "bad-cql")
+    status, body, _ = client.get(f"/{did}/Measure/$evaluate-measure?measure={measure_url}")
+    assert status == 400, f"Expected 400, got {status}: {body}"
+    assert body["resourceType"] == "OperationOutcome"
+    diagnostics = body["issue"][0]["diagnostics"]
+    assert "CQL translation failed" in diagnostics
+    assert "requires the cql2elm extension" not in diagnostics
