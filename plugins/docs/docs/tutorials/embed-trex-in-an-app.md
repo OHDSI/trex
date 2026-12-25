@@ -27,12 +27,13 @@ flowchart LR
     Trex -->|attached as _config| MetaPG
 ```
 
-:::caution Pgwire's `memory` catalog is per-session
-Trex's default pgwire catalog (`memory`) is in-process and ephemeral: a
-table created in one psql session is invisible to subsequent sessions and
-to other protocols (GraphQL, MCP). To share data across protocols, persist
-it in the metadata Postgres (as we do below) or attach a persistent Trex
-catalog via `DATABASE_PATH`.
+:::caution Why the shared table lives in Postgres
+Trex's default engine catalog (`memory`) is in-RAM: anything created there
+is gone after a restart, and PostGraphile (GraphQL) only ever reads
+Postgres. To share data across all three protocols, persist it in the
+metadata Postgres (as we do below) — the engine sees it as the attached
+`_config` catalog. A persistent engine catalog via `DATABASE_PATH` survives
+restarts but is still invisible to GraphQL.
 :::
 
 ## 1. Seed shared data
@@ -73,6 +74,13 @@ SELECT
 FROM generate_series(1, 10000) t(i);
 
 SELECT type, COUNT(*) FROM analytics.event GROUP BY type;
+
+-- PostGraphile connects as the unprivileged `authenticator` role and
+-- SET ROLEs per request (admins → service_role, other users →
+-- authenticated), so the new schema needs explicit grants to show up in
+-- GraphQL.
+GRANT USAGE ON SCHEMA analytics TO authenticator, authenticated, service_role;
+GRANT SELECT ON analytics.event TO authenticated, service_role;
 ```
 
 You should see ~3,333 rows per type, totalling 10,000.
@@ -80,15 +88,18 @@ You should see ~3,333 rows per type, totalling 10,000.
 Next, expose the `analytics` schema to PostGraphile. Add a `PG_SCHEMA`
 line under the `trex-server` service's `environment:` block in
 `docker-compose.yml` (it isn't there by default — `trex-server` is the node
-that runs GraphQL/MCP/pgwire):
+that runs the `trexas` HTTP server (GraphQL/MCP) and pgwire):
 
 ```yaml
 # docker-compose.yml
 services:
   trex-server:
     environment:
-      PG_SCHEMA: trex,analytics
+      PG_SCHEMA: trexdb,analytics
 ```
+
+`PG_SCHEMA` defaults to `trexdb` (Trex's own metadata schema); keep it in
+the list so the admin UI's GraphQL queries keep working.
 
 Then recreate the server node so the new env var takes effect:
 
@@ -103,9 +114,12 @@ Postgres on port `65433` — the same database where we created
 `analytics.event`. The standard
 [pgJDBC](https://jdbc.postgresql.org/) driver works without modification.
 
-(Trex's pgwire endpoint on port `5433` is great for ad-hoc analytics over
-attached catalogs, but its default `memory` catalog is per-session and
-won't see the table we just created. See the caveat above.)
+(Trex's pgwire endpoint on host port `5433` is great for ad-hoc analytics
+over attached catalogs — the table is reachable there as
+`_config.analytics.event` — but for a plain JVM client reading one Postgres
+table, the direct connection is simpler. pgwire also needs a password set in
+its `SWARM_CONFIG` entry before it starts; see [SQL Reference →
+pgwire](../sql-reference/pgwire).)
 
 ```java
 // build.gradle: implementation 'org.postgresql:postgresql:42.7.3'
@@ -150,9 +164,10 @@ It's not the right path when you're building a browser-side feature
 
 ## 3. GraphQL from a React frontend (10 min)
 
-PostGraphile auto-generates GraphQL from the `analytics.event` table. The
-admin UI's GraphiQL (set `ENABLE_GRAPHIQL=true`) shows you the schema; from
-a React app, any GraphQL client works. Below uses raw `fetch`:
+PostGraphile auto-generates GraphQL from the `analytics.event` table. Set
+`ENABLE_GRAPHIQL=true` on `trex-server` to get GraphiQL at
+`http://localhost:8001/trex/graphiql` and browse the schema; from a React
+app, any GraphQL client works. Below uses raw `fetch`:
 
 ```typescript
 // frontend/src/api.ts
@@ -242,7 +257,7 @@ GraphQL surface is wire-compatible with PostGraphile.
 
 ## 4. MCP from an AI agent (5 min)
 
-The MCP server exposes the Trex management tool catalog (~50 tools) —
+The MCP server exposes the Trex management tool catalog (67 tools) —
 including schema introspection and arbitrary SQL execution — to AI
 clients. Configure Claude Desktop:
 
@@ -262,10 +277,11 @@ the equivalent on your platform:
 }
 ```
 
-Issue an admin API key. The fastest path is the web UI (Settings → API
-Keys), but for scripts you can do it via curl. The seeded admin
-(`admin@trex.local` / `password`) ships with every Trex deployment —
-self-signup is disabled by default, so use that account:
+Issue an admin API key. The fastest path is the web UI (**Profile → API
+Keys → Create API Key**), but for scripts you can do it via curl. The
+seeded admin (`admin@trex.local` / `password`, created by migration
+`V2__seed_default_admin.sql`) can log in because the default compose sets
+`TREX_IDP_ENABLED=true` on `trex-server`:
 
 ```bash
 TOKEN=$(curl -s -X POST 'http://localhost:8001/trex/auth/v1/token?grant_type=password' \
@@ -280,15 +296,15 @@ TREX_KEY=$(curl -s -X POST http://localhost:8001/trex/api/api-keys \
 
 Plug `$TREX_KEY` into the `Authorization: Bearer …` header above (the MCP
 server accepts the API key directly — no JWT exchange needed for tool
-calls).
+calls). Only keys owned by an admin user are accepted.
 
 Restart Claude Desktop. In a new conversation:
 
 > What tables exist under `_config.analytics` in Trex, and roughly how big
 > is each?
 
-Claude will pick `trexdb-list-tables`, scope to the `_config` catalog and
-`analytics` schema, and produce a size summary. Try a follow-up:
+Claude will pick `trexdb-list-tables` with `databaseName: "_config"` and
+`schemaName: "analytics"`, and produce a size summary. Try a follow-up:
 
 > Using `_config.analytics.event`, show me the top 10 users by total
 > purchase amount in the last 24 hours.
@@ -303,7 +319,9 @@ MCP is the right path when:
 
 - The "client" is an AI agent doing operations rather than a fixed UI.
 - The query shape is unknown ahead of time and the agent should decide.
-- You want one auth surface (the same `trex_…` token works for everything).
+- You want a long-lived, revocable admin credential (`trex_…` API keys are
+  accepted by `/trex/mcp`; GraphQL/REST use a login JWT or the `apikey`
+  header instead).
 
 ## 5. Pick the right path
 
@@ -316,8 +334,10 @@ MCP is the right path when:
 | An AI assistant that should "do things" | MCP |
 | Inter-service calls within a Trex deployment | Plugin functions ([Plugins → Function Plugins](../plugins/function-plugins)) |
 
-All five paths share one auth model — the same JWT or `trex_…` API key
-works across the lot. See [Concepts → Auth Model](../concepts/auth-model).
+The HTTP paths share one auth model: a login JWT (or the anon /
+service-role `apikey`) for GraphQL, REST and functions, and admin-owned
+`trex_…` API keys for MCP. Direct JDBC to the metadata Postgres uses
+Postgres credentials. See [Concepts → Auth Model](../concepts/auth-model).
 
 ## What you built
 

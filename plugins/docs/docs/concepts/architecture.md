@@ -7,7 +7,7 @@ sidebar_position: 1
 Trex is built around three layers that share one process tree: an analytical
 column-store engine (Rust), a Deno-based core management server, and a plugin
 system that lets third parties contribute UIs, APIs, flows, migrations, data
-transforms, and AI agents.
+transforms, AI agents, skill packs, and knowledge memories.
 
 ## Process Layout
 
@@ -21,7 +21,7 @@ flowchart TD
     end
 
     subgraph Frontend["Trex HTTP Surface"]
-        WebUI["Web UI · /trex/"]
+        WebUI["Web UI · /plugins/trex/web/"]
         GraphQL["GraphQL · /trex/graphql"]
         REST["REST · /trex/rest/v1"]
         MCP["MCP · /trex/mcp"]
@@ -44,6 +44,8 @@ flowchart TD
         Migrations
         Transforms
         Agents
+        Skills
+        Memory
     end
 
     subgraph Data["Data Layer"]
@@ -56,6 +58,7 @@ flowchart TD
         db & tpm & hana & pgwire & chdb
         etl & fhir & migration & transform
         ai & atlas & cql2elm
+        cache & hades & webapi
     end
 
     subgraph InfraExtensions["Infra (C-API libraries)"]
@@ -76,12 +79,20 @@ flowchart TD
     PostgREST --> PostgreSQL
 ```
 
-The Rust binary (`trex`) is the process entry point. It opens a Trex catalog,
-loads every `*.trex` extension out of `EXTENSION_DIR`, and starts the services
-declared in `SWARM_CONFIG` — typically `trexas` (the HTTP server hosting the
-core management application) and `pgwire` (the Postgres wire-protocol server).
-The core server, in turn, scans plugin directories and mounts whatever each
-plugin contributes.
+The Rust binary (`trex`, `src/main.rs`) is the process entry point. It opens a
+Trex catalog (`DATABASE_PATH`, default in-memory), loads every `*.trex` /
+`*.duckdb_extension` file out of `EXTENSION_DIR` (default
+`/usr/lib/trexsql/extensions`, `pool.trex` first), attaches the Postgres
+metadata database from `DATABASE_URL` as the `_config` catalog, and — on data
+nodes — runs the core schema migrations from `SCHEMA_DIR` into its `trexdb`
+schema. With `--check` it exits non-zero if any extension failed to load.
+
+The services themselves are started by the `db` extension when it loads: it
+reads `SWARM_CONFIG`, finds this node's entry by `SWARM_NODE`, joins the gossip
+cluster, and starts each extension listed for the node — typically `trexas`
+(the HTTP server hosting the core management application), `pgwire` (the
+Postgres wire-protocol server) and `flight`. The core server, in turn, scans
+plugin directories and mounts whatever each plugin contributes.
 
 > **Loadable-extension names vs. directory names.** A few extensions load under
 > a core name that differs from their `plugins/<dir>` folder. The mapping comes
@@ -117,19 +128,25 @@ for the auth narrative.
 
 Plugins are NPM packages with a `trex` block in `package.json`. Each plugin can
 contribute a mix of UI assets, function workers, Prefect flows, schema
-migrations, and dbt-like transformation projects. The bundled image already
+migrations, dbt-like transformation projects, agents, skill packs and
+memories. The bundled image already
 ships a few — `web` (admin UI), `docs` (this site), `notebook`, `storage`
-(Supabase Storage fork), `pg-meta` (postgres-meta fork), `studio` (Supabase
-Studio wrapper), `devx` (AI code editor), and `fhir-fn`. See
+(Supabase Storage fork), `postgrest` (the REST API), `pg-meta` (postgres-meta
+fork), `studio` (Supabase Studio wrapper), `aithon` (FHIR analytics UI), the
+`concept-mapping`, `claw` and `d2esupport` agent plugins, and `devx` (AI code
+editor, enabled with `TREX_DX_ENABLED=true`). See
 [Concepts → Plugin System](plugin-system) for how plugins are discovered and
 loaded; see [Plugins](../plugins/overview) for the per-type reference.
 
 ## Cluster Topology
 
 A multi-node deployment uses a gossip protocol for membership and Arrow Flight
-SQL for data transport. The default compose stack runs a single node — you must
-opt in by extending `SWARM_CONFIG` to add the `flight` extension and additional
-nodes.
+SQL for data transport. The default `docker-compose.yml` already runs two
+nodes: `trex-data` (`data_node: true`, runs `flight`) and `trex-server`
+(`data_node: false`, runs `trexas` and `pgwire`). A node that is not a data
+node has no local pool: its pool sessions are opened on a data node over
+Flight (see [Concepts → Connection Pool](connection-pool#data-nodes-and-server-nodes)).
+Leaving `SWARM_CONFIG` unset runs a standalone node.
 
 ```mermaid
 flowchart LR
@@ -188,20 +205,20 @@ infrastructure (consumed by other extensions, never directly by you).
 | [ai](../sql-reference/ai) | SQL | In-process LLM inference via llama.cpp (CPU / CUDA / Vulkan / Metal). |
 | [atlas](../sql-reference/atlas) | SQL (`circe`) | OHDSI Atlas cohort JSON → SQL via Circe. |
 | [cql2elm](../sql-reference/cql2elm) | SQL | Clinical Quality Language → ELM translator. |
-| cache | SQL | Query/result caching extension. |
-| hades | SQL | OHDSI HADES R-analytics support. |
-| webapi | SQL | Embedded OHDSI WebAPI (`webapi_start`/`stop`/`status`) — runs the full WebAPI stack in-process against Trex/DuckDB. |
+| [cache](../sql-reference/cache) | SQL | Query/result caching extension. |
+| [hades](../sql-reference/hades) | SQL | OHDSI HADES R-analytics support. |
+| [webapi](../sql-reference/webapi) | SQL | Embedded OHDSI WebAPI (`webapi_start`/`stop`/`status`) — runs the full WebAPI stack in-process against Trex/DuckDB. |
 | devx-ext (`devx_ext`) | SQL | Native extension backing the `devx` AI code-editor plugin. |
-| pool | infra | Shared DuckDB connection pool with a serialized write queue, consumed by `pgwire`, `runtime` (`as`), `db`, `etl`, and other extensions. |
-| runtime (`as`) | infra | Trex Deno runtime — host of edge function and plugin loaders. |
+| pool | infra | Shared DuckDB connection pool (a fixed set of cloned connections leased per session), consumed by `pgwire`, `runtime` (`as`), `db`, `etl`, `migration`, `transform` and other extensions. |
+| [runtime](../sql-reference/runtime) (`as`) | infra | Trex Deno runtime — host of edge function and plugin loaders. |
 
 ## Default Service Endpoints
 
-With the default `BASE_PATH=/trex`, a single-node deployment exposes:
+With the default `BASE_PATH=/trex` and `PLUGINS_BASE_PATH=/plugins`, the default compose stack exposes:
 
 | Endpoint | URL |
 |----------|-----|
-| Web UI | http://localhost:8001/trex/ |
+| Web UI | http://localhost:8001/plugins/trex/web/ (`/` redirects here) |
 | GraphQL | http://localhost:8001/trex/graphql |
 | GraphiQL | http://localhost:8001/trex/graphiql (set `ENABLE_GRAPHIQL=true`) |
 | REST | http://localhost:8001/trex/rest/v1 |
@@ -209,8 +226,8 @@ With the default `BASE_PATH=/trex`, a single-node deployment exposes:
 | Edge Functions | http://localhost:8001/trex/functions/v1/&lt;slug&gt; |
 | Storage | http://localhost:8001/trex/storage/v1 |
 | pg-meta | http://localhost:8001/trex/pg/v1 |
-| TLS | https://localhost:8000/trex/ |
-| pgwire | `postgresql://localhost:5433/main` |
+| TLS | https://localhost:8000/plugins/trex/web/ |
+| pgwire | `postgresql://localhost:5433/main` (container port 5432) |
 | Postgres metadata | `postgresql://localhost:65433/testdb` |
 
 ## Next steps

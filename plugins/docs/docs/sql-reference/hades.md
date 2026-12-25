@@ -8,8 +8,9 @@ The `hades` extension runs [OHDSI HADES](https://ohdsi.github.io/Hades/)
 (Health Analytics Data-to-Evidence Suite) analyses against Trex. HADES is a
 set of R packages for observational research on OMOP CDM data. This extension
 sets up isolated R environments (via `renv`), then runs HADES/Strategus study
-specifications as background jobs, exposing the analytical data to R over the
-pgwire protocol.
+specifications as background jobs. The R code reaches the data over the
+Postgres wire protocol — either Trex's pgwire server or a Postgres URL you
+provide.
 
 Each analysis runs asynchronously: `trex_hades_execute` launches a job and returns
 immediately with a job id; you poll `trex_hades_status` / `trex_hades_jobs` to track
@@ -39,6 +40,9 @@ against a pinned set of HADES packages.
 
 **Returns:** VARCHAR — JSON: `{"status":"ok","env_name":...,"packages":N,"r_version":...}` or `{"status":"error","error":...}`.
 
+The call blocks while `renv` restores the packages into `<base_dir>/<env_name>`
+and fails with an error if `Rscript` cannot be found.
+
 ```sql
 SELECT trex_hades_setup_env('/studies/my-study/renv.lock', 'my-study', '/opt/hades-envs');
 ```
@@ -53,11 +57,21 @@ Launch a Strategus study specification as an asynchronous background job.
 | cdm_schema | VARCHAR | OMOP CDM schema. |
 | work_schema | VARCHAR | Work / scratch schema. |
 | output_path | VARCHAR | Where results are written. |
-| db_name | VARCHAR | Database name. |
+| db_name | VARCHAR | Database label used by Strategus; results go to `<output_path>/<db_name>/` (`strategusWork`, `strategusOutput`). |
 | env_name | VARCHAR | R environment to run in (from `trex_hades_setup_env`). |
 | env_base_dir | VARCHAR | Root directory of environments. |
 
-**Returns:** VARCHAR — JSON: `{"job_id":...,"pid":...,"status":"RUNNING"}` (or an error). The job connects back to Trex over pgwire (`TREX_PGWIRE_PORT`, default 5433, with `TREX_SQL_PASSWORD`); results use cohort table `hades_cohort` and a minimum cell count of 5.
+**Returns:** VARCHAR — JSON: `{"job_id":...,"pid":...,"status":"RUNNING"}`, or
+`{"status":"error","error":...}` (for example when the environment has not
+been set up). The job generates a Strategus runner script and starts `Rscript`
+with `R_LIBS_USER` pointing at the environment. It connects to the CDM with:
+
+- `HADES_CDM_URL`, else `DATABASE_URL`, when set
+  (`postgres://user:password@host:port/db`);
+- otherwise Trex's pgwire server at `localhost`, database `trex`, user `trex`,
+  port `TREX_PGWIRE_PORT` (default 5433) and password `TREX_SQL_PASSWORD`.
+
+Results use cohort table `hades_cohort` and a minimum cell count of 5.
 
 ```sql
 SELECT trex_hades_execute(
@@ -83,7 +97,8 @@ SELECT trex_hades_cancel('job-abc-123');
 
 ### `trex_hades_status(job_id)`
 
-Detailed status for a single job, including a tail of its log.
+Detailed status for a single job, including a tail of its log. All columns
+are VARCHAR.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -94,7 +109,7 @@ Detailed status for a single job, including a tail of its log.
 | Column | Description |
 |--------|-------------|
 | job_id | Job identifier. |
-| status | Job status. |
+| status | `RUNNING`, `COMPLETED`, `FAILED` or `CANCELLED`. |
 | pid | Process id. |
 | current_module | Module currently running. |
 | modules_completed | Modules completed so far. |
@@ -102,7 +117,7 @@ Detailed status for a single job, including a tail of its log.
 | error_message | Error, if any. |
 | env_name | R environment used. |
 | database_name | Target database. |
-| log_tail | Tail of the job log. |
+| log_tail | Last 100 lines of the job's output. |
 
 ```sql
 SELECT * FROM trex_hades_status('job-abc-123');
@@ -120,7 +135,8 @@ SELECT * FROM trex_hades_jobs();
 
 ### `trex_hades_envs(base_dir)`
 
-List the R environments found under a base directory.
+List the R environments (subdirectories) found under a base directory. A
+missing directory gives no rows.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -134,13 +150,17 @@ SELECT * FROM trex_hades_envs('/opt/hades-envs');
 
 ## Operational notes
 
-- **R must be installed.** The extension runs `Rscript` from the restored
-  environment; set `R_HOME` if R is not on the default path.
+- **R must be installed.** The extension looks for `Rscript` on the `PATH`,
+  in `/usr/bin` and `/usr/local/bin`, then in `$R_HOME/bin`; set `R_HOME` if R
+  is elsewhere. Packages come from the restored environment.
 - **Jobs are asynchronous and process-based.** Each `trex_hades_execute` spawns a
   separate process. Track them with `trex_hades_jobs` / `trex_hades_status` and stop them
   with `trex_hades_cancel`.
-- **Connectivity.** Study R code reaches the data over pgwire — ensure the
-  pgwire server is running and `TREX_PGWIRE_PORT` / `TREX_SQL_PASSWORD` match.
+- **Connectivity.** Without `HADES_CDM_URL` / `DATABASE_URL`, study R code
+  reaches the data over pgwire — ensure the pgwire server is running and
+  `TREX_PGWIRE_PORT` / `TREX_SQL_PASSWORD` match.
+- **Job state is in memory.** The job list lives in the engine process and is
+  lost on restart.
 
 ## Next steps
 

@@ -17,8 +17,8 @@ my-plugin/
     index.ts
     deno.json          # Deno config / import map (optional)
   dist/                # Built frontend assets
-  migrations/          # SQL migration files
-    001_init.sql
+  migrations/          # SQL migration files (V<n>__<name>.sql)
+    V1__init.sql
 ```
 
 ## package.json
@@ -66,6 +66,12 @@ The `imports` field is optional — most function plugins omit it and rely on a
 `deno.json` discovered by the runtime. `eszip` is an advanced field for shipping
 a prebuilt bundle and is rarely set.
 
+`migrations` applies the `V<n>__<name>.sql` files in the plugin's
+`migrations/` directory to `schema` in `database` (default `_config`, the
+attached Postgres) at every boot; already-applied versions are skipped. See
+[Function Plugins](function-plugins) for every `functions` field and
+[UI Plugins](ui-plugins) for `ui`.
+
 ## Environment Variable Substitution
 
 Function plugins support environment variable expansion in the `env` block:
@@ -76,7 +82,9 @@ Function plugins support environment variable expansion in the `env` block:
 | `${VAR:-default}` | Value or default if unset/empty |
 | `${VAR-default}` | Value or default if unset |
 | `${VAR:?error}` | Throw error if unset/empty |
+| `${VAR?error}` | Throw error if unset |
 | `${VAR:+alternate}` | Alternate value if set and non-empty |
+| `${VAR+alternate}` | Alternate value if set |
 
 ## Init Functions
 
@@ -109,14 +117,18 @@ Run one-time setup tasks at plugin startup:
 | `waitfor` | URL to poll before running. |
 | `waitforEnvVar` | Env var containing URL to poll. |
 | `delay` | Milliseconds to wait after init. |
+| `afterListen` | _(optional)_ Run after the HTTP server is listening instead of during boot. |
+
+See [Function Plugins → Init Hooks](function-plugins#init-hooks) for the
+remaining fields and the execution order.
 
 ## Development Workflow
 
 1. Create your plugin directory in `plugins-dev/` (always auto-discovered, dev-first)
 2. Add your `package.json` with the `trex` configuration
-3. Start the server with `docker compose up` — volume mounts enable hot reload
-4. Access function endpoints at `${PLUGINS_BASE_PATH}<scope>/<source>/*` — i.e. under `/plugins` (not `/trex`) including the package scope segment, e.g. `/plugins/trex/devx-api` for `@trex/...` with `source: "/devx-api"`
-5. Access UI routes at the configured paths
+3. Start the server with `docker compose -f docker-compose.dev.yml up` — its volume mounts put host source into the container's `plugins-dev`; restart trex to pick up `package.json` changes
+4. Access function endpoints at `${PLUGINS_BASE_PATH}<scope>/<source>/*` — i.e. under `/plugins` (not `/trex`) including the package scope segment, e.g. `/plugins/trex/devx-api` for `@trex/...` with `source: "/devx-api"`. This applies to the trusted scopes `@trex/` and `@ohdsi/`; packages under any other scope mount at the bare `source` path
+5. Access UI routes at the configured paths (`/plugins/trex/<path>` for `@trex/` packages)
 
 ## Publishing
 

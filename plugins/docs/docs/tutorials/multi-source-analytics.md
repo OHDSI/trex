@@ -94,18 +94,40 @@ hostname. Two ways to get there:
 - **Same compose project (easiest):** put the `minio` service in the same
   `docker-compose.yml` as Trex. Compose's default network puts both
   containers on it, with the service name `minio` resolving to the
-  container. (To exec into the Trex node, use the service name, e.g.
-  `docker compose exec trex-server …` — container names vary by project.)
+  container. (SQL runs on the `trex-data` node, so that's the container
+  that must resolve `minio`; to exec into it use the service name, e.g.
+  `docker compose exec trex-data …` — container names vary by project.)
 - **Separate compose projects:** create a shared user-defined network
   (`docker network create trex-shared`) and add `networks: [trex-shared]`
-  to both the Trex and MinIO services in their respective compose files.
+  to both the Trex (`trex-data`) and MinIO services in their respective compose files.
 
 If MinIO is running on the Docker host instead of in a container, replace
 `minio:9000` with `host.docker.internal:9000` (Linux requires
-`extra_hosts: ["host.docker.internal:host-gateway"]` on the Trex service).
+`extra_hosts: ["host.docker.internal:host-gateway"]` on the `trex-data` service).
 :::
 
-Then from `psql -h localhost -p 5433 -U trex -d main`:
+Then connect to Trex over pgwire (host port `5433`).
+
+:::note pgwire needs a password
+The pgwire server refuses to start without a password, and the default
+`docker-compose.yml` doesn't set one. Add a `password` to the `pgwire` entry
+in the `x-swarm-config` block at the top of `docker-compose.yml`:
+
+```json
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"trexpass"}}
+```
+
+then run `docker compose up -d`. Only the password is checked; any user
+name works.
+:::
+
+```bash
+PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main
+```
+
+In the default two-node compose, `trex-server` forwards every SQL session to
+the `trex-data` node, so the statements below (and the files and secrets
+they touch) run there.
 
 ```sql
 -- Configure S3 credentials for Trex
@@ -232,7 +254,8 @@ Ad-hoc federated queries are flexible but pay the federation cost on every
 read. For repeated reads, materialise into a daily rollup with the
 `transform` extension.
 
-Create a minimal transform plugin under `plugins-dev/`:
+Create a minimal transform plugin under `plugins-dev/` (on the host, next
+to `docker-compose.yml`):
 
 ```bash
 mkdir -p plugins-dev/@trex/sales-mart/project/models
@@ -250,10 +273,10 @@ mkdir -p plugins-dev/@trex/sales-mart/project/models
 }
 ```
 
-:::tip Transform-only plugins skip the Deno workspace
-A transform-only plugin (no `trex.functions` block) loads cleanly without a
-`deno.json` — the Deno workspace-membership regression that affects
-function workers does not affect transform-only plugins.
+:::tip Transform-only plugins are just files
+A transform-only plugin (no `trex.functions` block) needs no `deno.json` and
+no worker code: the loader registers it from `trex.transform` and expects the
+dbt-style project in a `project/` directory next to `package.json`.
 :::
 
 Add a `project.yml` so the transform engine can discover the project. Without
@@ -302,25 +325,37 @@ endpoint:
   formats: [json, csv]
 ```
 
-Plugins under `plugins-dev/` are only bind-mounted when the dev compose
-overlay is enabled. Bring the stack up with the overlay, then restart the
-Trex service so the plugin is picked up — the `-f` flags must be repeated on
-every `docker compose` call:
+The default compose doesn't mount `plugins-dev/`, so bind-mount the plugin
+into **both** Trex services: `trex-server` discovers the plugin (scanning
+`PLUGINS_DEV_PATH=/usr/src/plugins-dev`) and serves its endpoint, while the
+`trex_transform_*` functions read the project files on `trex-data`, where SQL
+runs. Add this line under `volumes:` of both `trex-data` and `trex-server`
+in `docker-compose.yml`:
+
+```yaml
+      - ./plugins-dev/@trex/sales-mart:/usr/src/plugins-dev/@trex/sales-mart
+```
+
+Then recreate the two services so the mount and the plugin take effect:
 
 ```bash
-# enable the dev overlay (exposes plugins-dev/ as a bind mount)
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
-
-# reload the plugin
-docker compose -f docker-compose.yml -f docker-compose.dev.yml restart trex
+docker compose up -d trex-data trex-server
 ```
+
+`docker compose logs trex-server | grep sales-mart` should show
+`Registered transform plugin sales-mart (project: /usr/src/plugins-dev/@trex/sales-mart/project)`.
 
 Then run the model. **Use the GraphQL `transformRun` mutation** — it
 materialises the table *and* registers the HTTP endpoint by writing a row to
-`trexdb.transform_deployment` and calling `registerTransformEndpoints`:
+`trexdb.transform_deployment` and calling `registerTransformEndpoints`. The
+transform resolvers are admin-only and authenticate with a login JWT (not a
+`trex_…` API key), so log in as the seeded admin first:
 
 ```bash
-TOKEN=trex_...
+TOKEN=$(curl -s -X POST 'http://localhost:8001/trex/auth/v1/token?grant_type=password' \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@trex.local","password":"password"}' | jq -r .access_token)
+
 curl -X POST http://localhost:8001/trex/graphql \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
@@ -331,8 +366,13 @@ curl -X POST http://localhost:8001/trex/graphql \
 The SQL function `trex_transform_run` only materialises the table. It does
 **not** register the HTTP endpoint, because endpoint registration lives in
 the GraphQL resolver path (`transform_deployment` + `registerTransformEndpoints`).
-Use the SQL form only as a lower-level alternative for ad-hoc materialisation
-when you don't need the HTTP endpoint:
+The two also write to different schemas: the resolver passes
+`destDb.destSchema` verbatim as the schema name, so the mutation above
+creates `"memory.analytics"."daily_revenue_by_region"` (a schema literally
+named `memory.analytics`), while the SQL call below creates
+`analytics.daily_revenue_by_region`. Use the SQL form only as a lower-level
+alternative for ad-hoc materialisation when you don't need the HTTP
+endpoint:
 
 ```sql
 SELECT * FROM trex_transform_run(
@@ -350,8 +390,12 @@ first.
 
 ## 6. Serve it as JSON (3 min)
 
-Because the model declared `endpoint_path='/daily-revenue'`, the transform
-plugin loader auto-mounted it as an HTTP endpoint:
+Because the model's YAML declared `endpoint.path: /daily-revenue`, the
+`transformRun` mutation registered it as an HTTP endpoint under
+`/plugins/transform/<plugin>` (outside the `/trex` base path). It goes
+through the same auth as plugin routes, so send the admin JWT; the
+`roles: [admin]` list additionally grants the endpoint's scope to an
+application role named `admin`:
 
 ```bash
 curl "http://localhost:8001/plugins/transform/sales-mart/daily-revenue?format=json" \
@@ -364,9 +408,11 @@ Switch to CSV by changing `?format=csv` (for spreadsheet exports).
 | ------ | ----------------------------------- |
 | json   | Web clients, scripts.               |
 | csv    | Spreadsheets, batch export.         |
+| arrow  | Arrow IPC stream for dataframe tools. |
 
-Arrow output is not currently registered (`?format=arrow` returns
-`400 Unsupported format`). JSON and CSV are supported.
+A format the model's `formats` list doesn't include returns
+`400 Unsupported format`. The model above lists only `json` and `csv`; omit
+`formats` to allow all three (the default is `[json, csv, arrow]`).
 
 ## 7. Visualise it (5 min)
 
@@ -389,7 +435,7 @@ For a self-contained one-off, a 30-line static HTML page using
 <script type="module">
   import Chart from "https://cdn.jsdelivr.net/npm/chart.js@4/+esm";
 
-  const TOKEN = "trex_...";
+  const TOKEN = "<access_token from the login above>";
   const res = await fetch(
     "http://localhost:8001/plugins/transform/sales-mart/daily-revenue?format=json",
     { headers: { Authorization: `Bearer ${TOKEN}` } },
@@ -415,7 +461,7 @@ For a self-contained one-off, a 30-line static HTML page using
 ## 8. Schedule freshness checks (2 min)
 
 For production, you want to know when the rollup goes stale. The
-`transform_freshness` query reports per-source lag against thresholds
+`transformFreshness` query reports per-source lag against thresholds
 declared in `sources.yml`. Inline `warn_after` / `error_after` /
 `loaded_at_field` in SQL comments are ignored — freshness config lives in
 a top-level `sources.yml` next to `project.yml`:
@@ -429,8 +475,11 @@ sources:
     error_after: { count: 2, period: day }
 ```
 
-Then poll periodically. `transformFreshness` takes the destination
-catalog/schema (it returns one row per source declared for that plugin):
+`period` is one of `minute`, `hour` or `day` (singular). Then poll
+periodically. `transformFreshness` looks each source up in the schema
+`destDb.destSchema` — the same `memory.analytics` schema the mutation wrote
+to — and returns one row per source with `status` `pass`, `warn` or
+`error`:
 
 ```graphql
 query {

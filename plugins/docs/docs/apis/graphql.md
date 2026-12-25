@@ -4,7 +4,7 @@ sidebar_position: 1
 
 # GraphQL API
 
-Trex exposes a GraphQL API via [PostGraphile 5.0](https://postgraphile.org/), which
+Trex exposes a GraphQL API via [PostGraphile 5](https://postgraphile.org/), which
 auto-generates a schema from the configured Postgres schemas and extends it with
 custom Trex management operations.
 
@@ -15,22 +15,26 @@ custom Trex management operations.
 | `POST /trex/graphql` | GraphQL query/mutation endpoint. |
 | `GET /trex/graphiql` | Interactive GraphiQL IDE. Disabled by default — set `ENABLE_GRAPHIQL=true`. |
 
-WebSocket subscriptions are mounted on the same path using the v4 simple
-subscription transport (Postgres `LISTEN`/`NOTIFY`).
+PostGraphile is only mounted when `DATABASE_URL` is set.
 
 ## Authentication
 
 GraphQL requests share session-based auth with the rest of the server. The
-`authContext` middleware extracts the access token, validates it, and sets the
-following on the request, which propagate into every Postgraphile-issued query:
+`authContext` middleware reads a user access token from
+`Authorization: Bearer <jwt>` or the `sb-access-token` cookie, or an anon /
+service-role key from the `apikey` header (legacy JWT or `sb_publishable_` /
+`sb_secret_` key). Anon and service-role keys are only honoured in the `apikey`
+header, never as a Bearer token. It sets the following on the request, which
+propagate into every PostGraphile-issued query:
 
 - a Postgres **role** — `anon` (no/invalid auth), `authenticated` (normal user),
-  or `service_role` (admin user or `service_role` apikey)
+  or `service_role` (admin user or service-role apikey)
 - `app.user_id` — current user ID
 - `app.user_role` — current user role (`admin` or `user`)
 - `request.jwt.claims` — the full JWT claims
 
-PostGraphile connects as the unprivileged `authenticator` role and issues
+PostGraphile connects as the unprivileged `authenticator` role (derived from
+`DATABASE_URL`, or set explicitly with `GRAPHQL_DATABASE_URL`) and issues
 `SET LOCAL ROLE` to the resolved role for each request (the same model PostgREST
 and Supabase use). The `trexdb` RLS policies — keyed on
 `current_setting('app.user_id')` / `app.user_role` — are therefore enforced:
@@ -55,7 +59,8 @@ The `trexdb` schema includes (among others):
 - `user`, `session`, `account`, `verification` — core auth tables
 - `role`, `api_key`, `sso_provider` — authorization
 - `setting` — server settings (omitted from GraphQL via the omit-sensitive plugin)
-- `database`, `app`, `secret`, `transform_deployment` — management state
+- `database`, `database_credential`, `secret`, `transform_deployment`,
+  `event_log` — management state
 
 The `trexdb.setting` table is force-omitted from the schema regardless of column
 comments — it stores secrets and JWTs.
@@ -84,6 +89,15 @@ to the analytical engine and PostgreSQL pool.
 | `transformPlan(pluginName, destDb, destSchema, sourceDb, sourceSchema)` | `[TransformPlanResult!]!` | Show what `transformRun` would do. |
 | `transformFreshness(pluginName, destDb, destSchema)` | `[TransformFreshnessResult!]!` | Per-model freshness vs `warn_after` / `error_after`. |
 | `availablePlugins` | `[PluginInfo!]!` | Installed-vs-registry plugin status. |
+| `registeredFunctions` | `[RegisteredFunction!]!` | Function routes registered by plugins. |
+| `roleScopeMappings` | `[RoleScopeMapping!]!` | Role → scope mappings declared by plugins. |
+| `urlScopeRequirements` | `[UrlScopeRequirement!]!` | Scopes required per URL path. |
+| `uiPluginRoutes` | `[UiPluginRoute!]!` | Registered UI plugin routes. |
+| `uiPluginsJson` | `JSON` | The merged UI plugin manifest. |
+| `registeredFlows` | `[RegisteredFlow!]!` | Flows registered by plugins. |
+| `eventLogs(level, limit, before)` | `[EventLogEntry!]!` | Rows from `trexdb.event_log`, newest first (`limit` 1–500, default 100). |
+| `agentSessions(limit, offset, agent, status)` | `[AgentSessionRow!]!` | Agent sessions. |
+| `agentSession(id)` | `AgentSessionDetail` | One agent session with its turns and steps. |
 
 ### Mutations
 
@@ -91,19 +105,24 @@ to the analytical engine and PostgreSQL pool.
 |-----------|---------|-------------|
 | `installPlugin(packageSpec)` | `PluginResult!` | Install a plugin from the configured npm registry. |
 | `uninstallPlugin(packageName)` | `PluginResult!` | Remove an installed plugin. |
+| `updatePlugin(packageName, version)` | `PluginResult!` | Reinstall a plugin, optionally at a given version. |
+| `loadExtension(extensionName)` | `ServiceActionResult!` | `LOAD` an engine extension. |
 | `runPluginMigrations(pluginName)` | `RunMigrationResult!` | Run pending migrations for one or all plugins. |
 | `startService(extension, config)` | `ServiceActionResult!` | Start a service extension. |
 | `stopService(extension)` | `ServiceActionResult!` | Stop a service extension. |
 | `restartService(extension, config)` | `ServiceActionResult!` | Restart a service extension. |
 | `testDatabaseConnection(databaseId)` | `TestConnectionResult!` | Smoke-test a federated database config. |
+| `reloadSsoProviders` | `Boolean!` | No-op kept for compatibility (SSO providers are read from the database on each request). |
 | `startEtlPipeline(...)` | `EtlActionResult!` | Start an ETL pipeline via the etl extension. |
 | `stopEtlPipeline(name)` | `EtlActionResult!` | Stop a pipeline. |
 | `transformRun(pluginName, destDb, destSchema, sourceDb, sourceSchema)` | `[TransformRunResult!]!` | Run all models. Persists deployment in `trexdb.transform_deployment` and registers HTTP endpoints. |
 | `transformSeed(pluginName, destDb, destSchema)` | `[TransformSeedResult!]!` | Load CSV seeds. |
 | `transformTest(pluginName, destDb, destSchema, sourceDb, sourceSchema)` | `[TransformTestResult!]!` | Run model tests. |
+| `rotateAnonKey` / `rotateServiceRoleKey` | `String!` | Re-issue the legacy anon / service-role JWT key (see [Secret rotation](../operations/secret-rotation)). |
+| `rotatePublishableKey` / `rotateSecretKey` | `String!` | Re-issue the `sb_publishable_` / `sb_secret_` key. |
 
-All mutations and most management queries assert `app.user_role = 'admin'` and
-return `Forbidden` otherwise.
+Every custom query and mutation asserts `app.user_role = 'admin'` and returns
+`Forbidden` otherwise.
 
 ## Example Queries
 
@@ -137,5 +156,8 @@ query {
 
 ## Subscriptions
 
-Real-time subscriptions use the v4 simple-subscription transport (Postgres
-`LISTEN`/`NOTIFY`). Connect a `graphql-ws` client to `ws://…/trex/graphql`.
+The schema includes the v4 simple-subscriptions plugin (a `listen(topic:)`
+subscription backed by Postgres `LISTEN`/`NOTIFY`), but the GraphQL WebSocket
+transport is not enabled (`grafserv.websockets` is not set in
+`core/server/postgraphile.ts`), so subscriptions are not served over
+`/trex/graphql`. For live updates use the [Realtime API](realtime).

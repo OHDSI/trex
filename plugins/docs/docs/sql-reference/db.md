@@ -264,7 +264,10 @@ Execute a distributed SQL query. Routes through DataFusion when distributed mode
 |-----------|------|-------------|
 | sql | VARCHAR | SQL query to execute |
 
-**Returns:** TABLE (dynamic columns matching query schema)
+**Returns:** TABLE — one column per result column of the query, named after
+it; every column is returned as VARCHAR. When distributed mode is enabled the
+query first passes admission control and fails with `Query rejected: ...` or
+`Query queued at position N` if it cannot run now.
 
 ```sql
 SELECT * FROM trex_db_query('SELECT count(*) FROM distributed_table');
@@ -276,7 +279,7 @@ Set the session query priority for admission control.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| priority | VARCHAR | Priority level: `batch`, `interactive`, or `system` |
+| priority | VARCHAR | Priority level: `batch`, `interactive` (default), or `system` (case-insensitive) |
 
 **Returns:** VARCHAR
 
@@ -367,14 +370,39 @@ SELECT trex_db_repartition_table('events', '{"strategy": "range", "column": "ts"
 
 ### `trex_db_start_service(extension, config)`
 
-Start a service extension (flight, pgwire, trexas, chdb, etl).
+Start a service extension and register it in gossip under
+`service:<extension>`. The extension's own start function is called with
+values taken from the JSON config:
+
+| Extension | Config keys (defaults) |
+|-----------|------------------------|
+| `flight` | `host` (`0.0.0.0`), `port` (`8815`); `cert_path`, `key_path`, `ca_cert_path` switch to TLS |
+| `pgwire` | `host` (`127.0.0.1`), `port` (`5432`), `password`, `db_credentials` |
+| `trexas` | the whole config is passed to `trex_start_server_with_config` (see [runtime](runtime)) |
+| `chdb` | `data_path` (optional) |
+| `etl` | `pipeline_name`, `connection_string` (both required), `batch_size` (`1000`), `batch_timeout_ms` (`5000`), `retry_delay_ms` (`10000`), `retry_max_attempts` (`5`) |
+| `quack` | `token` (required, at least 4 characters), `host` (`0.0.0.0`), `port` (`9494`), `disable_ssl`, `ssl_cert_file`, `ssl_key_file` |
+| `distributed-scheduler` | `host` (`0.0.0.0`), `port` (`50050`) |
+| `distributed-executor` | `host` (`0.0.0.0`), `port` (`50051`), `scheduler_url` (`http://localhost:50050`) |
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| extension | VARCHAR | Extension name |
+| extension | VARCHAR | Extension name (see table above) |
 | config | VARCHAR | JSON service config |
 
-**Returns:** VARCHAR
+**Returns:** VARCHAR — a status message. Unknown extensions, invalid JSON and
+start failures are reported in the returned string rather than raised.
+
+:::caution
+The SQL that `trex_db_start_service` generates for `flight`, `chdb`, `etl`
+and the `distributed-*` services calls legacy function names
+(`start_flight_server`, `chdb_start_database`, `etl_start`,
+`swarm_start_distributed_*`) that the current extensions no longer register,
+so those starts return `Failed to start ...`. Call the extension's own
+function instead (`trex_db_flight_start`, [`trex_chdb_start`](chdb),
+[`trex_etl_start`](etl)). `pgwire` and `trexas` work through this function;
+`SWARM_CONFIG` boot orchestration starts `flight` in-process.
+:::
 
 ```sql
 SELECT trex_db_start_service('pgwire', '{"host": "0.0.0.0", "port": 5432}');
@@ -396,21 +424,24 @@ SELECT trex_db_stop_service('pgwire');
 
 ### `trex_db_load(extension)`
 
-Load a `.trex` extension file.
+Load a `.trex` extension by name (runs `LOAD '<extension>.trex'`). The name
+may only contain letters, digits, `_` and `-` — paths and the `.trex` suffix
+are rejected.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| extension | VARCHAR | Extension file path |
+| extension | VARCHAR | Extension name |
 
 **Returns:** VARCHAR
 
 ```sql
-SELECT trex_db_load('/usr/lib/trexsql/extensions/my_ext.trex');
+SELECT trex_db_load('chdb');
 ```
 
 ### `trex_db_register_service(service_name, host, port)`
 
-Register a service in gossip without starting a server.
+Register a service in gossip without starting a server. Registering
+`flight` also advertises the local tables and starts the catalog refresh.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -600,7 +631,7 @@ Show status of all queued and running queries.
 | Column | Type | Description |
 |--------|------|-------------|
 | query_id | VARCHAR | Query identifier |
-| status | VARCHAR | queued, running, completed |
+| status | VARCHAR | `running` or `queued` |
 | queue_position | VARCHAR | Position in queue |
 | submitted_at | VARCHAR | Submission timestamp |
 | user_id | VARCHAR | Submitting user |

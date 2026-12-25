@@ -32,10 +32,20 @@ flowchart LR
 Prerequisites: [Quickstart: Deploy](../quickstarts/deploy) running, plus a
 reachable Postgres with `wal_level = logical`.
 
-> **Auth note:** pgwire on the default `latest` image starts without
-> authentication (`pgwire starting without authentication` appears in the
-> startup logs), so `psql -U trex` connects with no password. Production
-> deployments should configure pgwire credentials before exposing the port.
+:::note pgwire needs a password
+The pgwire server refuses to start without a password, and the default
+`docker-compose.yml` doesn't set one. Add a `password` to the `pgwire` entry
+in the `x-swarm-config` block at the top of `docker-compose.yml`:
+
+```json
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"trexpass"}}
+```
+
+then run `docker compose up -d`. Only the password is checked; any user
+name works. In the default two-node compose, `trex-server` forwards every
+pgwire session to the `trex-data` node, so the pipelines, replicated tables
+and transform runs below all live there.
+:::
 
 ## 1. Prepare the source Postgres (5 min)
 
@@ -71,7 +81,8 @@ the pipeline running.
 
 ## 2. Start the CDC pipeline in Trex (3 min)
 
-From a Trex pgwire session (`psql -h localhost -p 5433 -U trex -d main`):
+From a Trex pgwire session
+(`PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main`):
 
 ```sql
 SELECT trex_etl_start(
@@ -90,14 +101,11 @@ only — URI form (`postgres://...`) is not supported. The publication name
 travels in the same string as `publication=trex_pub`, not as a separate
 argument.
 
-> **Known issue:** the current `latest` image's `etl` extension panics on
-> every replication-mode call (`copy_only`, `cdc_only`, and `copy_and_cdc`)
-> — the rustls crate's CryptoProvider isn't installed at extension boot, so
-> the first TLS handshake aborts and takes the trex process with it.
-> Symptom: `failed to bootstrap rustls CryptoProvider` in the container
-> logs, and the pgwire connection drops mid-call. A fix is in progress;
-> track via the etl extension issues. Until then, the CDC path in this
-> tutorial cannot be exercised against the published image.
+Other keys the string understands: `port` (default `5432`), `dbname`
+(default `postgres`), `user` (default `postgres`) and `schema` (default
+`public`). `publication` is required for `copy_and_cdc` and `cdc_only`,
+optional for `copy_only`. The shorter overloads `trex_etl_start(name, conn)`
+and `trex_etl_start(name, conn, mode)` use default batch and retry settings.
 
 The valid replication modes:
 
@@ -205,17 +213,22 @@ the top of the SQL (those are silently ignored).
 materialized: incremental
 unique_key: order_id
 incremental_strategy: append
-loaded_at_field: created_at
-warn_after: 10 minutes
-error_after: 1 hour
-endpoint_path: /orders
+endpoint:
+  path: /orders
 ```
+
+(Freshness thresholds don't go here — they live in `sources.yml`, see
+Section 7.)
 
 `incremental_strategy: append` is **critical** — the default
 `delete_insert` (and `merge`) strategies skip runs whose model checksum is
 unchanged, which would defeat the auto-pickup demo in Section 6.
 
-Add a downstream rollup that depends on `fct_orders`:
+Add a downstream rollup that depends on `fct_orders`. Make it a `view`: a
+`table` model is only rebuilt when its own SQL/YAML (or an upstream model's
+definition) changes, so on a scheduled run with unchanged definitions it
+would report `no_change` and go stale, while a view always reflects the
+current `fct_orders`:
 
 `plugins-dev/@trex/sales-warehouse/project/models/agg_daily_revenue.sql`:
 
@@ -232,11 +245,9 @@ GROUP BY region_code, day
 `plugins-dev/@trex/sales-warehouse/project/models/agg_daily_revenue.yml`:
 
 ```yaml
-materialized: table
-loaded_at_field: day
-warn_after: 30 minutes
-error_after: 2 hours
-endpoint_path: /daily-revenue
+materialized: view
+endpoint:
+  path: /daily-revenue
 ```
 
 Add a test:
@@ -251,17 +262,20 @@ SELECT order_id
 
 Tests pass when they return zero rows.
 
-Plugins under `plugins-dev/` are only bind-mounted into the container when
-the dev compose overlay is enabled. Bring the stack up with the overlay (if
-you haven't already), then restart the Trex service so the plugin loads. The
-`-f` flags must be repeated on every `docker compose` call:
+The default compose doesn't mount `plugins-dev/`. Bind-mount the plugin
+into **both** Trex services — `trex-data` is where `trex_transform_*` reads
+the project files, `trex-server` is where the plugin loader registers it —
+by adding this line under `volumes:` of `trex-data` and `trex-server` in
+`docker-compose.yml`:
+
+```yaml
+      - ./plugins-dev/@trex/sales-warehouse:/usr/src/plugins-dev/@trex/sales-warehouse
+```
+
+Then recreate the two services:
 
 ```bash
-# enable the dev overlay (exposes plugins-dev/ as a bind mount)
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
-
-# reload the plugin
-docker compose -f docker-compose.yml -f docker-compose.dev.yml restart trex
+docker compose up -d trex-data trex-server
 ```
 
 ## 4. First run — bulk build (3 min)
@@ -290,7 +304,7 @@ SELECT name, action, materialized, duration_ms
 SELECT COUNT(*) FROM warehouse.fct_orders;
 SELECT * FROM warehouse.agg_daily_revenue ORDER BY day DESC LIMIT 5;
 
--- Run tests
+-- Run tests (status is 'pass' or 'fail')
 SELECT name, status, rows_returned
   FROM trex_transform_test(
     '/usr/src/plugins-dev/@trex/sales-warehouse/project',
@@ -303,7 +317,7 @@ SELECT name, status, rows_returned
 
 The CDC pipeline keeps the source-mirrored tables (`public.orders`,
 `public.customers`) up to date in seconds. To propagate changes into the
-marts, schedule periodic `transformRun` calls.
+marts, schedule periodic transform runs.
 
 Two options:
 
@@ -311,17 +325,20 @@ Two options:
 
 ```bash
 # /etc/cron.d/trex-warehouse — every 5 minutes
-*/5 * * * * curl -s -X POST http://localhost:8001/trex/graphql \
-  -H "Authorization: Bearer $TREX_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"query":"mutation { transformRun(pluginName: \"sales-warehouse\", destDb: \"memory\", destSchema: \"warehouse\", sourceDb: \"memory\", sourceSchema: \"public\") { name action durationMs } }"}' \
-  > /var/log/trex-warehouse.log
+*/5 * * * * root PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main -t -A \
+  -c "SELECT name, action, duration_ms FROM trex_transform_run('/usr/src/plugins-dev/@trex/sales-warehouse/project', 'warehouse', source_schema => 'public')" \
+  >> /var/log/trex-warehouse.log
 ```
 
-> **Known issue:** if the GraphQL mutation fails with a `Table does not
-> exist` error, the resolver is concatenating `sourceDb.sourceSchema`
-> incorrectly — fix in progress. The SQL alternative is reliable today:
-> `SELECT * FROM trex_transform_run('/path/to/project', 'warehouse', source_schema => 'public');`
+The SQL call only materialises. To also serve the models' `endpoint`
+paths over HTTP (`/plugins/transform/sales-warehouse/orders`,
+`.../daily-revenue`), run the GraphQL `transformRun` mutation instead; it
+is admin-only and needs a login JWT, and it writes to a schema literally
+named `memory.warehouse` (it joins `destDb.destSchema`), not `warehouse`:
+
+```graphql
+mutation { transformRun(pluginName: "sales-warehouse", destDb: "memory", destSchema: "warehouse", sourceDb: "memory", sourceSchema: "public") { name action durationMs } }
+```
 
 ### Option B: a flow plugin (Prefect)
 
@@ -343,7 +360,7 @@ VALUES (999999, 42, 12.34, 'placed', NOW(), NOW());
 ```
 
 Within a few seconds, the `etl` pipeline replicates it. On the next
-`transform_run`:
+`trex_transform_run`:
 
 ```sql
 SELECT name, action, materialized, duration_ms
@@ -352,8 +369,8 @@ SELECT name, action, materialized, duration_ms
     'warehouse',
     source_schema => 'public'
   );
--- fct_orders: action=incremental, processes only the new row → fast
--- agg_daily_revenue: action=replace, full rebuild
+-- fct_orders: action=update, appends only rows past the high-water mark → fast
+-- agg_daily_revenue: action=no_change (a view — it already reflects fct_orders)
 ```
 
 > **Strategy caveat:** the auto-pickup behaviour above relies on
@@ -363,10 +380,11 @@ SELECT name, action, materialized, duration_ms
 > no-op. Stick to `append` (or `microbatch`) when you want every scheduled
 > run to ingest newly-arrived rows.
 
-The downstream `agg_daily_revenue` is materialised as a `table`, so it
-fully rebuilds. For most rollups this is fine and keeps the model simple.
-If your aggregate gets large, switch it to `incremental` too with an
-`append` or `microbatch` strategy.
+The downstream `agg_daily_revenue` is a `view`, so it is recomputed on
+read. For most rollups this is fine and keeps the model simple. If your
+aggregate gets expensive to compute, materialise it as `incremental` with a
+`microbatch` strategy (`updated_at` + `batch_size`) so each run recomputes
+only recent batches.
 
 ## 7. Freshness alerts (3 min)
 
@@ -381,24 +399,16 @@ mirrors are still receiving data. Declare the source you care about:
 sources:
   - name: orders
     loaded_at_field: created_at
-    warn_after: { count: 10, period: minutes }
-    error_after: { count: 1, period: hours }
+    warn_after: { count: 10, period: minute }
+    error_after: { count: 1, period: hour }
 ```
 
-Then poll freshness against the **source** schema (`public`), not the
-warehouse schema. The GraphQL form is the reliable interface in the
-current image:
-
-```graphql
-query { transformFreshness(pluginName: "sales-warehouse", destDb: "memory", destSchema: "warehouse") { name status ageHours maxLoadedAt } }
-```
-
-> **Known issue:** the SQL form below may panic on certain
-> `loaded_at_field` types in the current image — `trex_transform_freshness`
-> errors with `Binder Error: No function matches '-(TIMESTAMP WITH TIME ZONE, TIMESTAMP)'`
-> when subtracting timestamps of mixed tz-awareness. A fix to the freshness
-> extension's type cast is in progress. Until then, prefer the GraphQL form
-> above.
+`period` is one of `minute`, `hour` or `day` (singular). Then poll
+freshness against the **source** schema (`public`), not the warehouse
+schema. Use the SQL form: the GraphQL `transformFreshness` query always
+looks sources up in `destDb.destSchema`, so it can't point at `public`.
+Both sides of the age calculation are cast to `TIMESTAMP`, so
+`TIMESTAMPTZ` columns work.
 
 ```sql
 SELECT name, status, age_hours, max_loaded_at
@@ -406,16 +416,20 @@ SELECT name, status, age_hours, max_loaded_at
     '/usr/src/plugins-dev/@trex/sales-warehouse/project',
     'public'
   )
- WHERE status != 'ok';
+ WHERE status != 'pass';
 ```
 
-Pipe the rows where `status = 'error'` into your alerting:
+`status` is `pass`, `warn` or `error` (a missing table or an all-`NULL`
+`loaded_at_field` also reports `error`). Pipe the rows where
+`status = 'error'` into your alerting:
 
 ```bash
 # Alert hook — pages on freshness regressions
-curl -s ... | jq -r '.[] | select(.status == "error") | .name' | while read name; do
-  curl -X POST $SLACK_WEBHOOK \
-    -d "{\"text\":\"⚠️  Trex model $name is stale.\"}"
+PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main -t -A -c \
+  "SELECT name FROM trex_transform_freshness('/usr/src/plugins-dev/@trex/sales-warehouse/project', 'public') WHERE status = 'error'" |
+while read name; do
+  curl -X POST "$SLACK_WEBHOOK" \
+    -d "{\"text\":\"Trex source $name is stale.\"}"
 done
 ```
 

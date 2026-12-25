@@ -67,9 +67,14 @@ metadata database) is dispatched to the PostgreSQL path automatically.
 
 ### Status values
 
-`trex_migration_run` / `trex_migration_run_schema` report a per-migration
-`status`. Besides the success/error states, already-applied migrations that are
-re-discovered on a subsequent run are reported with status `skipped`.
+`trex_migration_run` / `trex_migration_run_schema` return one row per
+discovered migration: `applied` for migrations executed by this call and
+`skipped` for migrations that were already in the history table. A failing
+migration is rolled back and the call raises an error
+(`Migration V<n>__<name> failed: ...`) instead of returning rows.
+
+`trex_migration_status` / `trex_migration_status_schema` report `applied`,
+`pending` or `checksum_mismatch` without executing anything.
 
 :::note
 At startup the Trex binary runs its core schema migrations against the
@@ -121,8 +126,8 @@ Discover and execute pending migrations from a directory. Migrations are SQL fil
 | Column | Type | Description |
 |--------|------|-------------|
 | version | INTEGER | Migration version number |
-| name | VARCHAR | Migration file name |
-| status | VARCHAR | Execution status |
+| name | VARCHAR | Migration name (the part of the filename after `__`) |
+| status | VARCHAR | `applied` or `skipped` |
 
 ```sql
 SELECT * FROM trex_migration_run('./migrations');
@@ -141,9 +146,9 @@ Show status of all discovered migrations (applied, pending, or checksum mismatch
 | Column | Type | Description |
 |--------|------|-------------|
 | version | INTEGER | Migration version number |
-| name | VARCHAR | Migration file name |
+| name | VARCHAR | Migration name (the part of the filename after `__`) |
 | status | VARCHAR | applied, pending, or checksum_mismatch |
-| applied_on | VARCHAR | Application timestamp |
+| applied_on | VARCHAR | Application timestamp (empty for pending) |
 | checksum | VARCHAR | File checksum |
 
 ```sql
@@ -165,8 +170,8 @@ Run migrations in a specific schema and database. Supports both trexsql and Post
 | Column | Type | Description |
 |--------|------|-------------|
 | version | INTEGER | Migration version number |
-| name | VARCHAR | Migration file name |
-| status | VARCHAR | Execution status |
+| name | VARCHAR | Migration name (the part of the filename after `__`) |
+| status | VARCHAR | `applied` or `skipped` |
 
 ```sql
 SELECT * FROM trex_migration_run_schema('./migrations', 'my_schema', 'my_database');
@@ -187,9 +192,9 @@ Show migration status in a specific schema and database.
 | Column | Type | Description |
 |--------|------|-------------|
 | version | INTEGER | Migration version number |
-| name | VARCHAR | Migration file name |
+| name | VARCHAR | Migration name (the part of the filename after `__`) |
 | status | VARCHAR | applied, pending, or checksum_mismatch |
-| applied_on | VARCHAR | Application timestamp |
+| applied_on | VARCHAR | Application timestamp (empty for pending) |
 | checksum | VARCHAR | File checksum |
 
 ```sql

@@ -13,8 +13,14 @@ Sessions, turns, and steps are persisted so runs can be replayed and audited
 from the Agent Runs dashboard.
 
 Agents reuse the [function plugin](./function-plugins) proxy for routing, auth,
-and SSE piping; the worker's `servicePath` is the shared runtime service in
-`core/server/agents/service`.
+and SSE piping. At registration Trex stages the runtime (`core/server/agents`)
+and the agent directory into a per-agent temporary directory, which becomes the
+worker's `servicePath`.
+
+This page covers authoring. How turns, subagents, approvals, channels and
+models behave at runtime is described in the [agents runtime
+overview](../agents/overview). Every environment variable is listed in
+[Agents Configuration](../agents/configuration).
 
 ## Configuration
 
@@ -39,10 +45,10 @@ Declare agents under `trex.agents` in `package.json`:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | string | Agent name (`[a-zA-Z0-9_-]`). Mounted at `${PLUGINS_BASE_PATH}/<scope>/<name>`. |
-| `dir` | string | Agent directory relative to the plugin, containing `instructions.md` and friends. Default `agent`. |
+| `name` | string | Agent name: an alphanumeric first character, then `[a-zA-Z0-9_-]`. Mounted at `${PLUGINS_BASE_PATH}/<scope>/<name>`. |
+| `dir` | string | Agent directory relative to the plugin, containing `instructions.md` and friends. Default `agent`. Registration fails if neither `instructions.md` nor `instructions.edn` exists. |
 | `env` | object | Per-agent env vars (with `${VAR}` substitution, same syntax as function plugins). Overrides passthrough vars; **cannot** override reserved keys. |
-| `memory` | array | Links to declared [memory plugin](./memory-plugins) brains: `[{ "name": "handbook", "mode": "read" \| "readwrite" }]`. Each link generates namespaced `<name>_search` / `<name>_recall` / `<name>_get_page` (and `<name>_capture` for `readwrite`) tools plus a usage skill at boot. |
+| `memory` | array | Links to declared [memory plugin](./memory-plugins) brains: `[{ "name": "handbook", "mode": "read" \| "readwrite" }]`. Each link generates namespaced `<name>_search` / `<name>_recall` / `<name>_get_page` (and `<name>_capture` for `readwrite`) tools plus a usage skill at boot. A link to an undeclared memory skips this agent. |
 
 `trex.agents` may be a single object or an array of them.
 
@@ -62,7 +68,7 @@ file):
 ```
 agent/
 ├── instructions.md          # required — the system prompt (or instructions.edn)
-├── agent.ts                 # optional — defineAgent({ model, maxSteps, hooks })
+├── agent.ts                 # optional — defineAgent({ model, maxSteps, hooks, ... })
 ├── deno.json                # optional — extra import-map entries for tools
 ├── dynamic-tools.ts         # optional — defineToolProvider (per-request tools)
 ├── tools/
@@ -89,10 +95,19 @@ an `.edn` file exist, the eve-native form wins.
 
 ## Authoring API
 
-The runtime injects an import map exposing the `eve` authoring shim, the AI SDK
-(`ai`, `@ai-sdk/anthropic`, `@ai-sdk/openai`, `@ai-sdk/google`,
-`@ai-sdk/amazon-bedrock`), `zod`, and `pg`. An agent's own `deno.json` imports
-are merged on top, so tools can pull in extra npm dependencies.
+The runtime injects an import map exposing:
+
+- the `eve` authoring shim (`eve`, `eve/tools`, `eve/evals`, `eve/connections`,
+  `eve/channels`, `eve/channels/<adapter>`), plus `eve/core/` for the runtime's
+  own modules;
+- the AI SDK: `ai` and `@ai-sdk/anthropic`, `@ai-sdk/openai`, `@ai-sdk/google`,
+  `@ai-sdk/amazon-bedrock`, `@ai-sdk/azure`, `@ai-sdk/google-vertex`
+  (with `/anthropic` and `/maas`);
+- `zod`, `pg` and `edn-data`.
+
+An agent's own `deno.json` imports are merged on top, so tools can pull in
+extra npm dependencies. An agent may also import from sibling directories of
+its plugin (for example devx's `../functions/...`); those are staged with it.
 
 ### Defining the agent
 
@@ -108,9 +123,18 @@ export default defineAgent({
 });
 ```
 
-`model` is a `provider/model-id` string, where `provider` is one of `anthropic`,
-`openai`, `google`, or `bedrock`. If omitted, the runtime uses
-`TREX_AGENTS_DEFAULT_MODEL`.
+`model` is a `provider/model-id` string. Supported providers are `anthropic`,
+`openai`, `google`, `bedrock`, `bedrock-openai`, `azure`, `azure-anthropic`,
+`vertex`, `vertex-anthropic` and `vertex-maas`. An unknown prefix goes through
+the OpenAI provider, so OpenAI-compatible endpoints work through
+`OPENAI_BASE_URL`. Credentials per provider are listed in
+[Models and providers](../agents/overview#models-and-providers). If `model` is
+omitted, the runtime uses `TREX_AGENTS_DEFAULT_MODEL`.
+
+Other `defineAgent` fields: `maxOutputTokens`, `context` (compaction and
+tool-output limits), `escalate` (per-agent escalate list), `reasoningEffort`,
+`skills` (on subagents) and `scratchDir`. See
+[Agent config](../agents/configuration#agent-config-agentts).
 
 ### Defining tools
 
@@ -137,14 +161,21 @@ export default defineTool({
 | `description` | Required. Shown to the model. |
 | `inputSchema` | Required. A Zod schema or a JSON Schema object. |
 | `execute(input, ctx)` | Required unless `clientOnly`. Runs server-side; may use `ctx.sql` / `ctx.emit`. |
-| `needsApproval` | Gate execution behind a human approval (see [Approvals](#approvals)). |
+| `needsApproval` | `true`: gate the call through the approval policy (see [Approvals](#approvals)). `"human"`: the call is itself a question for a person, so it always gates, never takes a sticky grant or the auto-reviewer's answer, and is denied when nobody can be asked. |
 | `clientOnly` | Forward the call to the frontend instead of executing server-side. |
 | `idempotent` | Marks the tool safe to retry. |
+| `modifiesState` | The tool changes state. Such tools run one at a time and never alongside read-only tools in the same step. |
+| `postsToChannel` | The tool talks to the channel itself (its own REST call). The runtime then does not post a "nothing happened" fallback for the turn. |
 
 The `ctx` (`ToolContext`) carries `sessionId`, `userId` (from the proxy-injected
-`x-user-id` header, never client `metadata`), a pg query fn `sql`, and a
-fire-and-forget `emit(name, data)` for custom progress events. All are optional —
+`x-user-id` header, never client `metadata`), `metadata`, a pg query fn `sql`, a
+fire-and-forget `emit(name, data)` for custom progress events, the turn's abort
+`signal`, and `activateTools(names)` for deferred tools. All are optional —
 guard with `ctx?.sql?.(...)` / `ctx?.emit?.(...)`.
+
+A tool can show the model images by returning
+`{ type: "tool-media", text, media: [{ type: "image", data, mediaType }] }`
+(base64 data). See [Images](../agents/overview#images).
 
 ### Per-request hooks
 
@@ -157,6 +188,13 @@ cached at load time), each receiving a per-request `HookCtx` (`sessionId`,
 | `resolveModel(ctx)` | Return a model string or a `{ provider, modelId, apiKey, baseURL }` spec — e.g. per-tenant credentials. A throw fails the turn (no silent fallback to env credentials). |
 | `buildInstructions(base, ctx)` | Return the effective system prompt, derived from the loaded `instructions.md`. A throw fails the turn. |
 | `filterTools(name, def, ctx)` | Synchronous per-tool yes/no over the merged tool set (authored + dynamic + built-in). Return `false` to drop a tool. |
+| `resolveMaxSteps(ctx)` | Return a step budget for this turn, or `undefined` to keep `maxSteps`. |
+| `resolveEngine(ctx)` | Return an external engine that runs the whole turn with its own tools, or `undefined` for the normal model loop. |
+| `buildUserMessage(base, ctx)` | Rewrite this turn's user message (the per-turn twin of `buildInstructions`, which keeps the system prompt cacheable). A throw fails the turn. |
+| `onToolCall(call, ctx)` / `onToolResult(call, ctx)` | Run after the approval gate for authored, dynamic and MCP tools (not the `skill`/`agent`/`connection_search` built-ins). `onToolCall` may deny or rewrite the input, `onToolResult` may rewrite the result. A throwing hook denies that call. |
+| `onTurnEnd(turn, ctx)` | After a successful turn. Errors are logged and ignored. |
+| `onCompact(phase, info, ctx)` | Before (`pre`, may return text to keep in the summary) and after (`post`) a compaction. |
+| `resolveWorkspace(info)` | The git worktree a session's file tools write into. Enables the turn diff route. |
 
 A `dynamic-tools.ts` default-exporting `defineToolProvider((ctx) => ...)` supplies
 per-request tools (e.g. from an MCP server). Unlike the hooks above, a rejecting
@@ -165,14 +203,16 @@ static tool set.
 
 ## Environment Variables
 
-Agent workers receive:
+Agent workers do not inherit the host environment. They receive:
 
 1. **Passthrough** host vars, forwarded only when set: `DATABASE_URL`,
-   `TREX_AGENTS_DEFAULT_MODEL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-   `OPENAI_BASE_URL`, `GOOGLE_GENERATIVE_AI_API_KEY`, `AWS_BEARER_TOKEN_BEDROCK`,
-   `AWS_REGION`.
+   `TREX_AGENTS_DEFAULT_MODEL`, the provider credentials (Anthropic, OpenAI,
+   Google, Bedrock, Azure, Microsoft Foundry, Vertex AI), `TREX_ROOT_KEY`,
+   `DEVX_ENCRYPTION_KEY` and the `AGENTS_IMAGE_*` settings. The full list is in
+   [Agents Configuration](../agents/configuration#host-passthrough-variables).
 2. The agent entry's **`env`** block (with `${VAR}` substitution) — may override
-   passthrough vars.
+   passthrough vars. Everything else, including channel credentials,
+   `AGENTS_ESCALATE_TOOLS` and `TREX_AUTO_REVIEW_MODEL`, must come from here.
 3. **Reserved** keys, injected last so they can't be overridden:
    `TREX_AGENT_DIR`, `TREX_AGENT_NAME`, `TREX_PLUGIN_NAME`, `TREX_AGENT_BASE`
    (the worker's mount path, used to strip the route prefix).
@@ -184,20 +224,34 @@ Each agent mounts at `${PLUGINS_BASE_PATH}/<scope>/<name>` (default
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/eve/v1/session` | Create a session. Optional `{ message, metadata }` starts the first turn immediately. Returns `{ sessionId, continuationToken }`. |
-| `POST` | `/eve/v1/session/:id` | Follow-up turn. Accepts `message` and/or `inputResponses` (structured HITL answers). |
+| `POST` | `/eve/v1/session` | Create a session. Optional `{ message, metadata }` starts the first turn immediately; `unattended`, `approverReachable` and `approvalMode` (`ask`/`auto`) set the approval behavior. Returns `{ sessionId, continuationToken }`. |
+| `POST` | `/eve/v1/session/:id` | Follow-up turn. Accepts `message`, `inputResponses` (structured HITL answers) and/or `approvalMode`. A message sent while a turn runs is queued and steered into it. |
+| `POST` | `/eve/v1/session/:id/cancel` | Cancel the running turn and its subagents. Owner-only. |
 | `POST` | `/eve/v1/session/:id/approval` | Resolve a tool-approval request: `{ requestId, decision }` where `decision` is `approve`, `deny`, `always`, or `never`. Owner-only. |
-| `GET` | `/eve/v1/session/:id/stream` | SSE event stream. Reconnect with `?startIndex=<count>`; `?replayOnly=1` skips the live tail. |
+| `GET` | `/eve/v1/session/:id/pending-approval` | The open approval request, if any. Owner-only. |
+| `GET` | `/eve/v1/session/:id/auto-reviews` | Auto-mode review decisions, `?since=<iso>`. Owner-only. |
+| `GET` | `/eve/v1/session/:id/stream` | SSE event stream (eve stream version 27; `?streamVersion=26` for the older vocabulary). Reconnect with `?startIndex=<count>`; `?follow=false` (v27) or `?replayOnly=1` (v26) skips the live tail. |
+| `GET` | `/eve/v1/session/:id/turn/:turnId/diff` | `git diff` of the paths a turn touched (needs `resolveWorkspace`). |
 | `GET` | `/eve/v1/info` | eve `AgentInfoResult` — tools, skills, subagents, instructions. |
 | `GET` | `/eve/v1/health`, `/healthz` | Liveness. |
 | `POST` | `/chat` | Stateless [AI SDK UIMessage stream](https://sdk.vercel.ai/) — no persistence; per-request turn used by `useChat` frontends. |
 
 ### Approvals
 
-A tool with `needsApproval: true` pauses the turn and emits an approval request
-over the stream. The client resolves it via the `/approval` route. `always` /
-`never` decisions are sticky (persisted per user) and require an authenticated
-caller; `approve` / `deny` are one-shot.
+A tool with `needsApproval: true` goes through the approval policy. Depending
+on the escalate list, the session's mode and any sticky grant, the call runs,
+is denied, or pauses the turn with an `input.requested` event. The client
+resolves a paused call via the `/approval` route:
+
+- `approve` / `deny` are one-shot.
+- `always` / `never` are sticky, stored per user, agent, tool and scope. They
+  require an authenticated caller.
+- `always` is refused for tools on the escalate list.
+- An unanswered request times out after 30 minutes.
+
+Sessions in auto mode ask a reviewer model first. The full policy (escalate
+tiers, `AGENTS_ESCALATE_TOOLS`, unattended sessions, auto-review) is described
+in [Approvals](../agents/overview#approvals).
 
 ## Channels
 
@@ -214,23 +268,29 @@ export default discordChannel();
 ```
 
 Built-in adapters: `eve` (web), `discord`, `slack`, `telegram`, `twilio`
-(SMS), `github`, `linear`, `teams`, plus `custom`. Each mounts at
+(SMS), `github`, `linear`, `teams`. Each mounts at
 `…/eve/v1/<channelId>` under the agent's base path and authenticates by
 **platform signature** (not the Trex JWT); credentials come from per-adapter
-env vars (`DISCORD_PUBLIC_KEY`, `SLACK_SIGNING_SECRET`, …). Optional
-`<PREFIX>_ALLOWED_USERS` / `<PREFIX>_ALLOWED_CHANNELS` env vars (e.g.
-`DISCORD_ALLOWED_USERS`) restrict who can trigger the agent; allow-listing a
-channel also covers threads spawned inside it.
+env vars (`DISCORD_PUBLIC_KEY`, `SLACK_SIGNING_SECRET`, …), which must be set
+in the agent's `env` block because they are not on the passthrough list (see
+[Channel credentials](../agents/configuration#channel-credentials)). The
+Discord and Slack adapters also honor `DISCORD_ALLOWED_USERS` /
+`DISCORD_ALLOWED_CHANNELS` and `SLACK_ALLOWED_USERS` / `SLACK_ALLOWED_CHANNELS`
+(comma-separated ids); allow-listing a channel also covers threads spawned
+inside it.
 
 **Discord gateway mode**: setting `DISCORD_GATEWAY=1` in the agent's manifest
 `env` block (per-agent, deliberately no host-wide fallback) makes the server
 open an *outbound* WebSocket to Discord's gateway instead of receiving signed
 webhooks — no public URL needed, works behind NAT. Leave the app's
 Interactions Endpoint URL unset in the developer portal; `DISCORD_PUBLIC_KEY`
-is not used in this mode. `@trex/claw` documents both transports in detail.
+is not used in this mode. `DISCORD_MESSAGES=1` (gateway only) additionally
+delivers plain messages, so mentions and replies in task threads drive the
+agent. See [Discord](../agents/overview#discord) and the
+[claw setup](../agents/claw#discord-setup).
 
-The per-adapter env var tables, route URLs to register on each platform, and
-current human-in-the-loop limitations are documented in
+The route URLs to register on each platform and the current
+human-in-the-loop limitations per adapter are documented in
 `core/server/agents/README.md` in the source tree.
 
 ## Connections
@@ -299,13 +359,13 @@ does **not** persist to the `agents` schema.
 
 ## Example
 
-`@trex/devx` ships the `devx-agent` as a full reference: filesystem, bash, git,
-GitHub, and browser tools, subagents (`code-explorer`, `code-reviewer`), skills
-symlinked from the shared plugin skills, dynamic MCP tools, and the
-`resolveModel` / `buildInstructions` / `filterTools` hooks. See
+`@trex/devx` ships the `devx-agent` as a full reference: filesystem, shell,
+background-process, git, GitHub and browser tools, subagents
+(`code-explorer`, `code-reviewer`), skills, dynamic MCP tools, an external
+engine, and most of the hooks above. See [devx coder](../agents/devx) and
 `plugins/devx/agent/` in the source tree.
 
 `@trex/claw` is a channel-first reference: a Discord facilitator agent that
-mediates between a team chat channel and the Code agent, using the `discord`
-channel adapter in either webhook or gateway mode, thread-per-task sessions,
-and approval buttons. See `plugins/claw/README.md`.
+takes a team's task thread to a reviewed pull request by driving the devx
+coder, using the `discord` channel adapter in webhook or gateway mode,
+thread-per-task sessions and approval buttons. See [claw](../agents/claw).

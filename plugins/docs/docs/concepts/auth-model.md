@@ -35,6 +35,15 @@ credential verification, user reads and writes, and the admin block all go
 through the engine now, and the JWT the caller receives is still minted by
 `core/server/auth/jwt.ts`.
 
+**The compatibility surface is off unless `TREX_IDP_ENABLED` is set** (`1`,
+`true`, `yes` or `on`; `core/server/auth/native-idp.ts`). Without it every
+request under `/trex/auth/v1` — `/token`, `/signup`, `/settings` and the rest —
+answers `403` with `error: "idp_disabled"`, so a deployment fronted by an
+external identity provider ships no native login at all. The federation
+endpoints `/auth/v1/authorize` and `/auth/v1/callback` are mounted separately
+(when `TREX_FEDERATION_ENABLED` is set) and are not affected. The default and
+dev compose files set `TREX_IDP_ENABLED: "true"`.
+
 The practical consequence for an operator: the session cookie Better Auth sets
 alongside the JWT is not decoration. It is what the OIDC provider
 (`/trex/oidc/oauth2/authorize`, see [The OIDC Provider](#the-oidc-provider))
@@ -66,10 +75,10 @@ flowchart LR
 - **Machine-to-machine** clients (MCP, the `trex` CLI, automation scripts)
   present long-lived API keys. There are two prefixes — `trex_…` for
   server-issued keys and `sbp_…` for keys issued through the CLI device-code
-  login. Both validate against `trexdb.api_key`.
+  login. Both validate against `trexdb.api_key` (SHA-256 hash at rest).
 
 The two surfaces share a single user table: every API key is owned by a user,
-and that user's role determines what the key can do.
+and a key only works while that user is an unbanned admin.
 
 ## What's in a JWT
 
@@ -112,6 +121,32 @@ old label become invalid by design. The token is consumed by the `authContext`
 middleware, which extracts the `trex_role` and exposes it as the Postgres GUC
 `app.user_role` for downstream queries.
 
+## How a Request Is Identified
+
+The `authContext` middleware (`core/server/middleware/auth-context.ts`) runs
+in front of GraphQL, the plugin routes and most of the API. It resolves the
+caller in this order and stores the result as `req.pgSettings` plus the
+caller's plugin roles (`req.applicationRoles`, from `trexdb.user_role`):
+
+1. **A vouched user.** A trusted front end that authenticates users itself
+   calls with the `service_role` key and names the user in
+   `x-trex-vouched-login` / `x-trex-vouched-role` /
+   `x-trex-vouched-issuer`. `vouchExchange` runs before every route, swaps the
+   key for a short-lived access token of that user, and strips the headers;
+   without a valid service key the headers are simply dropped.
+2. **A user token** in `Authorization: Bearer …` or the `sb-access-token`
+   cookie. Tokens whose `role` is `service_role` or `anon` are refused on these
+   channels. The `?token=` query parameter is never accepted.
+3. **The `apikey` header** — the `anon` or `service_role` key, either as a
+   legacy JWT or in the new `sb_publishable_…` / `sb_secret_…` format. The
+   service-role key acts as `app.user_role = admin` with no user id.
+4. Otherwise the request is anonymous (`role = anon`).
+
+For a user, `pgSettings` carries `app.user_id`, `app.user_role`
+(`app_metadata.trex_role`), `request.jwt.claims`, and the Postgres `role`
+PostGraphile switches to: `service_role` (bypasses RLS) for admins,
+`authenticated` for everyone else.
+
 ## Roles & Scopes
 
 Trex has *two* role concepts that look superficially similar but live in
@@ -123,36 +158,42 @@ different layers:
 | **Plugin roles** | `trexdb.role` (auto-created by plugins) + `trexdb.user_role` join | Fine-grained URL-pattern authorization for plugin routes. |
 
 The system role is binary: admins bypass every authorization check. Non-admins
-need plugin roles whose scope set covers the URL pattern they're hitting.
-Plugin roles are assigned to users through the `trexdb.user_role` join table
-(one row per `(userId, roleId)` pair).
+need a plugin role granting one of the scopes the URL requires. Plugin roles
+are assigned to users through the `trexdb.user_role` join table (one row per
+`(userId, roleId)` pair).
 
 ```mermaid
 flowchart TD
-    Req["Incoming request"] --> AuthCtx["authContext: extract user/role from JWT or API key"]
-    AuthCtx --> IsAdmin{trex_role == admin?}
+    Req["Incoming request"] --> AuthCtx["authContext: identify caller"]
+    AuthCtx --> IsAdmin{app.user_role == admin?}
     IsAdmin -->|Yes| Allow1[Allow]
-    IsAdmin -->|No| MatchPath{Path matches a<br/>scope pattern?}
+    IsAdmin -->|No| HasUser{Authenticated user?}
+    HasUser -->|No| Unauth[401 Unauthorized]
+    HasUser -->|Yes| MatchPath{URL matches any<br/>scope pattern?}
     MatchPath -->|No match| Allow2[Allow]
-    MatchPath -->|Match| HasScopes{User's plugin roles<br/>cover required scopes?}
+    MatchPath -->|Match| HasScopes{User's plugin roles grant<br/>one of the matched scopes?}
     HasScopes -->|Yes| Allow3[Allow]
     HasScopes -->|No| Deny[403 Forbidden]
 ```
 
-A plugin contributes to this model by declaring `roles` and `scopes` in its
-`package.json`. Scopes are URL patterns mapped to a list of required scope
-strings; roles are named bundles of scope strings. The plugin loader
-auto-creates rows in `trexdb.role` at startup so admins can assign them to
-users (via `trexdb.user_role`) through the UI/MCP.
+This is `pluginAuthz`, applied to routes of `@trex/` and `@ohdsi/` plugins and
+to transform endpoints. A plugin contributes to this model by declaring
+`roles` and `scopes` in its `package.json`. Scopes are URL regular expressions
+mapped to a list of scope strings; roles are named bundles of scope strings.
+The plugin loader auto-creates rows in `trexdb.role` at startup so admins can
+assign them to users (via `trexdb.user_role`) through the UI/MCP. Routes of
+plugins under other scopes are guarded by `d2eAuthn` instead — see
+[Plugins → Function Plugins](../plugins/function-plugins#roles--scopes).
 
 ## Sessions & Refresh Tokens
 
 Every interactive sign-in creates a session UUID and stores a refresh token in
 `trexdb.refresh_token` keyed by that session. The session is the unit of
-revocation: logging out, rotating a password, or revoking from
-`/auth/v1/sessions` invalidates all refresh tokens tied to that session, but
+revocation: logging out, rotating a password, or revoking it
+invalidates all refresh tokens tied to that session, but
 leaves other sessions intact (so signing out of one device doesn't sign you out
-everywhere).
+everywhere). `GET /auth/v1/sessions` lists the caller's sessions and
+`POST /auth/v1/revoke-session` ends one.
 
 Refresh tokens themselves are opaque random strings, hashed at rest. Rotation
 is mandatory — using a refresh token marks it `revoked = true` and issues a new
@@ -491,20 +532,25 @@ relying parties, not a guarantee about one that was not in the stack.
 
 ## API Keys for MCP & CLI
 
-API keys give code paths the same authorization story as user sessions, with
-two simplifications:
+API keys give code paths an admin credential that is not tied to a browser
+session (`core/server/mcp/auth.ts`):
 
-- They never expire on a clock — they're explicitly revoked.
-- They carry their owner's `trex_role`. An API key issued by an admin user
-  authorizes admin-level operations; one from a regular user does not.
+- They don't expire unless created with an expiry (`expiresAt`, optional);
+  otherwise they live until revoked (`revokedAt`).
+- They are admin-only. A key validates only while its owner has
+  `role = 'admin'` and is not banned; keys are created through admin-only
+  endpoints.
+- They are not accepted by `authContext`: GraphQL and plugin routes take a
+  user JWT. Keys are checked by the MCP server and the management API.
 
 Trex issues two prefixes:
 
-- `trex_<48-hex>` — created via the web UI or the `api-key-create` MCP tool.
-  Targeted at MCP and other internal automation.
-- `sbp_…` — created by the CLI device-code login flow. Compatible with
-  `SUPABASE_ACCESS_TOKEN`-style auth; the management API accepts both prefixes
-  interchangeably.
+- `trex_<48-hex>` — created via the web UI (`POST /trex/api/api-keys`) or the
+  `api-key-create` MCP tool. Targeted at MCP and other internal automation.
+- `sbp_<40-hex>` — created by the CLI device-code login flow (or
+  `POST /trex/api/cli-token`). Compatible with `SUPABASE_ACCESS_TOKEN`-style
+  auth. The MCP endpoint accepts both prefixes; the Supabase-compatible
+  management API accepts `sbp_` keys (and admin JWTs).
 
 ## Putting It Together
 
@@ -523,7 +569,7 @@ sequenceDiagram
     A-->>W: { access_token, refresh_token }
     W->>API: GET /trex/graphql<br/>Authorization: Bearer access_token
     API->>API: authContext: validate JWT, set app.user_id / app.user_role
-    API->>API: pluginAuthz: check scope match
+    API->>API: pluginAuthz (plugin routes only): check scope match
     API-->>W: { data }
 
     Note over U,API: 60 minutes later — access token expires

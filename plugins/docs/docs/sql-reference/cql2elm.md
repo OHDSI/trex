@@ -23,41 +23,48 @@ Translate a CQL library to ELM JSON.
 |-----------|------|-------------|
 | cql | VARCHAR | CQL library source. |
 
-**Returns:** VARCHAR — ELM JSON string.
+**Returns:** VARCHAR — ELM JSON string (the translator's `{"library": {...}}`
+wrapper). `NULL` input returns `NULL`. If the CQL does not compile, the call
+fails with an error whose message is a JSON object
+`{"error": true, "messages": [...]}` listing the compiler errors.
 
 ```sql
 SELECT trex_fhir_cql_translate('
-  library Test version "1.0.0"
-  using FHIR version "4.0.1"
+  library Test version ''1.0.0''
+  using FHIR version ''4.0.1''
   context Patient
-  define "InDemographic":
-    AgeInYears() >= 16 and AgeInYears() < 24
+  define MalePatients: [Patient] P where P.gender = ''male''
 ');
 ```
 
+CQL uses single quotes for versions and strings, so double them inside a SQL
+string literal as above.
+
 The function is named `trex_fhir_cql_translate` (not `trex_cql2elm_*`) because
-the primary consumer is the FHIR / quality-measure pipeline. Pass the resulting
-ELM JSON to FHIR `$evaluate-measure` or store it for later use.
+the primary consumer is the FHIR / quality-measure pipeline. The native library
+is loaded lazily on the first call.
 
 ## Pairing with the FHIR Extension
 
-A typical CQL-driven measure evaluation looks like:
+The [fhir extension](fhir) calls `trex_fhir_cql_translate` itself when the
+`cql2elm` extension is loaded in the same engine:
+
+- `POST /{dataset_id}/$cql` with a `cql` field (CQL text) translates it before
+  running it. Without `cql2elm` loaded, send pre-compiled ELM in the `library`
+  field instead.
+
+You can also translate ahead of time and store the ELM JSON, for example as
+base64 `application/elm+json` content on a FHIR `Library` resource that a
+`Measure` references, which is what `$evaluate-measure` reads:
 
 ```sql
--- 1. Translate the CQL library to ELM
-WITH elm AS (
-  SELECT trex_fhir_cql_translate(cql_source) AS elm_json
-  FROM cql_libraries WHERE name = 'BreastCancerScreening'
-)
--- 2. Pass the ELM into the FHIR runtime (extension-specific glue varies)
-SELECT * FROM elm;
+SELECT trex_fhir_cql_translate(cql_source) AS elm_json
+FROM cql_libraries WHERE name = 'BreastCancerScreening';
 ```
 
-See the [fhir extension](fhir) docs for the runtime side of measure
-evaluation. The integration tests under
-`integration-tests/test_fhir_cql*.py` show the full end-to-end flow:
-ingest FHIR resources, define a CQL library, translate to ELM, run
-`$evaluate-measure`, validate the resulting `MeasureReport`.
+The integration tests `integration-tests/test_cql2elm.py` (the function on its
+own) and `integration-tests/test_fhir_cql_translation.py` (CQL sent to the FHIR
+server's `$cql`) show both paths.
 
 ## Why ELM and not direct CQL?
 
@@ -70,6 +77,8 @@ catch syntax / type errors at translation time rather than evaluation time.
 
 - The translator is invoked per call — there is no compiled-library cache. For
   bulk evaluations, translate once and reuse the ELM JSON.
-- CQL `include` / library imports require all referenced libraries to be inlined
-  into the input string; the translator does not resolve external library names.
-- Only the FHIR data model is wired in. dQM / QDM data models are not registered.
+- Only the FHIR model is registered (model info for FHIR 1.0.2 through 4.0.1;
+  `4.0.1` when no version is given). QDM and other data models are not.
+- `FHIRHelpers` is added automatically when the library declares
+  `using FHIR version '...'` and is resolved from the bundled sources. Other
+  `include`d libraries are not resolved; inline what you need into the input.

@@ -7,8 +7,8 @@ sidebar_position: 9
 The `ai` extension runs LLM inference inside the Trex process via
 [llama.cpp](https://github.com/ggml-org/llama.cpp). It supports text
 generation, chat-format prompting, and embeddings, with optional GPU
-acceleration (CUDA, Vulkan, Metal). Models are loaded once and held in
-memory; subsequent calls reuse the loaded weights.
+offload. Models are loaded once and held in memory; subsequent calls reuse
+the loaded weights.
 
 Use it when you want LLM output to appear *inside* a SQL pipeline — alongside
 analytical queries, transform models, or batch jobs — without round-tripping
@@ -29,25 +29,27 @@ flowchart TD
 
 Models are GGUF format — quantized weights compatible with llama.cpp. Smaller
 quantizations (Q4_K_M) trade quality for speed and memory; Q8_0 sits in
-between. The extension auto-selects CPU or GPU based on the build (CUDA,
-Vulkan, or Metal) and what's available at runtime.
+between. Which GPU backends exist depends on the build (Vulkan on Linux,
+Metal on Apple, CUDA in the CUDA image), but models run on the CPU unless you
+offload layers with `n_gpu_layers` when loading.
 
-A pool of inference contexts is shared across concurrent calls — see
-`trex_ai_context_pool_status()`. Long prompts hold a context for the
-duration of the call; short prompts complete fast and free the context.
+All functions are scalar and return VARCHAR — usually a JSON string. Failures
+are returned as a string starting with `Error:` (or a JSON object with an
+`error` key for chat and batch) rather than raised as SQL errors, so check the
+result.
 
 ## Typical workflow
 
 ```sql
--- One-time: download a model from Hugging Face
+-- One-time: download a model from Hugging Face (org/repo shorthand)
 SELECT trex_ai_download_model(
-  'TheBloke/Llama-2-7B-Chat-GGUF',
-  'llama-2-7b-chat.Q4_K_M.gguf',
+  'aladar/TinyLLama-v0-GGUF',
+  'TinyLLama-v0.Q8_0.gguf',
   '/models'
 );
 
--- Load into memory under an alias
-SELECT trex_ai_load_model('chat', '/models/llama-2-7b-chat.Q4_K_M.gguf');
+-- Load into memory under an alias (path first, alias second)
+SELECT trex_ai_load_model('/models/TinyLLama-v0.Q8_0.gguf', 'chat');
 
 -- Generate text
 SELECT trex_ai_generate(
@@ -56,77 +58,89 @@ SELECT trex_ai_generate(
   '{"temperature": 0.8, "max_tokens": 100}'
 );
 
--- For embeddings, load a separate embedding-optimized model
-SELECT trex_ai_load_model_for_embeddings('embed', '/models/nomic-embed.gguf');
-
--- Use it in a vector search pipeline
+-- For embeddings, load a separate embedding model
+SELECT trex_ai_load_model_for_embeddings('/models/all-MiniLM-L6-v2.gguf', 'embed');
 SELECT trex_ai_embed('embed', 'patient note about diabetes diagnosis');
 
--- Watch resource usage
-SELECT trex_ai_status();
-SELECT trex_ai_gpu_info();
+-- What is loaded?
+SELECT trex_ai_list_loaded();
 ```
 
 ## Functions
 
 ### Model management
 
-#### `trex_ai_list_models(path)`
+#### `trex_ai_download_model(source, filename, output_dir)`
 
-Enumerate `.gguf` files under a directory along with size and metadata.
+Download a GGUF file. `source` is either a full `http(s)://` URL or an
+`<org>/<repo>` Hugging Face shorthand, which expands to
+`https://huggingface.co/<org>/<repo>/resolve/main/<filename>` (the filename is
+then required). `.gguf` is appended to the filename if missing. If
+`output_dir` is empty or starts with `{` (the legacy options argument), the
+file goes to `./models`.
 
-```sql
-SELECT trex_ai_list_models('/models');
-```
-
-#### `trex_ai_download_model(repo, model_name, output_dir)`
-
-Download a model file from a Hugging Face repository. Resumable; no-op if
-the file already exists at the target path with matching size.
+**Returns:** JSON — `{"status": "success", "filename": ..., "size": ..., "validated": true}`
+(`validated` is `false` with a warning when the file lacks the GGUF magic
+bytes), or `{"status": "already_exists", ...}` when the target file already
+exists (it is not re-downloaded or size-checked).
 
 ```sql
 SELECT trex_ai_download_model(
-  'TheBloke/Llama-2-7B-GGUF',
-  'llama-2-7b.Q4_K_M.gguf',
+  'aladar/TinyLLama-v0-GGUF',
+  'TinyLLama-v0.Q8_0.gguf',
   '/models'
 );
 ```
 
-#### `trex_ai_load_model(model_name, model_path)`
+#### `trex_ai_load_model(model_path, alias_or_config)`
 
-Load a model into memory under an alias. The alias is what subsequent
-inference calls reference. Loading is synchronous and can take seconds for
-large models.
+Load a model into memory. The second argument is either the alias that
+subsequent inference calls reference, or a JSON config object — in which case
+the alias is the file name without extension. Loading is synchronous and can
+take seconds for large models.
 
-```sql
-SELECT trex_ai_load_model('llama2', '/models/llama-2-7b.Q4_K_M.gguf');
-```
+Config keys: `n_ctx` (default 2048), `n_gpu_layers` (default 0 = CPU only),
+`num_threads` (default 4), `batch_size` (default 512), `memory_f16`,
+`use_mlock`, `flash_attn` (`true`/`false` or -1/0/1), `pooling_type`
+(`auto`, `none`, `mean`, `cls`, `last`).
 
-#### `trex_ai_load_model_for_embeddings(model_name, model_path)`
-
-Same as `load_model` but configures the model for embedding output (causal
-attention disabled, last hidden state exposed). Use with embedding models
-like `nomic-embed-text` or `bge-large-en`.
+**Returns:** JSON — `{"status": "success", "model_name": ..., "path": ...}`.
 
 ```sql
-SELECT trex_ai_load_model_for_embeddings('embed-model', '/models/nomic-embed.gguf');
+SELECT trex_ai_load_model('/models/llama-2-7b.Q4_K_M.gguf', 'llama2');
+
+-- With a config instead of an alias (alias becomes 'llama-2-7b.Q4_K_M')
+SELECT trex_ai_load_model('/models/llama-2-7b.Q4_K_M.gguf',
+                          '{"n_ctx": 4096, "n_gpu_layers": 99}');
 ```
 
-A model loaded for embeddings cannot also be used for generation — load
-twice under different aliases if you need both.
+#### `trex_ai_load_model_for_embeddings(model_path, alias_or_config)`
+
+Same as `trex_ai_load_model` but with embedding output enabled. Pooling
+defaults to the model architecture's own (CLS for BERT, mean for
+nomic-embed, …); override with `pooling_type` in the config. Use with
+embedding models such as MiniLM or `nomic-embed-text`.
+
+```sql
+SELECT trex_ai_load_model_for_embeddings('/models/nomic-embed.gguf', 'embed-model');
+```
+
+A model loaded for embeddings is a separate load from a generation model —
+load the file twice under different aliases if you need both.
 
 #### `trex_ai_unload_model(model_name)`
 
-Free the model's memory.
+Free the model's memory. Returns `{"status": "success", "model_name": ...}`.
 
 ```sql
 SELECT trex_ai_unload_model('llama2');
 ```
 
-#### `trex_ai_list_loaded()`
+#### `trex_ai_list_loaded()` and `trex_ai_list_models(path)`
 
-Report every loaded model with its alias, size, and whether it's the
-generation or embedding variant.
+Both return a JSON array of the aliases currently loaded, e.g.
+`["llama2", "embed-model"]`. `trex_ai_list_models` ignores its argument; it does
+not scan a directory.
 
 ```sql
 SELECT trex_ai_list_loaded();
@@ -134,8 +148,8 @@ SELECT trex_ai_list_loaded();
 
 #### `trex_ai_model_info(model_name)`
 
-Return architecture metadata for a loaded model: parameter count, context
-length, vocabulary size, quantization type.
+Return `{"name": ..., "status": "loaded", "memory_usage": 0}` for a loaded
+model, or `Error: Model not found`.
 
 ```sql
 SELECT trex_ai_model_info('llama2');
@@ -145,7 +159,8 @@ SELECT trex_ai_model_info('llama2');
 
 #### `trex_ai_generate(model_name, prompt, options)`
 
-Single-prompt text completion. `options` is a JSON object — common keys:
+Single-prompt text completion. Returns the generated text. `options` is a
+JSON object (may be `'{}'`):
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -154,8 +169,7 @@ Single-prompt text completion. `options` is a JSON object — common keys:
 | `top_k` | 40 | Top-k sampling. |
 | `max_tokens` | 100 | Output length cap. |
 
-Only `temperature`, `top_p`, `top_k`, and `max_tokens` are honored today; any
-other keys in the JSON object are ignored.
+Only these four keys are honored; any other keys are ignored.
 
 ```sql
 SELECT trex_ai_generate(
@@ -168,8 +182,12 @@ SELECT trex_ai_generate(
 #### `trex_ai_chat(model_name, messages, options)`
 
 Chat-format inference. `messages` is a JSON array of `{role, content}`
-objects (`system`, `user`, `assistant`). The extension applies the model's
-chat template if available.
+objects with roles `system`, `user` and `assistant`. The messages are
+rendered as a plain `System: … / User: … / Assistant: …` transcript (not the
+model's own chat template) and completed with the same options as
+`trex_ai_generate`.
+
+**Returns:** JSON — `{"content": ..., "role": "assistant", "model": ...}`.
 
 ```sql
 SELECT trex_ai_chat(
@@ -184,86 +202,70 @@ SELECT trex_ai_chat(
 
 #### `trex_ai_embed(model_name, text)`
 
-Generate an embedding vector for the input text. Returns a JSON array of
-floats. Pair with the engine's HNSW vector index for similarity search.
+Generate an embedding vector with a model loaded via
+`trex_ai_load_model_for_embeddings`.
+
+**Returns:** JSON — `{"embeddings": [0.012, -0.034, ...]}` (e.g. 384 floats
+for MiniLM-L6).
 
 ```sql
 SELECT trex_ai_embed('embed-model', 'patient diagnosis note');
-```
 
-#### `trex_ai(query)`
-
-Convenience shorthand using a default loaded model. Useful in interactive
-sessions; prefer `trex_ai_generate` in code so the model is explicit.
-
-```sql
-SELECT trex_ai('Summarize: SELECT * FROM users');
+-- As a FLOAT[] for similarity functions
+SELECT (json_extract(trex_ai_embed('embed-model', 'note'), '$.embeddings'))::FLOAT[];
 ```
 
 ### Batch processing
 
-For high-throughput pipelines, submit many prompts asynchronously and
-collect results when they complete.
+#### `trex_ai_batch_process(request_json)` and `trex_ai_batch_result(request_id)`
 
-#### `trex_ai_batch_process(batch_json)`
+`trex_ai_batch_process` queues a single prompt —
+`{"model": ..., "prompt": ..., "max_tokens": ..., "temperature": ..., "top_p": ..., "top_k": ...}` —
+and returns `{"request_id": "batch_<n>", "status": "queued"}`.
+`trex_ai_batch_result` returns
+`{"request_id", "success", "response", "error_message"}`.
 
-Submit a batch and get a batch ID back. Workers process the batch in
-parallel using the inference context pool.
-
-```sql
-SELECT trex_ai_batch_process(
-  '{"model":"llama2","prompts":[
-     {"id":"p1","prompt":"hello"},
-     {"id":"p2","prompt":"world"}
-   ],"options":{"temperature":0.7}}'
-);
--- → "batch-abc-123"
-```
-
-#### `trex_ai_batch_result(batch_id)`
-
-Retrieve completed results. Returns null fields for prompts still in flight.
-
-```sql
-SELECT trex_ai_batch_result('batch-abc-123');
-```
+:::warning
+No worker drains the batch queue in the current build, so
+`trex_ai_batch_result` reports `success: false` with `Request not found`. Call
+`trex_ai_generate` per row instead.
+:::
 
 ### System status
 
 The status functions return JSON strings; cast to `JSON` for ergonomics in
 SQL.
 
-| Function | What it tells you |
-|----------|-------------------|
-| `trex_ai_status()` | Overall: model count, GPU on/off, queue depth. |
-| `trex_ai_gpu_info()` | Per-GPU: name, total VRAM, used VRAM, compute capability. |
-| `trex_ai_metrics()` | Tokens/sec, request latency p50/p95/p99, queue wait. |
-| `trex_ai_memory_status()` | Per-loaded-model RAM and VRAM usage. |
-| `trex_ai_context_pool_status()` | Active vs idle inference contexts. |
-| `trex_ai_cleanup_contexts()` | Force release of idle contexts. |
-| `trex_ai_openssl_version(version_type)` | Linked OpenSSL version. Diagnostic only. |
+| Function | Returns |
+|----------|---------|
+| `trex_ai_status()` | `{"backend": "llama.cpp", "models_loaded": N}` |
+| `trex_ai_gpu_info()` | `gpu_available` (whether the build supports GPU offload) plus a placeholder device entry. |
+| `trex_ai_metrics()` | `total_requests`, `total_tokens_generated`, `total_generation_time_ms`, `memory_usage_mb`, `peak_memory_mb`, `active_contexts`, `pool_size`, `avg_tokens_per_second`, `avg_latency_ms`. |
+| `trex_ai_memory_status()` | `{"memory_used_mb": ..., "memory_limit_ok": ...}` |
+| `trex_ai_context_pool_status()` | `{"loaded_models": N, "status": "operational"}` |
+| `trex_ai_cleanup_contexts()` | Stops streaming sessions, **unloads every model**, frees the backend and resets metrics. |
+
+`trex_ai(name)` and `trex_ai_openssl_version(name)` are load checks that echo
+a fixed greeting; they do not run a model.
 
 ## Operational notes
 
 - **Pick the right quantization.** Q4_K_M is the sweet spot for most
   consumer GPUs and CPU inference. Q8_0 doubles memory but tightens
   generation quality. F16 is generally not worth it on CPU.
-- **GPU detection at startup.** The extension picks CUDA → Vulkan → Metal →
-  CPU based on the build flags. To verify what's active in production,
-  call `trex_ai_gpu_info()` after the first generation.
+- **GPU is opt-in per model.** Pass `n_gpu_layers` in the load config to
+  offload layers; the default of 0 runs on the CPU even on GPU builds.
 - **Memory accounting.** Loaded models consume RAM (or VRAM) outside the
   Trex catalog allocator. Account for this in pod sizing — a 7B Q4_K_M model
   is ~4 GB on disk and ~5 GB resident.
-- **Context length matters.** Generation cost scales with context — if you
-  paste 8 KB of prior conversation into every call, latency follows. Trim
-  history aggressively in chat workflows.
-- **Concurrency**: each in-flight call holds one inference context. Batch
-  for throughput; long prompts under high concurrency will queue.
+- **Context length matters.** The default context is 2048 tokens; raise
+  `n_ctx` at load time for longer prompts. Generation cost scales with
+  context, so trim history in chat workflows.
 
 ## Next steps
 
 - [SQL Reference → fhir](fhir) — common pairing: pull clinical text out of
   FHIR resources, embed with `trex_ai_embed`, semantic-search.
 - [Concepts → Query Pipeline](../concepts/query-pipeline) — how `ai`
-  inference sits in a query plan (it's a regular scalar/table function — the
+  inference sits in a query plan (every `ai` function is a regular scalar — the
   planner doesn't reorder around it).

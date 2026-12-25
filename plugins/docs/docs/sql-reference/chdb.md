@@ -33,18 +33,24 @@ directly. `chdb` is for embedding ClickHouse *into* Trex.
 ```mermaid
 flowchart LR
     Caller["SQL caller"]
-    Caller -->|trex_chdb_execute| Chdb["chdb session"]
-    Chdb --> ChStorage["ClickHouse-format storage"]
-    Caller -->|SELECT * FROM trex_chdb_scan| ResultBuffer["Last query result buffer"]
-    Chdb -->|after each execute| ResultBuffer
+    Caller -->|trex_chdb_execute| Exec["chDB session"]
+    Caller -->|SELECT * FROM trex_chdb_scan| Scan["chDB session"]
+    Exec --> ChStorage["/tmp/chdb_dml"]
+    Scan --> ChStorage
 ```
 
-`chdb` runs as an in-process session. You start it with `trex_chdb_start`,
-execute ClickHouse SQL with `trex_chdb_execute`, and read results back via
-`trex_chdb_scan` (or its alias `trex_chdb_query`). The result buffer holds
-**only** the most recent query — there is no streaming or cursor model.
-Capture results into a Trex table (`CREATE TABLE … AS SELECT * FROM
-trex_chdb_scan()`) if you need to keep them.
+Each call opens its own chDB session on the on-disk directory
+`/tmp/chdb_dml` and runs the ClickHouse SQL it was given:
+
+- `trex_chdb_execute(sql)` is a scalar for DDL/DML (and anything else). It
+  returns chDB's text output, or `DML executed` when there is none.
+- `trex_chdb_scan(sql)` (alias `trex_chdb_query`) is a table function that
+  runs a ClickHouse query and returns its rows as a Trex table, so it can be
+  joined, filtered or stored with `CREATE TABLE … AS SELECT * FROM
+  trex_chdb_scan('…')`.
+
+There is no result buffer shared between the two: pass the query you want
+rows from to `trex_chdb_scan` itself.
 
 :::warning Fixed working directory
 In the current implementation, `trex_chdb_execute` and `trex_chdb_scan`
@@ -56,9 +62,9 @@ regardless of any path you pass to `trex_chdb_start`. See
 ## Typical workflow
 
 ```sql
--- 1. Start chdb (once per node). Note: execute/scan operate against the
---    fixed /tmp/chdb_dml working dir regardless of the path given here.
-SELECT trex_chdb_start('/data/chdb');
+-- 1. Start chdb (optional for execute/scan, which open their own sessions
+--    on /tmp/chdb_dml regardless of the path given here).
+SELECT trex_chdb_start();
 
 -- 2. Define a ClickHouse table
 SELECT trex_chdb_execute(
@@ -77,35 +83,31 @@ SELECT trex_chdb_execute(
   'INSERT INTO events SELECT * FROM file(''/tmp/events.parquet'', ''Parquet'')'
 );
 
--- 4. Run a ClickHouse-flavored aggregation
-SELECT trex_chdb_execute(
+-- 4. Run a ClickHouse-flavored aggregation and pull the rows into Trex
+SELECT * FROM trex_chdb_scan(
   'SELECT user_id, count() AS n, anyLast(event) AS last_event
      FROM events
     GROUP BY user_id
     ORDER BY n DESC LIMIT 10'
 );
-
--- 5. Pull results back into the Trex query plan
-SELECT * FROM trex_chdb_scan();
 ```
 
 ## Functions
 
-### `trex_chdb_start()`
+### `trex_chdb_start([path])`
 
-Initialize the chDB session. With no argument, the session is created
-without an explicit data path.
+Create the extension's global chDB session, optionally with `path` as its
+data directory. An empty string is treated like no argument. Only the first
+call creates the session; later calls keep the existing one.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| path | VARCHAR | Optional. Data directory for the global session. |
+
+**Returns:** VARCHAR — `Database started`, or `Error: ...`.
 
 ```sql
 SELECT trex_chdb_start();
-```
-
-### `trex_chdb_start(path)`
-
-Initialize the chDB session and record `path` as the global session's data
-directory.
-
-```sql
 SELECT trex_chdb_start('/data/chdb');
 ```
 
@@ -119,11 +121,13 @@ irrespective of the start path. See [Persistence](#persistence).
 
 ### `trex_chdb_stop()`
 
-Returns the status string `"Database stopped"`. In the current
+Returns the status string `Database stopped`. In the current
 implementation this is effectively a no-op: it does **not** tear down the
 global session, close anything, or delete on-disk data. Data under
 `/tmp/chdb_dml` persists across `stop`/`start` cycles and process restarts
 until you remove the directory yourself.
+
+**Returns:** VARCHAR
 
 ```sql
 SELECT trex_chdb_stop();
@@ -131,27 +135,39 @@ SELECT trex_chdb_stop();
 
 ### `trex_chdb_execute(query)`
 
-Execute any ClickHouse SQL — DDL, DML, or SELECT. The result of a SELECT
-is buffered for retrieval via `trex_chdb_scan()`. DDL/DML returns a status
-string.
+Execute ClickHouse SQL — DDL, DML, or any other statement (several
+statements may be separated by `;`).
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| query | VARCHAR | ClickHouse SQL. |
+
+**Returns:** VARCHAR — chDB's raw text output, `DML executed` when the
+statement produced no output, or `Error: DML execution failed: ...`.
 
 ```sql
 SELECT trex_chdb_execute('CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id');
 SELECT trex_chdb_execute('INSERT INTO t VALUES (1), (2), (3)');
-SELECT trex_chdb_execute('SELECT * FROM t');
-SELECT * FROM trex_chdb_scan();   -- → 1, 2, 3
 ```
 
-The buffer is overwritten on every execute, so chain `execute` and `scan`
-without intervening calls if you need both halves.
+### `trex_chdb_scan(query)` / `trex_chdb_query(query)`
 
-### `trex_chdb_scan()` / `trex_chdb_query()`
+Run a ClickHouse query and return its rows as a Trex table. The two names
+are aliases.
 
-Read the most recent query result as a Trex table. Columns are inferred
-from the ClickHouse result schema. The two names are aliases.
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| query | VARCHAR | ClickHouse `SELECT` query. Must not be empty. |
+
+**Returns:** TABLE — columns named after the query's result columns. Types
+come from the ClickHouse result schema, mapped to BOOLEAN, INTEGER, DOUBLE,
+DATE, TIMESTAMP or VARCHAR (every other type is returned as VARCHAR). Rows
+are emitted in batches of `CHDB_BATCH_SIZE` (default 1024).
 
 ```sql
-SELECT * FROM trex_chdb_scan();
+SELECT * FROM trex_chdb_scan('SELECT 1 AS a, 2 AS b');
+SELECT * FROM trex_chdb_scan('SELECT version()');
+SELECT * FROM trex_chdb_scan('SELECT * FROM t ORDER BY id');   -- → 1, 2, 3
 ```
 
 ## Persistence
