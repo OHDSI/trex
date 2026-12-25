@@ -277,16 +277,17 @@ test("a public client is still held to PKCE, whatever the column says", async (m
 });
 
 test("a code issued with a challenge needs the verifier that produced it", async (_m, flow) => {
-  // Wrong, missing and empty are three ways to fail, and the plugin answers
-  // all three with invalid_request rather than invalid_grant: it throws
-  // UNAUTHORIZED/invalid_request for the mismatch and for the absence alike
-  // (dist/introspect-njKASm3q.mjs:1997-2009). So the description is asserted
+  // Wrong, missing and empty are three ways to fail. Missing and empty are
+  // invalid_request; since @better-auth/oauth-provider 1.7.x a verifier that
+  // does not match the stored challenge is invalid_grant, as RFC 7636 §4.6
+  // says it should be (dist/authorize-*.mjs, "code verification failed"). So
+  // the error code and the description are both asserted
   // as well — without it this test would go on passing if a refusal moved to
   // a different branch, and the branch is the only thing that stops a stolen
   // code being redeemed by whoever intercepted it.
   for (
-    const [verifier, description] of [
-      ["not-the-verifier", "code verification failed"],
+    const [verifier, error, description] of [
+      ["not-the-verifier", "invalid_grant", "code verification failed"],
       // An empty verifier is not "no PKCE": it is a falsy one, so it lands on
       // the same branch as sending none at all.
       //
@@ -300,8 +301,8 @@ test("a code issued with a challenge needs the verifier that produced it", async
       // two rows are what says so. If this message ever reverts to "PKCE is
       // required for this client", the column moved back and WebAPI cannot sign
       // in; if it becomes a 200, the protection is gone.
-      ["", "code_verifier required because PKCE was used in authorization"],
-      [null, "code_verifier required because PKCE was used in authorization"],
+      ["", "invalid_request", "code_verifier required because PKCE was used in authorization"],
+      [null, "invalid_request", "code_verifier required because PKCE was used in authorization"],
     ] as const
   ) {
     const authorized = await authorize(flow);
@@ -314,7 +315,7 @@ test("a code issued with a challenge needs the verifier that produced it", async
       resource: flow.server.issuer,
     });
     assertNotEquals(refused.status, 200, String(verifier));
-    assertEquals(refused.body.error, "invalid_request", String(verifier));
+    assertEquals(refused.body.error, error, String(verifier));
     assertStringIncludes(refused.body.error_description ?? "", description);
   }
 });
