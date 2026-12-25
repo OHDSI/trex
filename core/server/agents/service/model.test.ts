@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
-import { bedrockSupportsPromptCaching, cacheProviderOptions, isAnthropicModel, isBedrockModel, isOpenAIModel, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModel, vertexSettings, withSystemCachePoint, withToolCachePoint } from "./model.ts";
+import { bedrockSupportsPromptCaching, cacheProviderOptions, isAnthropicModel, isBedrockModel, isOpenAIModel, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModel, vertexSettings, withMessageCachePoints, withSystemCachePoint, withToolCachePoint } from "./model.ts";
 
 Deno.test("parseModelString splits on first slash only", () => {
   assertEquals(parseModelString("anthropic/claude-sonnet-5"), {
@@ -522,4 +522,87 @@ Deno.test("isAnthropicModel covers Anthropic models on Vertex", () => {
     content: "sys",
     providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
   });
+});
+
+// --- conversation-tail cache points (withMessageCachePoints) -----------------
+
+const ANTHROPIC = { provider: "anthropic.messages", modelId: "claude-sonnet-5" };
+const BEDROCK_CLAUDE = { provider: "amazon-bedrock", modelId: "us.anthropic.claude-sonnet-4-6" };
+const ANTHROPIC_MARK = { anthropic: { cacheControl: { type: "ephemeral" } } };
+const BEDROCK_MARK = { bedrock: { cachePoint: { type: "default" } } };
+const convo = () => [
+  { role: "user", content: "go" },
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: "c-1", toolName: "echo", input: {} }] },
+  { role: "tool", content: [{ type: "tool-result", toolCallId: "c-1", toolName: "echo", output: { type: "text", value: "x" } }] },
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: "c-2", toolName: "echo", input: {} }] },
+  { role: "tool", content: [{ type: "tool-result", toolCallId: "c-2", toolName: "echo", output: { type: "text", value: "y" } }] },
+];
+// deno-lint-ignore no-explicit-any
+const markedIndices = (msgs: any[]) => msgs.flatMap((m, i) => (m.providerOptions ? [i] : []));
+
+Deno.test("withMessageCachePoints: anthropic marks the last message with an ephemeral cacheControl", () => {
+  const msgs = convo();
+  const out = withMessageCachePoints(ANTHROPIC, msgs)!;
+  assertEquals(markedIndices(out), [4]);
+  assertEquals(out[4].providerOptions, ANTHROPIC_MARK);
+  assertEquals(out[4].content, msgs[4].content);
+});
+
+Deno.test("withMessageCachePoints: the previous step's last message is marked too, so its prefix is read back", () => {
+  // The previous step sent 3 messages; this step appended an assistant/tool pair.
+  const out = withMessageCachePoints(ANTHROPIC, convo(), 3)!;
+  assertEquals(markedIndices(out), [2, 4]);
+  assertEquals(out[2].providerOptions, ANTHROPIC_MARK);
+});
+
+Deno.test("withMessageCachePoints: never more than two message markers (4 breakpoints minus system and tools)", () => {
+  // A boundary that is not strictly inside the list (compaction shrank it, or
+  // nothing was appended) is ignored instead of becoming a duplicate marker.
+  for (const boundary of [undefined, 0, 5, 9]) {
+    const out = withMessageCachePoints(ANTHROPIC, convo(), boundary)!;
+    assertEquals(markedIndices(out), [4], `boundary ${boundary}`);
+  }
+  assert(markedIndices(withMessageCachePoints(ANTHROPIC, convo(), 1)!).length <= 2);
+});
+
+Deno.test("withMessageCachePoints: does not mutate the input messages", () => {
+  const msgs = convo();
+  const before = JSON.stringify(msgs);
+  const out = withMessageCachePoints(ANTHROPIC, msgs, 3)!;
+  assertEquals(JSON.stringify(msgs), before);
+  assert(out !== msgs);
+  assert(out[4] !== msgs[4] && out[2] !== msgs[2]);
+  assert(out[0] === msgs[0], "untouched messages are shared, not copied");
+});
+
+Deno.test("withMessageCachePoints: merges into a message's existing providerOptions", () => {
+  const msgs = convo();
+  // deno-lint-ignore no-explicit-any
+  (msgs[4] as any).providerOptions = { anthropic: { other: 1 }, openai: { x: true } };
+  const out = withMessageCachePoints(ANTHROPIC, msgs)!;
+  assertEquals(out[4].providerOptions, { anthropic: { other: 1, cacheControl: { type: "ephemeral" } }, openai: { x: true } });
+});
+
+Deno.test("withMessageCachePoints: bedrock anthropic models get a cachePoint", () => {
+  const out = withMessageCachePoints(BEDROCK_CLAUDE, convo(), 3)!;
+  assertEquals(markedIndices(out), [2, 4]);
+  assertEquals(out[4].providerOptions, BEDROCK_MARK);
+  // vertex-hosted anthropic reads the same anthropic key as the direct provider
+  assertEquals(withMessageCachePoints({ provider: "vertex.anthropic.messages" }, convo())![4].providerOptions, ANTHROPIC_MARK);
+});
+
+Deno.test("withMessageCachePoints: no markers for openai, non-anthropic bedrock and other providers", () => {
+  for (const model of [
+    { provider: "openai.responses", modelId: "gpt-5" },
+    { provider: "amazon-bedrock", modelId: "zai.glm-5" },
+    { provider: "amazon-bedrock", modelId: "global.openai.gpt-6-luna" },
+    { provider: "google.generative-ai", modelId: "gemini-3" },
+    { provider: "mock-provider", modelId: "" },
+  ]) {
+    assertEquals(withMessageCachePoints(model, convo(), 3), undefined, `${model.provider} ${model.modelId}`);
+  }
+});
+
+Deno.test("withMessageCachePoints: an empty message list is left alone", () => {
+  assertEquals(withMessageCachePoints(ANTHROPIC, []), undefined);
 });

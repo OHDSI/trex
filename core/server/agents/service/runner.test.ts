@@ -39,10 +39,17 @@ function sequencedModel(...responses: any[][]) {
 // what runTurn intended to send. Mirrors hooks.test.ts's capturingModel.
 // deno-lint-ignore no-explicit-any
 function capturingModel(...responses: any[][]) {
+  return capturingModelAs({}, ...responses);
+}
+// capturingModel with a chosen provider/modelId, so provider-gated request
+// shaping (prompt cache markers) can be asserted on the wire prompt.
+// deno-lint-ignore no-explicit-any
+function capturingModelAs(id: { provider?: string; modelId?: string }, ...responses: any[][]) {
   let call = 0;
   // deno-lint-ignore no-explicit-any
   const calls: any[] = [];
   const model = new MockLanguageModelV3({
+    ...id,
     // deno-lint-ignore no-explicit-any
     doStream: (options: any) => {
       calls.push(options);
@@ -1535,6 +1542,7 @@ async function compactingTurn(opts: {
   compactAtTokens: number;
   summarizer: (req: { system: string; messages: unknown[] }) => Promise<string>;
   history?: unknown[];
+  modelId?: { provider?: string; modelId?: string };
 }) {
   const base = await loadAgent(TOY);
   const agent: LoadedAgent = {
@@ -1543,7 +1551,8 @@ async function compactingTurn(opts: {
   };
   const { store, steps } = stepCapturingStore();
   const events: AgentEvent[] = [];
-  const { model, calls } = capturingModel(
+  const { model, calls } = capturingModelAs(
+    opts.modelId ?? {},
     toolCallChunks("echo", { text: BIG("A") }, "c-1"),
     toolCallChunks("echo", { text: BIG("B") }, "c-2"),
     toolCallChunks("echo", { text: BIG("C") }, "c-3"),
@@ -1861,4 +1870,215 @@ Deno.test("a user-cancelled turn persists an error step marked cancelled", async
   const errorStep = steps.find((s) => s.kind === "error");
   assert(errorStep);
   assertEquals((errorStep.payload as { cancelled?: boolean }).cancelled, true);
+});
+
+// --- conversation-tail prompt caching ----------------------------------------
+// Every step of a tool loop re-sends the whole history. On anthropic/bedrock
+// only what sits before a cache marker is read back cheaply, so the tail of the
+// conversation the model actually receives (after compaction, steering and
+// child follow-ups) carries markers: on its last message, and on the last
+// message of the previous step so that step's prefix is a cache hit.
+
+const ANTHROPIC_ID = { provider: "anthropic.messages", modelId: "claude-sonnet-5" };
+const BEDROCK_CLAUDE_ID = { provider: "amazon-bedrock", modelId: "us.anthropic.claude-sonnet-4-6" };
+// deno-lint-ignore no-explicit-any
+const hasMarker = (o: any) => !!(o?.providerOptions?.anthropic?.cacheControl || o?.providerOptions?.bedrock?.cachePoint);
+// deno-lint-ignore no-explicit-any
+const markedMessageIdx = (prompt: any[]) => prompt.flatMap((m, i) => (m.role !== "system" && hasMarker(m) ? [i] : []));
+// deno-lint-ignore no-explicit-any
+const totalMarkers = (call: any) =>
+  call.prompt.filter(hasMarker).length + (call.tools ?? []).filter(hasMarker).length;
+const threeStepChunks = () => [
+  toolCallChunks("echo", { text: "one" }, "c-1"),
+  toolCallChunks("echo", { text: "two" }, "c-2"),
+  textChunks("done"),
+];
+
+Deno.test("prompt caching: an anthropic turn marks the conversation tail on every step, within 4 breakpoints", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...threeStepChunks());
+  const out = await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [{ role: "user", content: "earlier" }, { role: "assistant", content: "ok" }],
+    message: "echo twice", store, emit: () => {}, model,
+  });
+  assertEquals(out.text, "done");
+  assertEquals(calls.length, 3);
+  for (const [i, call] of calls.entries()) {
+    const prompt = call.prompt;
+    const last = prompt.length - 1;
+    // The system marker is unchanged.
+    assertEquals(prompt[0].role, "system");
+    assertEquals(prompt[0].providerOptions?.anthropic?.cacheControl, { type: "ephemeral" });
+    assertEquals(prompt[last].providerOptions?.anthropic?.cacheControl, { type: "ephemeral" }, `step ${i}: last message`);
+    // Step 0 has no previous step inside this turn; later steps also mark the
+    // message the previous step ended on (its prompt length - 1, system excluded).
+    const expected = i === 0 ? [last] : [calls[i - 1].prompt.length - 1, last];
+    assertEquals(markedMessageIdx(prompt), expected, `step ${i}`);
+    assert(totalMarkers(call) <= 4, `step ${i}: ${totalMarkers(call)} cache breakpoints`);
+  }
+});
+
+Deno.test("prompt caching: with a tool breakpoint (deferred tools) a later step uses exactly the 4 allowed breakpoints", async () => {
+  const base = await loadAgent(TOY);
+  const agent: LoadedAgent = {
+    ...base,
+    config: { ...base.config, context: { ...base.config.context, deferredTools: ["shout"] } },
+  };
+  const { store } = memoryStoreCalls();
+  const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...threeStepChunks());
+  await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history: [], message: "echo twice", store, emit: () => {}, model });
+  assertEquals(calls.length, 3);
+  // deno-lint-ignore no-explicit-any
+  assertEquals(calls[2].tools.filter(hasMarker).length, 1, JSON.stringify(calls[2].tools.map((t: any) => t.name)));
+  assertEquals(totalMarkers(calls[0]), 3);
+  assertEquals(totalMarkers(calls[2]), 4);
+});
+
+Deno.test("prompt caching: markers never reach the stored history or the persisted steps", async () => {
+  const agent = await loadAgent(TOY);
+  const { store, steps } = stepCapturingStore();
+  const history = [{ role: "user", content: "earlier" }, { role: "assistant", content: "ok" }];
+  const before = JSON.stringify(history);
+  const { model } = capturingModelAs(ANTHROPIC_ID, ...threeStepChunks());
+  await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history, message: "echo twice", store, emit: () => {}, model });
+  assertEquals(JSON.stringify(history), before);
+  assert(!JSON.stringify(steps).includes("cacheControl"));
+});
+
+Deno.test("prompt caching: a bedrock anthropic model gets a cachePoint on the conversation tail", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const { model, calls } = capturingModelAs(BEDROCK_CLAUDE_ID, ...threeStepChunks());
+  await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history: [], message: "echo twice", store, emit: () => {}, model });
+  for (const call of calls) {
+    const last = call.prompt[call.prompt.length - 1];
+    assertEquals(last.providerOptions?.bedrock?.cachePoint, { type: "default" });
+    assertEquals(last.providerOptions?.anthropic, undefined);
+    assert(totalMarkers(call) <= 4);
+  }
+  assertEquals(markedMessageIdx(calls[2].prompt).length, 2);
+});
+
+Deno.test("prompt caching: openai, non-anthropic bedrock and other models get no message markers", async () => {
+  for (const id of [
+    { provider: "openai.responses", modelId: "gpt-5" },
+    { provider: "amazon-bedrock", modelId: "zai.glm-5" },
+    { provider: "amazon-bedrock", modelId: "global.openai.gpt-6-luna" },
+    {},
+  ]) {
+    const agent = await loadAgent(TOY);
+    const { store } = memoryStoreCalls();
+    const { model, calls } = capturingModelAs(id, ...threeStepChunks());
+    await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history: [], message: "echo twice", store, emit: () => {}, model });
+    assertEquals(calls.length, 3);
+    for (const call of calls) assertEquals(totalMarkers(call), 0, JSON.stringify(id));
+  }
+});
+
+Deno.test("prompt caching: markers go on the compacted prompt the model receives", async () => {
+  const { calls } = await compactingTurn({
+    compactAtTokens: 17_000,
+    summarizer: () => Promise.resolve("SUMMARY: echoed A and B"),
+    modelId: ANTHROPIC_ID,
+  });
+  assertEquals(calls.length, 5);
+  for (const [i, call] of calls.entries()) {
+    const prompt = call.prompt;
+    assert(hasMarker(prompt[prompt.length - 1]), `step ${i}: the last message of the sent prompt is marked`);
+    assert(markedMessageIdx(prompt).length <= 2, `step ${i}`);
+    assert(markedMessageIdx(prompt).every((idx: number) => idx < prompt.length), `step ${i}`);
+    assert(totalMarkers(call) <= 4, `step ${i}`);
+  }
+  assert(JSON.stringify(calls[4].prompt).includes("SUMMARY: echoed A and B"), "step 4 was compacted");
+});
+
+Deno.test("prompt caching: a steered message is part of the marked tail", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  let drains = 0;
+  const wrapped = {
+    ...store,
+    takeSteerableFollowUps: (_sid: string) => Promise.resolve(drained(++drains === 2 ? ["use the staging db instead"] : [])),
+    addStep: () => Promise.resolve(),
+  };
+  const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...threeStepChunks());
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [],
+    message: "migrate it", store: wrapped as never, emit: () => {}, model, depth: 0,
+  });
+  const step1 = calls[1].prompt;
+  const last = step1[step1.length - 1];
+  assert(JSON.stringify(last).includes("use the staging db instead"), "the steered message is the last one the model sees");
+  assert(hasMarker(last), "and it carries the cache marker");
+  assertEquals(markedMessageIdx(step1).length, 2);
+});
+
+Deno.test("prompt caching: a child's follow-up is part of the marked tail", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  let takes = 0;
+  const wrapped = {
+    ...store,
+    takeFollowUps: () => Promise.resolve(++takes === 2 ? [{ message: "FOLLOW-UP", originChildSessionId: null }] : []),
+    addStep: () => Promise.resolve(),
+  };
+  const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...threeStepChunks());
+  await runTurn({
+    agent, sessionId: "c-1", turnId: "t-1", history: [],
+    message: "work", store: wrapped as never, emit: () => {}, model, depth: 1,
+  });
+  const step1 = calls[1].prompt;
+  const last = step1[step1.length - 1];
+  assert(JSON.stringify(last).includes("FOLLOW-UP"));
+  assert(hasMarker(last));
+});
+
+Deno.test("turn.completed usage carries cache read/write and reasoning tokens summed over the turn's steps", async () => {
+  const agent = await loadAgent(TOY);
+  const { store, inserted } = usageCapturingStore();
+  const usage = (input: number, cacheRead: number, cacheWrite: number, output: number, reasoning: number) => ({
+    inputTokens: { total: input, noCache: input - cacheRead - cacheWrite, cacheRead, cacheWrite },
+    outputTokens: { total: output, text: output - reasoning, reasoning },
+  });
+  const step1 = [
+    { type: "tool-call", toolCallId: "c-1", toolName: "echo", input: JSON.stringify({ text: "hi" }) },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: usage(1_000, 0, 900, 50, 20) },
+  ];
+  const step2 = [
+    { type: "text-start", id: "1" },
+    { type: "text-delta", id: "1", delta: "done" },
+    { type: "text-end", id: "1" },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usage(1_100, 900, 150, 30, 10) },
+  ];
+  const events: AgentEvent[] = [];
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [], message: "echo", store,
+    emit: (e) => events.push(e), model: capturingModelAs(ANTHROPIC_ID, step1, step2).model,
+  });
+  const done = events.find((e) => e.type === "turn.completed") as Extract<AgentEvent, { type: "turn.completed" }>;
+  assert(done?.data.usage);
+  assertEquals(done.data.usage.inputTokens, 2_100);
+  assertEquals(done.data.usage.outputTokens, 80);
+  assertEquals(done.data.usage.cacheReadInputTokens, 900);
+  assertEquals(done.data.usage.cacheWriteInputTokens, 1_050);
+  assertEquals(done.data.usage.reasoningTokens, 30);
+  const finish = inserted.find((s) => s.kind === "finish");
+  assertEquals(finish?.usage.reasoningTokens, 30);
+  assertEquals(finish?.usage.cacheReadInputTokens, 900);
+});
+
+Deno.test("turn.completed usage leaves cache/reasoning fields unset when the provider reports none", async () => {
+  const agent = await loadAgent(TOY);
+  const { store } = memoryStoreCalls();
+  const events: AgentEvent[] = [];
+  await runTurn({
+    agent, sessionId: "s-1", turnId: "t-1", history: [], message: "hi", store,
+    emit: (e) => events.push(e), model: sequencedModel(textChunks("yo")),
+  });
+  const done = events.find((e) => e.type === "turn.completed") as Extract<AgentEvent, { type: "turn.completed" }>;
+  assertEquals(done.data.usage?.inputTokens, 1);
+  assertEquals(done.data.usage?.outputTokens, 1);
+  assertEquals(done.data.usage?.cacheReadInputTokens, undefined);
+  assertEquals(done.data.usage?.reasoningTokens, undefined);
 });

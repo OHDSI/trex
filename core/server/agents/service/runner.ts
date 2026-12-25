@@ -10,6 +10,7 @@ import {
   parseModelString,
   reasoningEffortProviderOptions,
   resolveModelForTurn,
+  withMessageCachePoints,
   withSystemCachePoint,
 } from "./model.ts";
 import { estimatePrefixTokens, resolveContextWindow } from "./context/budget.ts";
@@ -277,9 +278,9 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // withSystemCachePoint in model.ts). `system` here is identical across
   // every step of this turn AND across turns for the same agent+metadata,
   // making it (together with `tools`, cached transitively — see
-  // withSystemCachePoint) the high-value cache target the brief calls for;
-  // per-turn `messages` are deliberately left uncached since they change
-  // every turn.
+  // withSystemCachePoint) the high-value cache target the brief calls for.
+  // The conversation itself is marked per step instead, in prepareStep below
+  // (withMessageCachePoints), since it grows every step.
   // Built ONCE and hoisted out of startStream, unlike everything else in the
   // request: it owns a buffer of follow-ups drained from the database but not
   // yet delivered, and rebuilding it per attempt would reset that buffer to
@@ -346,7 +347,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // (depth 0) go in first instead: steer.ts re-inserts every one of them on
   // each step by its position in the uncompacted list, so it must see that
   // list, and compaction then keeps them as the user messages they are.
-  const prepareStep = async (args: { messages: any[]; steps?: any[] }) => {
+  const prepareMessages = async (args: { messages: any[]; steps?: any[] }): Promise<{ messages?: any[] }> => {
     if (prep && opts.depth === 0) {
       const r = await prep.prepareStep({ messages: args.messages });
       const steered = "messages" in r ? r.messages as any[] : args.messages;
@@ -356,9 +357,27 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
     const compacted = await compactor.prepare(args);
     if (prep) {
       const r = await prep.prepareStep({ messages: compacted ?? args.messages });
-      if ("messages" in r) return r;
+      if ("messages" in r) return { messages: r.messages as any[] };
     }
     return compacted ? { messages: compacted } : {};
+  };
+  // Prompt-cache markers go on LAST, on exactly the list the model receives
+  // after compaction, steering and child follow-ups (see
+  // withMessageCachePoints). They never feed back into later steps: ai
+  // rebuilds each step's input from the original messages plus the response
+  // messages, not from what this returned, and compaction/steering only ever
+  // see that unmarked input. ai@6 calls prepareStep for step 0 as well
+  // (stepNumber 0), so the initial request is covered. `previousLength` is
+  // the message count this turn's previous step sent; it resets at step 0 so
+  // a retried attempt (a fresh streamText, see startStream) starts clean.
+  let previousLength: number | undefined;
+  const prepareStep = async (args: { messages: any[]; steps?: any[]; stepNumber?: number }) => {
+    const r = await prepareMessages(args);
+    const sent = r.messages ?? args.messages;
+    const boundary = args.stepNumber === 0 ? undefined : previousLength;
+    previousLength = sent.length;
+    const marked = withMessageCachePoints(model, sent, boundary);
+    return marked ? { ...r, messages: marked } : r;
   };
 
   // A factory, not a value: streamWithModelRetry calls it again for each
@@ -597,6 +616,9 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
             lastStepInputTokens,
             cacheReadInputTokens: p.totalUsage?.inputTokenDetails?.cacheReadTokens,
             cacheWriteInputTokens: p.totalUsage?.inputTokenDetails?.cacheWriteTokens,
+            // Summed over the steps like the rest of totalUsage; the flat
+            // `reasoningTokens` is ai@6's deprecated alias of the same number.
+            reasoningTokens: p.totalUsage?.outputTokenDetails?.reasoningTokens ?? p.totalUsage?.reasoningTokens,
           };
           // eve's client only reads the final reply off message.completed
           // (see events.ts) — emit it once, right before turn.completed, when
