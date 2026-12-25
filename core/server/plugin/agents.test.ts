@@ -606,3 +606,56 @@ Deno.test("buildAgentWorkerConfig passes the image-input switches through", asyn
     }
   }
 });
+
+async function withHostEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  const saved = new Map<string, string | undefined>();
+  for (const k of Object.keys(vars)) {
+    saved.set(k, Deno.env.get(k));
+    Deno.env.set(k, vars[k]);
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
+}
+
+// Settings read inside the agent worker, not the host: auto-review's reviewer
+// model (service/toolset.ts, devx sidecar_engine.ts), the escalate list
+// (service/handler.ts, devx sidecar_engine.ts), the workspace root (devx
+// functions/tools/workspace.ts and claw lib/workspace.ts, imported by the
+// agents — the devx API and core server read the same var, so a host-only
+// value split the coder and the API across two dirs), and the attachment host
+// allowlist (devx functions/attachment_url.ts via the devx agent's
+// materializeAttachments). Set on the host, each did nothing without this.
+Deno.test("buildAgentWorkerConfig passes worker-read agent settings through", async () => {
+  const toyPlugin = new URL("../agents/testdata/toy-agent", import.meta.url).pathname;
+  const sentinels: Record<string, string> = {
+    TREX_AUTO_REVIEW_MODEL: "anthropic/reviewer-sentinel",
+    AGENTS_ESCALATE_TOOLS: "toy:Bash",
+    DEVX_WORKSPACE_DIR: "/srv/devx-workspaces-sentinel",
+    DEVX_ATTACHMENT_HOST_ALLOWLIST: "cdn.example.com",
+  };
+  await withHostEnv(sentinels, async () => {
+    const cfg = await buildAgentWorkerConfig(toyPlugin, { name: "toy", dir: "agent" }, "@trex/toy-agent");
+    for (const [k, v] of Object.entries(sentinels)) {
+      assertEquals(cfg.env[k], v, `${k} is read in the agent worker and must reach it`);
+    }
+  });
+});
+
+// CLAW_REVIEW_MIN_CONFIDENCE is claw-only (tools/runReview.ts), so it rides
+// claw's manifest env block like the other CLAW_* settings.
+Deno.test("manifest: the claw trex.agents entry forwards CLAW_REVIEW_MIN_CONFIDENCE", async () => {
+  const clawPlugin = new URL("../../../plugins/claw", import.meta.url).pathname;
+  const pkg = JSON.parse(await Deno.readTextFile(`${clawPlugin}/package.json`));
+  const entry = normalizeAgentsValue(pkg.trex.agents).find((e) => e.name === "claw");
+  assert(entry, "claw manifest entry");
+  await withHostEnv({ CLAW_REVIEW_MIN_CONFIDENCE: "0.8" }, async () => {
+    const cfg = await buildAgentWorkerConfig(clawPlugin, entry, "@trex/claw", []);
+    assertEquals(cfg.env.CLAW_REVIEW_MIN_CONFIDENCE, "0.8");
+  });
+});

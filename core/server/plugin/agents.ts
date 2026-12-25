@@ -85,6 +85,19 @@ const PASSTHROUGH_ENV = [
   // turn's newest images one request carries (agents/service/tool-media.ts).
   // A per-agent `env` entry can set them too.
   "AGENTS_IMAGE_INPUT", "AGENTS_IMAGE_INPUT_MODELS", "AGENTS_IMAGE_MAX_PER_REQUEST",
+  // Auto-review and the approval gate run inside the agent worker, not the
+  // host: the reviewer model (service/toolset.ts, devx sidecar_engine.ts) and
+  // the deployment escalate list (service/handler.ts, devx sidecar_engine.ts).
+  "TREX_AUTO_REVIEW_MODEL", "AGENTS_ESCALATE_TOOLS",
+  // The devx workspace root. The core server and the devx API (function
+  // workers inherit the host env) read it, and so do the devx and claw agents
+  // (devx functions/tools/workspace.ts, claw lib/workspace.ts) — without it
+  // here the coder worked in /tmp/devx-workspaces while the API used the
+  // configured dir.
+  "DEVX_WORKSPACE_DIR",
+  // Operator allowlist for chat-attachment hosts (devx functions/attachment_url.ts),
+  // enforced by the devx agent's materializeAttachments as well as the API.
+  "DEVX_ATTACHMENT_HOST_ALLOWLIST",
 ];
 
 // Resolve the on-disk agents runtime dir (core/server/agents). import.meta.url
