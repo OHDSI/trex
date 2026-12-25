@@ -366,3 +366,30 @@ Deno.test("renderAttachmentBlock is empty for no files and lists paths otherwise
   assertStringIncludes(block, "attachments/0-a.png (image/png)");
   assertStringIncludes(block, "Read tool");
 });
+
+Deno.test("an image attachment named without an extension gets one from its content type", async () => {
+  const ws = await Deno.makeTempDir();
+  const original = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+  try {
+    const saved = await materializeAttachments(ws, [
+      { name: "image", url: "https://example.invalid/x", contentType: "image/jpeg" },
+      { name: "notes", url: "https://example.invalid/y", contentType: "text/plain" },
+      { name: "shot.PNG", url: "https://example.invalid/z", contentType: "image/png" },
+    ]);
+    assertEquals(saved.map((s) => s.path), ["attachments/0-image.jpg", "attachments/1-notes", "attachments/2-shot.PNG"]);
+  } finally {
+    globalThis.fetch = original;
+    await Deno.remove(ws, { recursive: true });
+  }
+});
+
+Deno.test("renderAttachmentBlock tells the coder to Read images to look at them", () => {
+  const block = renderAttachmentBlock([
+    { path: "attachments/0-mockup.png", contentType: "image/png" },
+    { path: "attachments/1-spec.pdf", contentType: "application/pdf" },
+  ]);
+  assertStringIncludes(block, "attachments/0-mockup.png (image/png)");
+  assertStringIncludes(block, "Read attachments/0-mockup.png");
+  assertStringIncludes(block, "shows it to you as an image");
+});

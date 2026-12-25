@@ -15,6 +15,13 @@ export interface ToolDefinition<T = any> {
   readonly modifiesState?: boolean;
   /** Execute the tool with validated args */
   execute: (args: T, ctx: AgentContext) => Promise<string>;
+  /**
+   * Agents-loop variant (agent/lib/context.ts wrap() prefers it): may return
+   * core's ToolMediaResult `{type:"tool-media", text, media:[{type:"image",
+   * data, mediaType, label}]}` so the model can see an image. The legacy loop
+   * keeps calling the string-only execute.
+   */
+  executeRich?: (args: T, ctx: AgentContext) => Promise<unknown>;
   /** Human-readable preview for consent prompt */
   getConsentPreview?: (args: T) => string;
 }

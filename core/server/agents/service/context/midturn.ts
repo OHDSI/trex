@@ -29,6 +29,7 @@ import { capHookOutput } from "./hook-output.ts";
 import { MID_TURN_SUMMARY_PREFIX, SUMMARY_PREFIX } from "./prompts.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./truncate.ts";
 import type { ModelMessage } from "./history.ts";
+import { IMAGE_TOKEN_ESTIMATE, mediaAwareJson } from "../tool-media.ts";
 import type { AgentEvent } from "../events.ts";
 import type { AgentConfig, HookCtx } from "../../eve-shim/types.ts";
 
@@ -61,7 +62,11 @@ export interface MidTurnCheckpoint {
   tokensAfter: number;
 }
 
-const tokensOf = (v: unknown) => estimateTokens(JSON.stringify(v) ?? "");
+// Inline images (tool-media.ts) count as a fixed estimate, not by base64 length.
+const tokensOf = (v: unknown) => {
+  const { json, images } = mediaAwareJson(v);
+  return estimateTokens(json) + images * IMAGE_TOKEN_ESTIMATE;
+};
 
 /** A message a compaction produced (pre-turn or mid-turn), as opposed to something the user said. */
 export function isSummaryMessage(m: any): boolean {

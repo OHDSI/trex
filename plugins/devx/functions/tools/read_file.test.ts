@@ -112,3 +112,72 @@ Deno.test("Read with an offset past the end reports the file length instead of r
     assertStringIncludes(out, "3 lines");
   });
 });
+
+// --- Images --------------------------------------------------------------
+// executeRich (the agents-loop entry, agent/tools/Read.ts) returns an image as
+// core's ToolMediaResult; execute (the legacy loop, string-only) describes it
+// instead of dumping binary as text.
+
+const PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const PNG_1X1 = Uint8Array.from(atob(PNG_1X1_B64), (c) => c.charCodeAt(0));
+
+async function withBytes(name: string, bytes: Uint8Array, fn: (ctx: { workspacePath: string }) => Promise<void>) {
+  const dir = await Deno.makeTempDir({ prefix: "read_file_img_" });
+  try {
+    await Deno.mkdir(`${dir}/attachments`, { recursive: true });
+    await Deno.writeFile(`${dir}/${name}`, bytes);
+    await fn({ workspacePath: dir });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+const readRich = (args: Record<string, unknown>, ctx: { workspacePath: string }) =>
+  // deno-lint-ignore no-explicit-any
+  (readFileTool as any).executeRich(args, ctx) as Promise<unknown>;
+
+Deno.test("Read (rich) returns a PNG as an image result", async () => {
+  await withBytes("attachments/0-mock.png", PNG_1X1, async (ctx) => {
+    // deno-lint-ignore no-explicit-any
+    const out = await readRich({ path: "attachments/0-mock.png" }, ctx) as any;
+    assertEquals(out.type, "tool-media");
+    assertStringIncludes(out.text, "attachments/0-mock.png");
+    assertEquals(out.media.length, 1);
+    assertEquals(out.media[0].mediaType, "image/png");
+    assertEquals(out.media[0].data, PNG_1X1_B64);
+    assertEquals(out.media[0].label, "attachments/0-mock.png");
+  });
+});
+
+Deno.test("Read (rich) recognises an image by its bytes even without an image extension", async () => {
+  await withBytes("attachments/0-image", PNG_1X1, async (ctx) => {
+    // deno-lint-ignore no-explicit-any
+    const out = await readRich({ path: "attachments/0-image" }, ctx) as any;
+    assertEquals(out.type, "tool-media");
+  });
+});
+
+Deno.test("Read (rich) on a text file is identical to the plain Read", async () => {
+  await withFile("alpha\nbeta\n", async (ctx, path) => {
+    assertEquals(await readRich({ path }, ctx), await read({ path }, ctx));
+  });
+});
+
+Deno.test("Read (rich) refuses a too-large image with a clear message instead of sending it", async () => {
+  const big = new Uint8Array(4 * 1024 * 1024);
+  big.set(PNG_1X1.slice(0, 24));
+  await withBytes("big.png", big, async (ctx) => {
+    const out = await readRich({ path: "big.png" }, ctx);
+    assert(typeof out === "string");
+    assertStringIncludes(out as string, "too large");
+  });
+});
+
+Deno.test("Read (legacy, string-only) describes an image instead of dumping binary", async () => {
+  await withBytes("shot.png", PNG_1X1, async (ctx) => {
+    const out = await read({ path: "shot.png" }, ctx);
+    assertStringIncludes(out, "image/png");
+    assertStringIncludes(out, "1x1");
+    assert(!out.includes("�"), "no decoded binary garbage");
+  });
+});

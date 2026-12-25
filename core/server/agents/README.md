@@ -201,6 +201,28 @@ gateways work by setting `OPENAI_BASE_URL`).
 Only the variables above are passed from the host environment into the worker — an agent's tools
 cannot read arbitrary host env vars.
 
+### Images from tools
+
+A tool's `execute` may return `{ type: "tool-media", text, media: [{ type: "image", data, mediaType, label? }] }`
+(`data` is base64; types in `eve-shim/types.ts`) to show the model an image — devx's `Read` on an image
+file and `BrowserScreenshot` do. `service/tool-media.ts` resolves it: when the model accepts image input,
+the image goes to the model as `image-data` for the rest of that turn; the stored step, the event
+stream and every later turn get only `text` plus a short note naming the image (re-`Read` it to look
+again), so base64 never lands in `agents.steps`. Models not known to take images get the text and an
+explicit "Image not shown" note instead.
+
+Known image-capable by default: direct/Vertex/Foundry Anthropic, Gemini, Bedrock Anthropic and Nova,
+OpenAI/Azure Responses models named `gpt-4o`/`gpt-4.1`/`gpt-5`/`o1`/`o3`/`o4`. Everything else (e.g. a
+self-hosted OpenAI-compatible model) is text-only unless configured:
+
+| Env var | Values |
+|---|---|
+| `AGENTS_IMAGE_INPUT` | `auto` (default), `on`, `off` — force image input on/off for every model |
+| `AGENTS_IMAGE_INPUT_MODELS` | regex over the model id that opts more models in, e.g. `llava\|qwen2\.5-vl` |
+
+Both are forwarded into agent workers; an agent's `env` entry in `trex.agents` can set them per agent.
+OpenAI/Azure chat-completions models never get images (their converter would send the base64 as text).
+
 ## Runtime hooks
 
 All of the hooks below are trex-only `AgentConfig`/`ToolContext` extensions, built and reconciled

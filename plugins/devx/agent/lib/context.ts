@@ -200,6 +200,12 @@ export interface LegacyToolDef<T = unknown> {
   description: string;
   schema: unknown; // JSON Schema or zod — forwarded to defineTool's inputSchema verbatim
   execute: (args: T, ctx: DevxAgentContext) => Promise<string>;
+  // The agents-loop variant, run instead of execute when present: may return
+  // core's ToolMediaResult ({type:"tool-media", text, media}) to show the
+  // model an image (Read on an image file, BrowserScreenshot). execute stays
+  // string-only for the legacy loop. Core (toolset.ts / tool-media.ts) decides
+  // whether the model gets the image and keeps the base64 out of stored results.
+  executeRich?: (args: T, ctx: DevxAgentContext) => Promise<unknown>;
   modifiesState?: boolean;
   defaultConsent?: ConsentLevel;
 }
@@ -218,7 +224,7 @@ export function wrap<T = unknown>(def: LegacyToolDef<T>): ToolDef & { modifiesSt
     modifiesState: def.modifiesState,
     execute: async (input: unknown, ctx?: ToolContext) => {
       const devxCtx = await toDevxCtx((ctx ?? { sessionId: "" }) as ToolContext & { sql: QueryFn });
-      return await def.execute(input as T, devxCtx);
+      return await (def.executeRich ?? def.execute)(input as T, devxCtx);
     },
   };
   return defineTool(toolDef) as ToolDef & { modifiesState?: boolean };

@@ -337,3 +337,15 @@ Deno.test("wrap: __trexTool brand is set (loader.ts checks this on every tools/*
   const tool = wrap(legacyDef()) as unknown as { __trexTool?: boolean };
   assertEquals(tool.__trexTool, true);
 });
+
+Deno.test("wrap: executeRich, when given, is what the agents loop runs, and its media result passes through", async () => {
+  const media = { type: "tool-media", text: "an image", media: [{ type: "image", data: "AAAA", mediaType: "image/png" }] };
+  const tool = wrap(
+    legacyDef({
+      execute: () => Promise.resolve("legacy text"),
+      executeRich: () => Promise.resolve(media),
+    }),
+  );
+  const result = await tool.execute!({}, fakeToolContext({ userId: "u-rich", sql: () => Promise.resolve({ rows: [] }) }));
+  assertEquals(result, media);
+});

@@ -424,3 +424,22 @@ Deno.test("a real model call accepts a replayed steer and a turn_aborted note", 
   const msgs = ensureToolResultsPresent(assembleHistory([cancelled], DEFAULT_CONTEXT_CONFIG));
   assertEquals(await runModel([...msgs, { role: "user", content: "where were we?" }]), "ok");
 });
+
+Deno.test("assembleHistory: a stored image result replays as text plus a note, never the base64", () => {
+  const data = "QUJD".repeat(10_000);
+  const msgs = assembleHistory([turn("look", [
+    { kind: "tool-call", name: "Read", payload: { toolCallId: "c1", input: { path: "m.png" } } },
+    {
+      kind: "tool-result",
+      name: "Read",
+      payload: {
+        toolCallId: "c1",
+        output: { type: "tool-media", text: "m.png", media: [{ type: "image", data, mediaType: "image/png", label: "m.png" }] },
+      },
+    },
+  ])], DEFAULT_CONTEXT_CONFIG);
+  const out = (msgs[2] as { content: ToolResultPart[] }).content[0].output;
+  assertEquals(out.type, "text");
+  assert(!(out.value as string).includes("QUJD"));
+  assert((out.value as string).includes("not re-sent"));
+});

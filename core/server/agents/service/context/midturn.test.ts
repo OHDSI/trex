@@ -228,3 +228,29 @@ Deno.test("compactor counts the steered messages and step text a checkpoint cove
   assertEquals(persisted[1].summarizedTextChars, "PRE1".length + "PRE5".length);
   assertEquals(JSON.stringify(second).split("STEERED").length - 1, 1);
 });
+
+Deno.test("compactor does not count an inline image's base64 as text tokens", async () => {
+  // A 1.2 MB screenshot is ~300k chars/4 "tokens" by length, but a model
+  // bills it at roughly a fixed ~1.6k; counted by length it would force a
+  // compaction the real prompt never needed.
+  const { c, persisted } = compactor();
+  const msgs: any[] = [user("look at the page"), call("c-1"), {
+    role: "tool",
+    content: [{
+      type: "tool-result",
+      toolCallId: "c-1",
+      toolName: "BrowserScreenshot",
+      output: {
+        type: "content",
+        value: [{ type: "text", text: "Screenshot captured" }, {
+          type: "image-data",
+          data: "A".repeat(1_200_000),
+          mediaType: "image/png",
+        }],
+      },
+    }],
+  }, call("c-2"), result("c-2", "ok")];
+  const out = await c.prepare({ messages: msgs, steps: [] });
+  assertEquals(out, undefined);
+  assertEquals(persisted.length, 0);
+});

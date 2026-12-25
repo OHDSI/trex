@@ -7,6 +7,7 @@ import type { ContextConfig } from "./budget.ts";
 import { truncateMiddle } from "./truncate.ts";
 import { SUMMARY_PREFIX } from "./prompts.ts";
 import { TURN_CANCELLED_ERROR } from "../aborts.ts";
+import { isToolMediaResult } from "../tool-media.ts";
 
 export interface StepRow {
   kind: string;
@@ -220,6 +221,13 @@ export function assembleHistory(turns: TurnRow[], config: ContextConfig): ModelM
  */
 function toResultOutput(output: unknown, cap: number): ToolResultOutput {
   if (typeof output === "string") return { type: "text", value: truncateMiddle(output, cap) };
+  // An image result is resolved to text before it is stored (toolset.ts via
+  // tool-media.ts), so this only catches one that reached storage some other
+  // way: replay its text and a note, never re-send the base64 every turn.
+  if (isToolMediaResult(output)) {
+    const names = output.media.map((m) => m?.label ?? m?.mediaType ?? "image").join(", ");
+    return { type: "text", value: truncateMiddle(`${output.text}\n\n[Image from an earlier turn, not re-sent: ${names}]`, cap) };
+  }
   if (output === null || output === undefined) return { type: "json", value: null };
   let text: string | undefined;
   try {

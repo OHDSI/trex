@@ -581,3 +581,24 @@ Deno.test("buildAgentWorkerConfig passes the secrets the agents loop needs to de
     }
   }
 });
+
+// The image-input switches (service/tool-media.ts) are read inside the agent
+// worker; without the passthrough, setting them on the host would do nothing.
+Deno.test("buildAgentWorkerConfig passes the image-input switches through", async () => {
+  const toyPlugin = new URL("../agents/testdata/toy-agent", import.meta.url).pathname;
+  const sentinels: Record<string, string> = { AGENTS_IMAGE_INPUT: "on", AGENTS_IMAGE_INPUT_MODELS: "llava|qwen2\\.5-vl" };
+  const saved = new Map<string, string | undefined>();
+  for (const k of Object.keys(sentinels)) {
+    saved.set(k, Deno.env.get(k));
+    Deno.env.set(k, sentinels[k]);
+  }
+  try {
+    const cfg = await buildAgentWorkerConfig(toyPlugin, { name: "toy", dir: "agent" }, "@trex/toy-agent");
+    for (const [k, v] of Object.entries(sentinels)) assertEquals(cfg.env[k], v);
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
+});
