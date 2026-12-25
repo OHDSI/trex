@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
-import { PROJECT_INSTRUCTIONS_BUDGET, readLayeredProjectInstructions, readProjectRules } from "./workspace.ts";
+import { NESTED_INSTRUCTIONS_LIMIT, PROJECT_INSTRUCTIONS_BUDGET, readLayeredProjectInstructions, readProjectRules } from "./workspace.ts";
 
 async function tree(files: Record<string, string>): Promise<string> {
   const root = await Deno.makeTempDir({ prefix: "devx-layered-instructions-" });
@@ -114,6 +114,45 @@ Deno.test("readProjectRules: a symlink out of the workspace alone yields undefin
   const root = await tree({});
   await Deno.symlink(await secretOutside(), `${root}/TREX.md`);
   assertEquals(await readProjectRules(root), undefined);
+});
+
+// Only the root-to-cwd files are inlined; deeper ones are listed by path so
+// the coder knows they exist and reads them before editing under them.
+Deno.test("layered instructions: nested instruction files elsewhere in the tree are listed by path, not inlined", async () => {
+  const root = await tree({
+    "AGENTS.md": "root rules",
+    "packages/api/AGENTS.md": "api rules",
+    "packages/web/TREX.md": "web rules",
+    "node_modules/pkg/AGENTS.md": "vendored",
+    ".git/AGENTS.md": "hidden",
+  });
+  const out = (await readLayeredProjectInstructions(root, root))!;
+  assertStringIncludes(out, "## AGENTS.md\nroot rules");
+  assertStringIncludes(out, "deeper wins");
+  assertStringIncludes(out, "- packages/api/AGENTS.md\n- packages/web/TREX.md");
+  assert(!out.includes("api rules") && !out.includes("web rules"), "nested files must be listed, not inlined");
+  assert(!out.includes("node_modules") && !out.includes(".git/"), out);
+});
+
+Deno.test("layered instructions: nested files alone still produce the listing", async () => {
+  const root = await tree({ "sub/AGENTS.md": "sub rules" });
+  assertStringIncludes((await readLayeredProjectInstructions(root, root))!, "- sub/AGENTS.md");
+});
+
+Deno.test("layered instructions: files already inlined on the root-to-cwd path are not listed again", async () => {
+  const root = await tree({ "sub/AGENTS.md": "sub rules", "sub/deeper/TREX.md": "deeper rules" });
+  const out = (await readLayeredProjectInstructions(root, `${root}/sub`))!;
+  assertStringIncludes(out, "## sub/AGENTS.md\nsub rules");
+  assert(!out.includes("- sub/AGENTS.md"), out);
+  assertStringIncludes(out, "- sub/deeper/TREX.md");
+});
+
+Deno.test("layered instructions: the nested listing is capped", async () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < NESTED_INSTRUCTIONS_LIMIT + 5; i++) files[`p${String(i).padStart(2, "0")}/AGENTS.md`] = "x";
+  const out = (await readLayeredProjectInstructions(await tree(files)))!;
+  assertEquals(out.split("\n- p").length - 1, NESTED_INSTRUCTIONS_LIMIT);
+  assertStringIncludes(out, "5 more not listed");
 });
 
 Deno.test("readProjectRules: a regular file still reads", async () => {

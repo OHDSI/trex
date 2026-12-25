@@ -186,3 +186,52 @@ Deno.test("file editing guidance steers multi-hunk edits to ApplyPatch and drops
     assertEquals(prompt.includes("read the file to verify"), false);
   }
 });
+
+// Codex-derived working rules. claw drives one coder for several people who
+// share a task branch, so every profile and engine must carry them: a rule
+// that only reaches the ui prompt (or only the ai-sdk tool blocks) does not
+// protect a teammate's push.
+function everyCoderPrompt(): Array<[string, string]> {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  const out: Array<[string, string]> = [];
+  for (const engine of ["ai-sdk", "claude-code"] as const) {
+    out.push([`ui/${engine}`, constructSystemPrompt("agent", undefined, undefined, uiProfile, engine)]);
+    out.push([`channel/${engine}`, constructSystemPrompt("agent", undefined, undefined, channelProfile, engine)]);
+  }
+  return out;
+}
+
+Deno.test("every profile and engine carries the shared working rules once", () => {
+  const rules = [
+    'Never revert, overwrite or "clean up" changes you did not make', // others' changes
+    "if they conflict with the task, stop and say so", // conflict -> report, don't undo
+    "at the root cause", // scope
+    "mention unrelated bugs or failing tests", // scope: report, don't fix
+    "decisions you made without explicit guidance", // disclosure
+    "exactly one step in progress", // plan discipline
+    "never several at once",
+    '"keep going"', // self-check
+    "Default to ASCII", // encoding
+  ];
+  for (const [name, prompt] of everyCoderPrompt()) {
+    for (const rule of rules) {
+      assertEquals(prompt.split(rule).length - 1, 1, `${name}: expected "${rule}" exactly once`);
+    }
+  }
+});
+
+// The gated protocol stops after each step; the "keep going" check must not
+// push a planning or approval step into implementation.
+Deno.test("channel profile limits the keep-going check to the implement step", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }));
+  assertStringIncludes(prompt.replace(/\s+/g, " "), "keep-going check in <autonomy> applies only to an implement step");
+});
+
+// The facilitator relays the reply prose; the handoff line is for tooling.
+Deno.test("channel profile puts disclosures in the prose and leftovers in the handoff", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }));
+  const flat = prompt.replace(/\s+/g, " ");
+  assertStringIncludes(flat, "decisions made without the team's explicit guidance belong in the prose");
+  assertStringIncludes(flat, "Unrelated bugs or failing tests you left alone go in `remaining`");
+  assertStringIncludes(flat, "goes in `blocked` as what it was and why the task needs it; so do changes by others that conflict with the task");
+});

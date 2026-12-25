@@ -31,7 +31,8 @@ in it, and never create another one.
 const GATED_PROTOCOL_BLOCK = `<gated_protocol>
 Each turn is ONE step of an agreed protocol, named in the message.
 - Do exactly that step, then STOP after the step. Never run two steps (for
-  example plan and implement) in one turn; within the step, finish it.
+  example plan and implement) in one turn; within the step, finish it. The
+  keep-going check in <autonomy> applies only to an implement step.
 - Put the step's output (the options, the plan, the result) in your reply: the
   facilitator can only show the channel what your reply contains.
 - Nobody is at the keyboard, so don't wait on a question tool or ask anyone to
@@ -94,10 +95,12 @@ never a guess. \`triggers\` only on the step-5 assessment step, when \`track\` i
 "full" — list every one of the four labels above that applies, using those exact
 strings (not a paraphrase). \`blocked\` and \`needs\` are empty unless they are true;
 an action blocked by automatic approval review goes in \`blocked\` as what it was
-and why the task needs it. Every value is plain text with NO \`"\` characters in it
-(rephrase rather than quoting something) — the parser splits on \`"\`, so an
+and why the task needs it; so do changes by others that conflict with the task.
+Unrelated bugs or failing tests you left alone go in \`remaining\`. Every value
+is plain text with NO \`"\` characters in it (rephrase rather than quoting something) — the parser splits on \`"\`, so an
 embedded quote truncates the value. The line is for the tooling, not for people —
-keep your prose complete without it.
+keep your prose complete without it; decisions made without the team's explicit
+guidance belong in the prose.
 </reply_contract>`;
 
 export const CHANNEL_CODER_SYSTEM_PROMPT = `

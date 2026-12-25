@@ -99,22 +99,73 @@ async function readIfFile(path: string, root: string): Promise<string | undefine
   }
 }
 
+/** At most this many nested instruction files are listed by path. */
+export const NESTED_INSTRUCTIONS_LIMIT = 20;
+// Bounds the walk on a large tree; dot-directories (.git, .worktrees,
+// .devx-tmp) and node_modules are never entered, symlinks never followed.
+const NESTED_WALK_MAX_DIRS = 5000;
+const NESTED_WALK_MAX_DEPTH = 8;
+
+/** Root-relative paths of INSTRUCTION_FILES anywhere under `root`, breadth
+ * first and sorted per directory, minus `skip`. */
+async function findNestedInstructionFiles(root: string, skip: Set<string>): Promise<{ paths: string[]; more: number }> {
+  const paths: string[] = [];
+  let more = 0;
+  let visited = 0;
+  let level = [root];
+  for (let depth = 0; depth <= NESTED_WALK_MAX_DEPTH && level.length > 0; depth++) {
+    const next: string[] = [];
+    for (const dir of level) {
+      if (++visited > NESTED_WALK_MAX_DIRS) return { paths, more };
+      let entries: Deno.DirEntry[];
+      try {
+        entries = await Array.fromAsync(Deno.readDir(dir));
+      } catch {
+        continue;
+      }
+      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      for (const e of entries) {
+        const path = join(dir, e.name);
+        if (e.isDirectory && !e.name.startsWith(".") && e.name !== "node_modules") next.push(path);
+        if (!e.isFile || !(INSTRUCTION_FILES as readonly string[]).includes(e.name) || skip.has(path)) continue;
+        if (paths.length < NESTED_INSTRUCTIONS_LIMIT) paths.push(relative(root, path));
+        else more++;
+      }
+    }
+    level = next;
+  }
+  return { paths, more };
+}
+
 /** Layered project instructions, like AGENTS.md discovery: every
  * INSTRUCTION_FILES entry present in each directory from `root` down to
  * `cwd`, root first, each under a heading with its root-relative path, cut at
- * `budget` bytes with a marker. undefined when no file exists. */
+ * `budget` bytes with a marker. Instruction files elsewhere in the tree are
+ * listed by path only (capped), ahead of the inlined ones, so the model reads
+ * them before editing under their directory. undefined when no file exists. */
 export async function readLayeredProjectInstructions(
   root: string,
   cwd: string = root,
   budget: number = PROJECT_INSTRUCTIONS_BUDGET,
 ): Promise<string | undefined> {
   const sections: string[] = [];
+  const inlined = new Set<string>();
   for (const dir of rootToCwd(root, cwd)) {
     for (const name of INSTRUCTION_FILES) {
       const path = join(dir, name);
+      inlined.add(path);
       const content = await readIfFile(path, root);
       if (content !== undefined) sections.push(`## ${relative(root, path)}\n${content.trimEnd()}`);
     }
+  }
+  const nested = await findNestedInstructionFiles(root, inlined);
+  if (nested.paths.length > 0) {
+    const more = nested.more > 0 ? `\n- (${nested.more} more not listed)` : "";
+    sections.unshift(
+      `## Nested instruction files\nNot inlined. Each applies to the files under its directory and takes precedence over instructions from the directories above it (deeper wins); read it before editing files there.\n${
+        nested.paths.map((p) => `- ${p}`).join("\n")
+      }${more}`,
+    );
   }
   if (sections.length === 0) return undefined;
 
