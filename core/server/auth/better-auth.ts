@@ -14,7 +14,8 @@ import { sso } from "@better-auth/sso";
 import { pool } from "../db.ts";
 import { oidcIssuer, trustedProxies } from "./oidc/config.ts";
 import { trexOAuthProvider } from "./oidc/provider.ts";
-import { defaultServiceResource, refuseRetiredSubject } from "./oidc/hooks.ts";
+import { afterOAuth, beforeOAuthToken } from "./oidc/hooks.ts";
+import { engineSessionOptions } from "./session-timeout.ts";
 import { deriveSubkeyBase64, LABELS } from "./keys.ts";
 import { hashPassword, verifyPassword } from "./password.ts";
 import { nativePasswordLoginEnabled } from "./federation/flags.ts";
@@ -281,6 +282,7 @@ export const auth = betterAuth({
       provisionUserOnEveryLogin: true,
     }),
   ],
+  session: engineSessionOptions(),
   account: {
     // Not Better Auth's cipher: it is XChaCha20-Poly1305 over SHA-256(secret),
     // it leaves idToken in the clear, and every existing trexdb.account row
@@ -312,8 +314,8 @@ export const auth = betterAuth({
   // plugin cannot reach them; oidc/hooks.ts carries the measurement for each.
   // Both are no-ops on every path but the one they name.
   hooks: {
-    before: defaultServiceResource,
-    after: refuseRetiredSubject,
+    before: beforeOAuthToken,
+    after: afterOAuth,
   },
 });
 

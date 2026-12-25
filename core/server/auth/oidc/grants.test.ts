@@ -200,6 +200,20 @@ function test(name: string, fn: (m: NonNullable<typeof mod>, flow: Flow) => Prom
   });
 }
 
+// Restores what the environment held before, rather than deleting it.
+async function withEnv(vars: Record<string, string>, fn: () => Promise<void>) {
+  const previous = Object.fromEntries(Object.keys(vars).map((k) => [k, Deno.env.get(k)]));
+  try {
+    for (const [k, v] of Object.entries(vars)) Deno.env.set(k, v);
+    await fn();
+  } finally {
+    for (const [k, v] of Object.entries(previous)) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
+}
+
 // ── authorization_code + PKCE ───────────────────────────────────────────────
 
 test("PKCE refuses plain, whatever verifier is offered", async (_m, flow) => {
@@ -359,6 +373,130 @@ test("refresh cannot widen the granted scopes", async (_m, flow) => {
   assertEquals(typeof renewed.body.access_token, "string");
 });
 
+async function backdateAuthTime(m: NonNullable<typeof mod>, flow: Flow, interval: string) {
+  await m.db.pool.query(
+    `UPDATE trexdb."oauthRefreshToken" SET "authTime" = NOW() - $2::interval WHERE "userId" = $1`,
+    [flow.userId, interval],
+  );
+}
+
+async function engineSessionIdleSeconds(m: NonNullable<typeof mod>, sessionId: string): Promise<number> {
+  const { rows: [{ idle }] } = await m.db.pool.query(
+    `SELECT EXTRACT(EPOCH FROM NOW() - "updatedAt") AS idle FROM trexdb.session WHERE id = $1`,
+    [sessionId],
+  );
+  return Number(idle);
+}
+
+async function refreshSessionId(m: NonNullable<typeof mod>, flow: Flow): Promise<string> {
+  const { rows: [{ sessionId }] } = await m.db.pool.query(
+    `SELECT "sessionId" FROM trexdb."oauthRefreshToken" WHERE "userId" = $1 LIMIT 1`,
+    [flow.userId],
+  );
+  return sessionId;
+}
+
+test("a refresh is refused once the session is past SESSION_MAX_LIFETIME_HOURS", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  assertEquals(typeof first.body.refresh_token, "string");
+  await backdateAuthTime(m, flow, "13 hours");
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const refused = await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(refused.status, 400);
+    assertEquals(refused.body.error, "invalid_grant");
+    assertEquals(refused.body.error_description, "session expired");
+  });
+});
+
+test("a trailing space in grant_type does not skip the max lifetime", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  await backdateAuthTime(m, flow, "13 hours");
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const refused = await postToken(flow, {
+      grant_type: "refresh_token ",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(refused.status, 400);
+    assertEquals(refused.body.error_description, "session expired");
+  });
+});
+
+test("a refresh within both limits succeeds", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  await backdateAuthTime(m, flow, "11 hours");
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30", SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const renewed = await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(renewed.status, 200);
+    assertEquals(typeof renewed.body.access_token, "string");
+  });
+});
+
+test("a refresh keeps the engine session active when SESSION_IDLE_TIMEOUT_MINUTES is set", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  const sessionId = await refreshSessionId(m, flow);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW() - interval '20 minutes' WHERE id = $1`,
+    [sessionId],
+  );
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    const renewed = await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(renewed.status, 200);
+    assertEquals(await engineSessionIdleSeconds(m, sessionId) < 60, true);
+  });
+});
+
+test("a refresh does not revive an engine session already idle", async (m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  const sessionId = await refreshSessionId(m, flow);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW() - interval '31 minutes' WHERE id = $1`,
+    [sessionId],
+  );
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    await postToken(flow, {
+      grant_type: "refresh_token",
+      refresh_token: first.body.refresh_token,
+      resource: flow.server.issuer,
+    });
+    assertEquals(await engineSessionIdleSeconds(m, sessionId) > 30 * 60, true);
+  });
+});
+
+test("an engine session idle past SESSION_IDLE_TIMEOUT_MINUTES no longer authorizes", async (m, flow) => {
+  assertNotEquals((await authorize(flow)).code, null);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "updatedAt" = NOW() - interval '31 minutes' WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    assertEquals((await authorize(flow)).code, null);
+  });
+});
+
+test("an engine session past SESSION_MAX_LIFETIME_HOURS no longer authorizes", async (m, flow) => {
+  assertNotEquals((await authorize(flow)).code, null);
+  await m.db.pool.query(
+    `UPDATE trexdb.session SET "createdAt" = NOW() - interval '13 hours' WHERE "userId" = $1`,
+    [flow.userId],
+  );
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    assertEquals((await authorize(flow)).code, null);
+  });
+});
+
 // ── client_credentials ──────────────────────────────────────────────────────
 
 test("a client_credentials token names the client as its own subject", async (_m, flow) => {
@@ -383,6 +521,12 @@ test("a client_credentials token names the client as its own subject", async (_m
   // No end user, so no id_token and no refresh token.
   assertEquals(token.body.id_token, undefined);
   assertEquals(token.body.refresh_token, undefined);
+});
+
+test("a trailing space in grant_type still gets the default resource", async (_m, flow) => {
+  const token = await postToken(flow, { grant_type: "client_credentials " });
+  assertEquals(token.status, 200);
+  assertEquals(decodeJwt(token.body.access_token).payload.aud, flow.server.issuer);
 });
 
 test("the service scope is the one a caller may name, and openid is not", async (_m, flow) => {

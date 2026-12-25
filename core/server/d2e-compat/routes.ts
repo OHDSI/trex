@@ -63,6 +63,7 @@ import {
   type ExecFn,
   type SourceCredential,
 } from "./lib/attach.ts";
+import { sessionIdleTimeoutMinutesForClient } from "../auth/session-timeout.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -552,7 +553,8 @@ export function mountD2eRoutes(app: Express): void {
   //   GATEWAY__WO_PROTOCOL_FQDN, APP_LOCALE, GIT_COMMIT, IDP__RELYING_PARTY,
   //   IDP__REQUIRED_CLAIM, DB_CREDENTIALS__PUBLIC_KEYS,
   //   PORTAL__LOG_DISCLAIMER, USE_PUBLIC_WEBAPI_PROXY,
-  //   PUBLIC_WEBAPI_PROXY_URL, PUBLIC_WEBAPI_DATASOURCE
+  //   PUBLIC_WEBAPI_PROXY_URL, PUBLIC_WEBAPI_DATASOURCE,
+  //   SESSION_IDLE_TIMEOUT_MINUTES
   // ─────────────────────────────────────────────────────────────────────────
   app.get("/portal/env.js", (_req: any, res: any) => {
     const gatewayHost = envGet("GATEWAY__WO_PROTOCOL_FQDN") || "localhost";
@@ -588,6 +590,7 @@ export function mountD2eRoutes(app: Express): void {
       REACT_APP_USE_PUBLIC_WEBAPI_PROXY: envGet("USE_PUBLIC_WEBAPI_PROXY"),
       REACT_APP_PUBLIC_WEBAPI_PROXY_URL: envGet("PUBLIC_WEBAPI_PROXY_URL"),
       REACT_APP_PUBLIC_WEBAPI_DATASOURCE: envGet("PUBLIC_WEBAPI_DATASOURCE"),
+      REACT_APP_SESSION_IDLE_TIMEOUT_MINUTES: sessionIdleTimeoutMinutesForClient(),
     };
 
     (res as any).setHeader("Content-Type", "application/javascript");

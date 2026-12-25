@@ -1,5 +1,6 @@
 import { BASE_PATH } from "../config.ts";
 import { deriveSubkeyBase64, LABELS } from "./keys.ts";
+import { accessTokenTtlSeconds } from "./session-timeout.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -99,6 +100,7 @@ export async function signAccessToken(
     user_metadata?: Record<string, unknown>;
   },
   sessionId: string,
+  ttlSeconds: number = accessTokenTtlSeconds(),
 ): Promise<string> {
   const secret = await getJwtSecret();
   const now = Math.floor(Date.now() / 1000);
@@ -115,7 +117,7 @@ export async function signAccessToken(
     role: "authenticated",
     aud: "authenticated",
     iss: `${issOrigin}${BASE_PATH}/auth/v1`,
-    exp: now + 3600, // 1 hour
+    exp: now + ttlSeconds,
     iat: now,
     email: user.email,
     app_metadata: {
