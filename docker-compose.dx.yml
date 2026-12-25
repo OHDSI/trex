@@ -42,6 +42,8 @@ name: trex-dx
 # node as the workspace files, and makes every pool session Local — so there is no
 # remote-session routing, no cross-node Flight dependency, and no create_session
 # convergence window. `data_node:true` is what selects the Local pool backend.
+# pgwire sets no password here on purpose: it falls back to TREX_PGWIRE_PASSWORD,
+# which trex-init writes to ./secrets/derived.env (loaded via env_file below).
 x-swarm-config: &swarm-config
   SWARM_CONFIG: >-
     {"cluster_id":"local","nodes":{

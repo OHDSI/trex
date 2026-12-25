@@ -251,6 +251,11 @@ fn duplicate_start_on_singleton_fails() {
 /// mandatory: an empty/None password is rejected and no listener is opened.
 #[test]
 fn empty_or_missing_password_is_rejected() {
+    // With TREX_PGWIRE_PASSWORD set, an empty config password falls back to it
+    // instead of being refused (covered by the resolve_password tests below).
+    if env_password_is_set() {
+        return;
+    }
     for password in [None, Some("")] {
         let port = free_port();
         let err = crate::start_pgwire_server_capi(
@@ -270,6 +275,57 @@ fn empty_or_missing_password_is_rejected() {
             "no server should be running after a rejected start for {password:?}",
         );
     }
+}
+
+// ---------- Password resolution: config value, then TREX_PGWIRE_PASSWORD ----------
+//
+// `resolve_password` takes the env value as an argument, so these tests never
+// mutate the process environment and can't race other tests.
+
+fn env_password_is_set() -> bool {
+    std::env::var(crate::pgwire_server::PGWIRE_PASSWORD_ENV).map_or(false, |v| !v.is_empty())
+}
+
+#[test]
+fn resolve_password_prefers_explicit_value() {
+    assert_eq!(
+        crate::pgwire_server::resolve_password(Some("cfg-pw"), Some("env-pw".to_string())),
+        Some("cfg-pw".to_string()),
+    );
+}
+
+#[test]
+fn resolve_password_falls_back_to_env_when_explicit_missing_or_empty() {
+    for explicit in [None, Some("")] {
+        assert_eq!(
+            crate::pgwire_server::resolve_password(explicit, Some("env-pw".to_string())),
+            Some("env-pw".to_string()),
+            "explicit={explicit:?}",
+        );
+    }
+}
+
+#[test]
+fn resolve_password_none_when_neither_is_set() {
+    for env in [None, Some(String::new())] {
+        for explicit in [None, Some("")] {
+            assert_eq!(
+                crate::pgwire_server::resolve_password(explicit, env.clone()),
+                None,
+                "explicit={explicit:?} env={env:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_password_error_names_the_env_var() {
+    if env_password_is_set() {
+        return;
+    }
+    let err = crate::start_pgwire_server_capi("127.0.0.1".to_string(), free_port(), Some(""), String::new())
+        .expect_err("must refuse without a password");
+    assert!(err.contains("TREX_PGWIRE_PASSWORD"), "got: {err}");
 }
 
 #[test]

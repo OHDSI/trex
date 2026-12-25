@@ -58,12 +58,18 @@ const pgmeta = await deriveSubkeyBase64(LABELS.pgmetaAes);
 // crypto.ts accepts 64 hex chars, so emit the full 32-byte HKDF output as hex.
 const devxTokenBytes = await deriveSubkey(LABELS.devxTokenAes);
 const devxTokenKey = Array.from(devxTokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+// pgwire server password (plugins/pgwire falls back to TREX_PGWIRE_PASSWORD when
+// its SWARM_CONFIG entry has no `password`). Hex, so it is safe unescaped in
+// postgres:// URLs and env files.
+const pgwireBytes = await deriveSubkey(LABELS.pgwirePassword);
+const pgwirePassword = Array.from(pgwireBytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
 const lines = [
   `PGRST_JWT_SECRET=${jwtKey}`,          // postgrest
   `PG_META_CRYPTO_KEY=${pgmeta}`,         // studio + pg-meta plugin
   `AUTH_JWT_SECRET=${jwtKey}`,            // studio (verifies trex-issued JWTs)
   `DEVX_ENCRYPTION_KEY=${devxTokenKey}`,  // devx integrations token crypto
+  `TREX_PGWIRE_PASSWORD=${pgwirePassword}`, // pgwire server (trex)
 ];
 
 const derivedPath = `${dir}/derived.env`;

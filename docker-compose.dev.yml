@@ -94,6 +94,7 @@ services:
       PLUGINS_PATH: /usr/src/plugins
       PLUGINS_DEV_PATH: /usr/src/plugins-dev
       SCHEMA_DIR: /usr/src/core/schema
+      # pgwire's password comes from TREX_PGWIRE_PASSWORD in ./secrets/derived.env.
       SWARM_CONFIG: >-
         {"cluster_id":"local","nodes":{"local":{"gossip_addr":"0.0.0.0:4200","extensions":[{"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server","event_worker_path":"/usr/src/core/event","tls_port":8000,"tls_cert_path":"/usr/src/server.crt","tls_key_path":"/usr/src/server.key"}},{"name":"pgwire","config":{"host":"0.0.0.0","port":5432}}]}}}
       SWARM_NODE: local

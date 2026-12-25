@@ -81,6 +81,20 @@ impl VScalar for PgwireVersionScalar {
     }
 }
 
+/// Start a server for `trex_pgwire_start`. A failed start is returned as Err so
+/// it surfaces as a SQL error: callers such as the swarm orchestrator decide
+/// success by whether the statement errored, so an "Error: ..." result row
+/// would be mistaken for a running server.
+fn start_server_for_sql(
+    host: String,
+    port: u16,
+    password: &str,
+    db_credentials: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    pgwire_server::start_pgwire_server_capi(host, port, Some(password), db_credentials)
+        .map_err(|e| e.into())
+}
+
 struct StartPgWireServerScalar;
 
 impl VScalar for StartPgWireServerScalar {
@@ -111,10 +125,7 @@ impl VScalar for StartPgWireServerScalar {
         let password = duckdb::types::DuckString::new(&mut { password_slice[0] }).as_str().to_string();
         let db_credentials = duckdb::types::DuckString::new(&mut { db_credentials_slice[0] }).as_str().to_string();
 
-        let response = match pgwire_server::start_pgwire_server_capi(host, port, Some(&password), db_credentials) {
-            Ok(msg) => msg,
-            Err(err) => format!("Error: {}", err),
-        };
+        let response = start_server_for_sql(host, port, &password, db_credentials)?;
 
         let flat_vector = output.flat_vector();
         flat_vector.insert(0, &response);
@@ -316,6 +327,38 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
 
     con.register_table_function::<PgWireServerStatusTable>("trex_pgwire_status")
         .expect("Failed to register trex_pgwire_status function");
-    
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A refused start must reach DuckDB as an Err (i.e. a SQL error) rather
+    /// than an "Error: ..." result row: the swarm orchestrator only treats a
+    /// failing statement as a failed start, so a result-string refusal made
+    /// the node report pgwire as started while nothing was listening.
+    #[test]
+    fn refused_start_is_an_error_not_a_result_string() {
+        if std::env::var(pgwire_server::PGWIRE_PASSWORD_ENV).map_or(false, |v| !v.is_empty()) {
+            return; // env fallback would supply a password
+        }
+        let err = start_server_for_sql("127.0.0.1".to_string(), free_port(), "", String::new())
+            .expect_err("start without a password must fail");
+        assert!(err.to_string().contains("without a password"), "got: {err}");
+    }
+
+    #[test]
+    fn successful_start_returns_status_message() {
+        let port = free_port();
+        let msg = start_server_for_sql("127.0.0.1".to_string(), port, "pw", String::new())
+            .expect("start with a password");
+        assert!(msg.starts_with("Started pgwire server"), "got: {msg}");
+        let _ = stop_pgwire_server("127.0.0.1", port);
+    }
 }
