@@ -607,6 +607,35 @@ Deno.test("code review for a claw task runs in that task's worktree and is shown
   });
 });
 
+Deno.test("a code review returns and stores its overall verdict, and marks findings outside the change", async () => {
+  await withWorkspace(async () => {
+    await makeTaskWorktree();
+    const db = makeFakeDb(OPENAI_ROW);
+    const reply = [
+      `<code-review-finding title="In the change" priority="P1" confidence="0.9" file="feature.ts" lines="1">a</code-review-finding>`,
+      `<code-review-finding title="Elsewhere" priority="P2" confidence="0.9" file="main.ts" lines="1">b</code-review-finding>`,
+      `<code-review-overall correctness="incorrect" confidence="0.75">One real bug.</code-review-overall>`,
+      REVIEW_COMPLETE_MARKER,
+    ].join("\n");
+    await withGit(taskGit("diff --git a/feature.ts b/feature.ts\n--- /dev/null\n+++ b/feature.ts\n@@ -0,0 +1 @@\n+export const feature = 1;"), async () => {
+      await withEve(turnEvents(reply), async () => {
+        const res = await handleSecurityRoutes(`/apps/${APP}/code/review`, "POST", taskReviewRequest(), USER, db.sql, CORS);
+        const frames = await sseFrames(res);
+        const done = frames.find((f) => f.type === "code_review_done");
+        const review = done?.review as { overall: unknown; findings: Array<{ title: string; level: string; inDiff?: boolean }> };
+        assertEquals(review.overall, { correctness: "incorrect", confidence: 0.75, explanation: "One real bug." });
+        assertEquals(review.findings.map((f) => [f.title, f.level, f.inDiff]), [
+          ["In the change", "high", true],
+          ["Elsewhere", "medium", false],
+        ]);
+        const insertIdx = db.calls.findIndex((q) => q.includes("INSERT INTO devx.agent_results"));
+        assertStringIncludes(db.calls[insertIdx], "overall");
+        assertEquals(JSON.parse(String(db.params[insertIdx][5])), review.overall);
+      });
+    });
+  });
+});
+
 Deno.test("a task review with nothing on its branch says 'no changes' and never starts a review", async () => {
   await withWorkspace(async () => {
     await makeTaskWorktree();

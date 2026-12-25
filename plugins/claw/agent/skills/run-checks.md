@@ -17,8 +17,11 @@ those prompts and leave no record.
 
 Reviews take minutes; run them one at a time, `postUpdate` which one is
 starting before each (naming what is left in the queue), and post each result
-with `postPlan` (title e.g. "Security review", the findings as `text`), noting
-the level counts. Post the result's `report` line as given: only
+with `postPlan` (title e.g. "Security review", the result's `report` as
+`text`). The `report` is already compact for the thread: a code review's
+verdict (patch is correct/incorrect, confidence, one-line why) first, then the
+findings above the confidence threshold, most severe first, with the rest only
+counted — post it as given rather than re-listing `findings`. Only
 `status: "complete"` with no findings is a clean review. `incomplete` (the
 review stopped before reporting — no reply, step limit, timeout) and
 `no_changes` (nothing on the task's worktree to review) are NEVER "0 findings".

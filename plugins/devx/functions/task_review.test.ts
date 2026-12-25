@@ -3,7 +3,9 @@ import {
   assessReviewCompletion,
   describeTargetForReview,
   hasNoChanges,
+  describeSharedChangeForReview,
   resolveReviewTarget,
+  resolveSharedChange,
   REVIEW_COMPLETE_MARKER,
   ROOT_SESSION_SQL,
 } from "./task_review.ts";
@@ -118,6 +120,84 @@ Deno.test("the review message carries the task's change and its base", async () 
   assertStringIncludes(msg, "+changed");
   assertStringIncludes(msg, "- src/new.ts");
   assertEquals(describeTargetForReview({ kind: "shared", path: "/x" }), "");
+});
+
+Deno.test("with no remote base, a task review diffs from the merge-base with the app workspace's HEAD, not just uncommitted edits", async () => {
+  const { sql } = sessionsSql({ "sess-root": null });
+  const diffed: Array<[string, string]> = [];
+  const t = await resolveReviewTarget(
+    { userId: USER, appId: APP, codeSessionId: "sess-root", sql },
+    gitDeps({
+      describeBase: () => Promise.resolve({ ref: "HEAD", commit: "fff0000", date: "2026-12-20T00:00:00Z", behind: null }),
+      appHead: (root: string) => Promise.resolve(root === getAppWorkspacePath(USER, APP) ? "aaa1111" : null),
+      mergeBase: (_p: string, a: string, b: string) => Promise.resolve(a === "HEAD" && b === "aaa1111" ? "bbb2222" : null),
+      worktreeHead: () => Promise.resolve("fff0000"),
+      diffFrom: (p: string, b: string) => (diffed.push([p, b]), Promise.resolve("+committed work")),
+      uncommittedDiff: () => Promise.reject(new Error("must not be used")),
+    }),
+  );
+  assertEquals(t.kind === "task" && t.diff, "+committed work");
+  assertEquals(diffed, [[getRunWorktreePath(USER, APP, "sess-root"), "bbb2222"]]);
+  assertEquals(t.kind === "task" && t.baseCommit, "bbb2222");
+  assertStringIncludes(describeTargetForReview(t), "bbb2222");
+});
+
+Deno.test("with no remote base and no usable merge-base, a task review falls back to uncommitted edits", async () => {
+  const { sql } = sessionsSql({ "sess-root": null });
+  const t = await resolveReviewTarget(
+    { userId: USER, appId: APP, codeSessionId: "sess-root", sql },
+    gitDeps({
+      describeBase: () => Promise.resolve({ ref: "HEAD", commit: "fff0000", date: "2026-12-20T00:00:00Z", behind: null }),
+      appHead: () => Promise.resolve("aaa1111"),
+      // the worktree is at the app's HEAD: the merge-base is its own HEAD
+      mergeBase: () => Promise.resolve("fff0000"),
+      worktreeHead: () => Promise.resolve("fff0000"),
+      uncommittedDiff: () => Promise.resolve("+uncommitted"),
+    }),
+  );
+  assertEquals(t.kind === "task" && t.diff, "+uncommitted");
+  assertEquals(t.kind === "task" && t.baseRef, "HEAD");
+});
+
+// The shared app workspace (the devx UI's review button, or a task with no
+// worktree) used to be reviewed as "this codebase", so every pre-existing
+// issue was fair game. It now reviews a change, as Codex does.
+Deno.test("the shared workspace reviews its uncommitted changes when there are any", async () => {
+  const c = await resolveSharedChange("/ws", {
+    uncommittedDiff: () => Promise.resolve("+wip"),
+    untracked: () => Promise.resolve(["n.ts"]),
+    parentOf: () => Promise.reject(new Error("must not be used")),
+  });
+  assertEquals(c, { kind: "uncommitted", diff: "+wip", untracked: ["n.ts"] });
+  const msg = describeSharedChangeForReview(c);
+  assertStringIncludes(msg, "uncommitted changes");
+  assertStringIncludes(msg, "+wip");
+  assertStringIncludes(msg, "- n.ts");
+});
+
+Deno.test("a clean shared workspace reviews its last commit", async () => {
+  const diffed: string[] = [];
+  const c = await resolveSharedChange("/ws", {
+    uncommittedDiff: () => Promise.resolve(""),
+    untracked: () => Promise.resolve([]),
+    parentOf: () => Promise.resolve("ccc3333"),
+    headOf: () => Promise.resolve("ddd4444"),
+    diffRange: (_p: string, from: string, to: string) => (diffed.push(`${from}..${to}`), Promise.resolve("+last")),
+  });
+  assertEquals(c, { kind: "last-commit", diff: "+last", untracked: [], commit: "ddd4444" });
+  assertEquals(diffed, ["ccc3333..ddd4444"]);
+  assertStringIncludes(describeSharedChangeForReview(c), "last commit (ddd4444)");
+});
+
+Deno.test("a shared workspace with no change to point at falls back to a whole-codebase review (null)", async () => {
+  const c = await resolveSharedChange("/ws", {
+    uncommittedDiff: () => Promise.resolve(""),
+    untracked: () => Promise.resolve([]),
+    parentOf: () => Promise.resolve(null), // a single root commit, or git failed
+    headOf: () => Promise.resolve("ddd4444"),
+  });
+  assertEquals(c, null);
+  assertEquals(describeSharedChangeForReview(null), "");
 });
 
 Deno.test("a review that ran out of steps is incomplete, not zero findings", () => {

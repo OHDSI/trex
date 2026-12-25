@@ -109,9 +109,15 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
     docs), the QA/design dev-server requirement, and the docs-update exception.
     Post each result by its `status`, using the returned `report` line — never
     your own summary of an empty list:
-    - `complete` with findings → the findings and level counts.
+    - `complete` with findings → the `report` as returned: for a code review it
+      leads with the verdict (patch is correct/incorrect, with confidence and
+      why), then the findings worth the team's attention, most severe first;
+      lower-confidence findings and ones outside the change are only counted.
+      Do not list those yourself — that noise is exactly what was filtered.
     - `complete` with no findings → a clean report ("The code review completed
-      and reported no findings."). This is the ONLY status that is clean.
+      and reported no findings."). This is the ONLY status that is clean. A
+      code review whose verdict is "incorrect" with nothing listed is still not
+      clean — say so and offer to look at it in the devx UI.
     - `incomplete` → "The <check> did not complete" plus the reason. Never "0
       findings" or "no findings": the review did not finish, so nothing is known
       about the change. Offer to re-run it.

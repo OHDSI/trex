@@ -3,7 +3,12 @@ import { getAppWorkspacePath } from "../tools/workspace.ts";
 import { createSseWriter } from "../sse.ts";
 import { duckdb, escapeSql } from "../duckdb.ts";
 import { SECURITY_REVIEW_SYSTEM_PROMPT, parseSecurityFindings } from "../security_review_prompt.ts";
-import { CODE_REVIEW_SYSTEM_PROMPT, parseCodeReviewFindings } from "../code_review_prompt.ts";
+import {
+  CODE_REVIEW_SYSTEM_PROMPT,
+  markDiffOverlap,
+  parseCodeReviewFindings,
+  parseCodeReviewOverall,
+} from "../code_review_prompt.ts";
 import { QA_REVIEW_SYSTEM_PROMPT, parseQaFindings } from "../qa_review_prompt.ts";
 import { DESIGN_REVIEW_SYSTEM_PROMPT, parseDesignFindings } from "../design_review_prompt.ts";
 import { DOCS_UPDATE_SYSTEM_PROMPT, parseDocsUpdateFindings } from "../docs_update_prompt.ts";
@@ -15,9 +20,11 @@ import { classifyCoderError } from "../error_codes.ts";
 import { bearerFromRequest, denialSummary, runOnEve } from "../lib/eve_run.ts";
 import {
   assessReviewCompletion,
+  describeSharedChangeForReview,
   describeTargetForReview,
   hasNoChanges,
   resolveReviewTarget,
+  resolveSharedChange,
   REVIEW_COMPLETION_INSTRUCTION,
 } from "../task_review.ts";
 import {
@@ -118,6 +125,11 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     systemPrompt: string;
     userMessage: string;
     parseFindings: (text: string) => { title: string; level: string; description: string }[];
+    /** The review's overall verdict (code review: Codex-style correct/incorrect). */
+    parseOverall?: (text: string) => Record<string, unknown> | null;
+    /** The change the review was given — findings located outside it are
+     * marked `inDiff: false` (pre-existing code, by the rubric). */
+    reviewedChange?: { diff: string | null; untracked: string[] };
     table: string;
     eventPrefix: string;
     allowedTools: readonly string[];
@@ -244,7 +256,13 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
           const prevList = prevFindings.map((f: any) =>
             `- [${f.level}] ${f.title}: ${f.description.substring(0, 200)}`
           ).join("\n");
-          previousContext = `\n\n---\n\nIMPORTANT: A previous review found these issues (from ${prevResult.rows[0].created_at}):\n\n${prevList}\n\nFor each previous finding, check if it is still present. If it is still present, include it again in your findings. If it has been fixed, do NOT include it. Do NOT drop previous findings just because you want to report new ones — if the issue still exists, it MUST appear in your output. New findings should also be reported.`;
+          // A change-scoped review (code review) must not re-report a previous
+          // finding that is outside the change now under review — the previous
+          // run may have reviewed a different change of the same app.
+          const scopeRule = opts.reviewedChange
+            ? ` Re-report a previous finding only if it still meets the review's criteria for THIS change (introduced by it, located in it); otherwise leave it out.`
+            : "";
+          previousContext = `\n\n---\n\nIMPORTANT: A previous review found these issues (from ${prevResult.rows[0].created_at}):\n\n${prevList}\n\nFor each previous finding, check if it is still present. If it is still present, include it again in your findings. If it has been fixed, do NOT include it. Do NOT drop previous findings just because you want to report new ones — if the issue still exists, it MUST appear in your output. New findings should also be reported.${scopeRule}`;
         }
       }
     } catch { /* ignore — first review */ }
@@ -313,10 +331,16 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
             bearerToken: bearerFromRequest(req),
           });
 
-          const findings = opts.parseFindings(result.content || "");
+          const parsed = opts.parseFindings(result.content || "");
+          const findings = opts.reviewedChange
+            ? markDiffOverlap(parsed, opts.reviewedChange.diff, opts.reviewedChange.untracked)
+            : parsed;
+          const overall = opts.parseOverall ? opts.parseOverall(result.content || "") : null;
           // An empty list from a run that never finished is NOT a clean
           // review: report it as an error and store nothing, so neither the
           // live caller nor a reload reads it as "no findings".
+          // (An overall verdict alone does not make a run complete: the
+          // completion marker still decides that.)
           const completion = assessReviewCompletion(result, findings.length);
           if (!completion.complete) {
             console.warn(`[devx] ${opts.table} review did not complete: ${completion.reason}`);
@@ -338,9 +362,16 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
           // Stored WITH the denials (V21): on the live wire alone, a reload
           // shows a clean-looking review that never had the tools it needed.
           const insertResult = await sql(
-            `INSERT INTO devx.agent_results (app_id, user_id, result_type, findings, denials)
-             VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
-            [opts.appId, userId, opts.table, JSON.stringify(findings), JSON.stringify(result.denials)],
+            `INSERT INTO devx.agent_results (app_id, user_id, result_type, findings, denials, overall)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at`,
+            [
+              opts.appId,
+              userId,
+              opts.table,
+              JSON.stringify(findings),
+              JSON.stringify(result.denials),
+              overall ? JSON.stringify(overall) : null,
+            ],
           );
 
           send({
@@ -350,6 +381,7 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
               findings,
               created_at: insertResult.rows[0].created_at,
               denials: result.denials,
+              ...(overall ? { overall } : {}),
             },
           });
         } catch (err) {
@@ -380,7 +412,7 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
   // Helper: get latest review by result type
   async function getLatestReview(appId: string, resultType: string) {
     const result = await sql(
-      `SELECT id, findings, denials, created_at FROM devx.agent_results WHERE app_id = $1 AND user_id = $2 AND result_type = $3 ORDER BY created_at DESC LIMIT 1`,
+      `SELECT id, findings, denials, overall, created_at FROM devx.agent_results WHERE app_id = $1 AND user_id = $2 AND result_type = $3 ORDER BY created_at DESC LIMIT 1`,
       [appId, userId, resultType],
     );
     return result.rows.length === 0 ? null : result.rows[0];
@@ -411,8 +443,17 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
   // coder session ({"codeSessionId": ...}); the review then targets that
   // task's worktree, derived server-side (task_review.ts), never a path the
   // caller supplies. Returns a Response to send instead when it must not run.
-  async function reviewTargetFor(appId: string): Promise<
-    { response: Response } | { workspacePath: string; taskWorktree?: string; context: string; header: Record<string, string> }
+  // With `sharedChange`, a shared-workspace target also names a change to
+  // review (task_review.ts's resolveSharedChange) instead of "the codebase";
+  // `change` is then whatever diff the review was given, for diff overlap.
+  async function reviewTargetFor(appId: string, opts: { sharedChange?: boolean } = {}): Promise<
+    { response: Response } | {
+      workspacePath: string;
+      taskWorktree?: string;
+      context: string;
+      header: Record<string, string>;
+      change?: { diff: string | null; untracked: string[] };
+    }
   > {
     let body: Record<string, unknown> = {};
     try {
@@ -426,6 +467,18 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     if (target.kind === "shared") {
       const header: Record<string, string> = { "X-Devx-Review-Target": "shared" };
       if (target.note) header["X-Devx-Review-Target-Note"] = target.note;
+      if (opts.sharedChange) {
+        const change = await resolveSharedChange(target.path).catch(() => null);
+        if (change) {
+          header["X-Devx-Review-Change"] = change.kind;
+          return {
+            workspacePath: target.path,
+            context: describeSharedChangeForReview(change),
+            header,
+            change: { diff: change.diff, untracked: change.untracked },
+          };
+        }
+      }
       return { workspacePath: target.path, context: "", header };
     }
     if (hasNoChanges(target)) {
@@ -443,6 +496,7 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       workspacePath: target.path,
       taskWorktree: target.path,
       context: describeTargetForReview(target),
+      change: { diff: target.diff, untracked: target.untracked },
       header: { "X-Devx-Review-Target": "task-worktree", ...(target.branch ? { "X-Devx-Review-Branch": target.branch } : {}) },
     };
   }
@@ -549,9 +603,14 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
     if (!await checkApp(appId)) {
       return Response.json({ error: "Not found" }, { status: 404, headers: corsHeaders });
     }
-    const t = await reviewTargetFor(appId);
+    const t = await reviewTargetFor(appId, { sharedChange: true });
     if ("response" in t) return t.response;
-    const base = await buildCodeReviewMessage(appId, "Perform a thorough code review of this codebase. Use your tools to explore files, search for patterns, and check git history for recent changes.", t.workspacePath);
+    // Codex-style: review a CHANGE. Only when no change could be named (a
+    // lone root commit, git failing) does it fall back to the codebase.
+    const prefix = t.change
+      ? "Review the change described under \"The change under review\" below. Report only issues that change introduced. Use your tools to read the changed files and the code they affect."
+      : "No specific change could be determined, so review this codebase. Use your tools to explore files, search for patterns, and check git history for recent changes; prefer issues in recently changed code.";
+    const base = await buildCodeReviewMessage(appId, prefix, t.workspacePath);
     const userMessage = base && `${base}${t.context}`;
     if (!userMessage) {
       return Response.json({ error: "No code files found to review" }, { status: 400, headers: corsHeaders });
@@ -561,6 +620,8 @@ export async function handleSecurityRoutes(path, method, req, userId, sql, corsH
       systemPrompt: CODE_REVIEW_SYSTEM_PROMPT,
       userMessage,
       parseFindings: parseCodeReviewFindings,
+      parseOverall: parseCodeReviewOverall,
+      reviewedChange: t.change,
       table: "code-review",
       eventPrefix: "code_review",
       allowedTools: CODE_REVIEW_TOOLS,

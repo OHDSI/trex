@@ -228,6 +228,14 @@ class GitOps {
     return await this.runGit(wsPath, `git diff ${base}`);
   }
 
+  // What commit `to` changed relative to commit `from` (committed content only).
+  async diffRange(wsPath: string, from: string, to: string): Promise<string> {
+    for (const c of [from, to]) {
+      if (!/^[0-9a-f]{4,64}$/.test(c)) throw new Error(`Invalid commit: "${c}"`);
+    }
+    return await this.runGit(wsPath, `git diff ${from} ${to}`);
+  }
+
   // Untracked, not-ignored files — new files a diff against a commit omits.
   async untrackedFiles(wsPath: string): Promise<string[]> {
     const out = await this.runGit(wsPath, `git ls-files --others --exclude-standard`);

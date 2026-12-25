@@ -18,7 +18,7 @@ import { parseBuildTags, stripBuildTags } from "./build_tag_parser.ts";
 import { executeBuildTags } from "./build_tag_executor.ts";
 import { devServerManager } from "./dev_server.ts";
 import { duckdb, openMemoryConnection, escapeSql } from "./duckdb.ts";
-import { parseCodeReviewFindings } from "./code_review_prompt.ts";
+import { parseCodeReviewFindings, parseCodeReviewOverall } from "./code_review_prompt.ts";
 import { parseSecurityFindings } from "./security_review_prompt.ts";
 import { parseQaFindings } from "./qa_review_prompt.ts";
 import { parseDesignFindings } from "./design_review_prompt.ts";
@@ -1259,8 +1259,10 @@ Deno.serve(async (req: Request) => {
               const skillName = run.skill_name || run.agent_name;
               let findings = null;
               let resultType = null;
+              let overall = null;
               if (skillName === "code-review" || skillName === "review") {
                 findings = parseCodeReviewFindings(fullContent);
+                overall = parseCodeReviewOverall(fullContent);
                 resultType = "code-review";
               } else if (skillName === "security-review" || skillName === "security") {
                 findings = parseSecurityFindings(fullContent);
@@ -1274,9 +1276,9 @@ Deno.serve(async (req: Request) => {
               }
               if (findings && findings.length > 0 && resultType && run.app_id) {
                 await sql(
-                  `INSERT INTO devx.agent_results (app_id, user_id, run_id, result_type, findings)
-                   VALUES ($1, $2, $3, $4, $5)`,
-                  [run.app_id, userId, runId, resultType, JSON.stringify(findings)],
+                  `INSERT INTO devx.agent_results (app_id, user_id, run_id, result_type, findings, overall)
+                   VALUES ($1, $2, $3, $4, $5, $6)`,
+                  [run.app_id, userId, runId, resultType, JSON.stringify(findings), overall ? JSON.stringify(overall) : null],
                 );
               }
             } catch { /* parsing failed, not critical */ }
