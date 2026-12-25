@@ -64,26 +64,45 @@ pub fn parse_service_json(json: &str) -> Option<ServiceInfo> {
     })
 }
 
+/// Read an optional numeric config field that is passed to an INTEGER (i32)
+/// SQL parameter, rejecting values that would not fit.
+fn int_param(config: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
+    let v = config[key].as_u64().unwrap_or(default);
+    if v > i32::MAX as u64 {
+        return Err(format!("'{key}' value {v} is too large (max {})", i32::MAX));
+    }
+    Ok(v)
+}
+
 /// Map extension name + JSON config to the SQL that starts it.
 /// Returns `Ok(None)` for unknown extensions.
+///
+/// Every function emitted here must be one its owning extension registers;
+/// `start_sql_emitted_functions_are_registered_by_owning_plugin` checks this
+/// against the plugin sources.
 pub fn get_start_service_sql(extension: &str, config_json: &str) -> Result<Option<String>, String> {
     let config: serde_json::Value = serde_json::from_str(config_json)
         .map_err(|e| format!("Invalid JSON config: {e}"))?;
 
     match extension {
+        // Registered by this (db) extension: trex_db_flight_start(VARCHAR, INTEGER),
+        // trex_db_flight_start_tls(VARCHAR, INTEGER, VARCHAR, VARCHAR, VARCHAR).
         "flight" => {
             let host = config["host"].as_str().unwrap_or("0.0.0.0").replace('\'', "''");
             let port = config["port"].as_u64().unwrap_or(8815);
+            if port > u16::MAX as u64 {
+                return Err(format!("flight port {port} out of range (0-65535)"));
+            }
             if config.get("cert_path").is_some() {
                 let cert = config["cert_path"].as_str().unwrap_or("").replace('\'', "''");
                 let key = config["key_path"].as_str().unwrap_or("").replace('\'', "''");
                 let ca = config["ca_cert_path"].as_str().unwrap_or("").replace('\'', "''");
                 Ok(Some(format!(
-                    "SELECT start_flight_server_tls('{host}', {port}, '{cert}', '{key}', '{ca}')"
+                    "SELECT trex_db_flight_start_tls('{host}', {port}, '{cert}', '{key}', '{ca}')"
                 )))
             } else {
                 Ok(Some(format!(
-                    "SELECT start_flight_server('{host}', {port})"
+                    "SELECT trex_db_flight_start('{host}', {port})"
                 )))
             }
         }
@@ -102,14 +121,17 @@ pub fn get_start_service_sql(extension: &str, config_json: &str) -> Result<Optio
                 "SELECT trex_start_server_with_config('{escaped}')"
             )))
         }
+        // plugins/chdb: trex_chdb_start() / trex_chdb_start(VARCHAR data_path).
         "chdb" => {
             if let Some(path) = config.get("data_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 let escaped_path = path.replace('\'', "''");
-                Ok(Some(format!("SELECT chdb_start_database('{escaped_path}')")))
+                Ok(Some(format!("SELECT trex_chdb_start('{escaped_path}')")))
             } else {
-                Ok(Some("SELECT chdb_start_database()".to_string()))
+                Ok(Some("SELECT trex_chdb_start()".to_string()))
             }
         }
+        // plugins/etl: trex_etl_start(VARCHAR name, VARCHAR conn, INTEGER batch_size,
+        // INTEGER batch_timeout_ms, INTEGER retry_delay_ms, INTEGER retry_max_attempts).
         "etl" => {
             let pipeline_name = config["pipeline_name"]
                 .as_str()
@@ -121,18 +143,20 @@ pub fn get_start_service_sql(extension: &str, config_json: &str) -> Result<Optio
             let escaped_name = pipeline_name.replace('\'', "''");
             let escaped_conn = connection_string.replace('\'', "''");
 
-            let batch_size = config["batch_size"].as_u64().unwrap_or(1000);
-            let batch_timeout_ms = config["batch_timeout_ms"].as_u64().unwrap_or(5000);
-            let retry_delay_ms = config["retry_delay_ms"].as_u64().unwrap_or(10000);
-            let retry_max_attempts = config["retry_max_attempts"].as_u64().unwrap_or(5);
+            let batch_size = int_param(&config, "batch_size", 1000)?;
+            let batch_timeout_ms = int_param(&config, "batch_timeout_ms", 5000)?;
+            let retry_delay_ms = int_param(&config, "retry_delay_ms", 10000)?;
+            let retry_max_attempts = int_param(&config, "retry_max_attempts", 5)?;
 
             Ok(Some(format!(
-                "SELECT etl_start('{}', '{}', {}, {}, {}, {})",
+                "SELECT trex_etl_start('{}', '{}', {}, {}, {}, {})",
                 escaped_name, escaped_conn,
                 batch_size, batch_timeout_ms, retry_delay_ms, retry_max_attempts
             )))
         }
         // Quack client-server protocol; jdbc:trexdb:// clients (e.g. WebAPI) connect here.
+        // quack_serve is a table function of DuckDB's quack extension bundled
+        // with the engine, not of a plugin in this repo.
         "quack" => {
             let token = config["token"]
                 .as_str()
@@ -158,24 +182,15 @@ pub fn get_start_service_sql(extension: &str, config_json: &str) -> Result<Optio
                 "SELECT * FROM quack_serve('quack:{host}:{port}', {opts})"
             )))
         }
-        "distributed-scheduler" => {
-            let host = config["host"].as_str().unwrap_or("0.0.0.0").replace('\'', "''");
-            let port = config["port"].as_u64().unwrap_or(50050);
-            Ok(Some(format!(
-                "SELECT swarm_start_distributed_scheduler('{host}', {port})"
-            )))
-        }
-        "distributed-executor" => {
-            let host = config["host"].as_str().unwrap_or("0.0.0.0").replace('\'', "''");
-            let port = config["port"].as_u64().unwrap_or(50051);
-            let scheduler = config["scheduler_url"]
-                .as_str()
-                .unwrap_or("http://localhost:50050")
-                .replace('\'', "''");
-            Ok(Some(format!(
-                "SELECT swarm_start_distributed_executor('{host}', {port}, '{scheduler}')"
-            )))
-        }
+        // No extension registers a SQL function that starts these: the
+        // scheduler runs on nodes with the "scheduler" role (or after
+        // trex_db_set_distributed(true)); executors serve remote work through
+        // the flight service. Refuse instead of emitting SQL that can't bind.
+        "distributed-scheduler" | "distributed-executor" => Err(format!(
+            "'{extension}' has no start function; give the node the '{}' role in the \
+             cluster config (and configure the flight service) instead",
+            extension.trim_start_matches("distributed-")
+        )),
         _ => Ok(None),
     }
 }
@@ -347,7 +362,7 @@ impl VScalar for SwarmStartServiceScalar {
             Ok(Some(sql)) => sql,
             Ok(None) => {
                 let msg = format!(
-                    "Unknown service extension '{}'. Known: flight, pgwire, trexas, chdb, etl",
+                    "Unknown service extension '{}'. Known: flight, pgwire, trexas, chdb, etl, quack",
                     extension
                 );
                 let flat = output.flat_vector();
@@ -966,7 +981,7 @@ mod tests {
     #[test]
     fn start_sql_flight_defaults() {
         let sql = get_start_service_sql("flight", "{}").unwrap().expect("some sql");
-        assert!(sql.contains("start_flight_server("), "got: {sql}");
+        assert!(sql.contains("trex_db_flight_start("), "got: {sql}");
         assert!(sql.contains("0.0.0.0"));
         assert!(sql.contains("8815"));
     }
@@ -975,7 +990,7 @@ mod tests {
     fn start_sql_flight_tls_when_cert_path_present() {
         let cfg = r#"{"host":"h","port":1,"cert_path":"/c","key_path":"/k","ca_cert_path":"/ca"}"#;
         let sql = get_start_service_sql("flight", cfg).unwrap().expect("some sql");
-        assert!(sql.contains("start_flight_server_tls("));
+        assert!(sql.contains("trex_db_flight_start_tls("));
         assert!(sql.contains("/c"));
         assert!(sql.contains("/k"));
         assert!(sql.contains("/ca"));
@@ -1045,21 +1060,21 @@ mod tests {
     fn start_sql_chdb_with_path() {
         let cfg = r#"{"data_path":"/var/chdb"}"#;
         let sql = get_start_service_sql("chdb", cfg).unwrap().expect("some sql");
-        assert!(sql.contains("chdb_start_database("));
+        assert!(sql.contains("trex_chdb_start("));
         assert!(sql.contains("/var/chdb"));
     }
 
     #[test]
     fn start_sql_chdb_without_path_uses_default() {
         let sql = get_start_service_sql("chdb", "{}").unwrap().expect("some sql");
-        assert_eq!(sql, "SELECT chdb_start_database()");
+        assert_eq!(sql, "SELECT trex_chdb_start()");
     }
 
     #[test]
     fn start_sql_chdb_empty_path_uses_default() {
         // empty path string should be filtered out and use default form.
         let sql = get_start_service_sql("chdb", r#"{"data_path":""}"#).unwrap().expect("some sql");
-        assert_eq!(sql, "SELECT chdb_start_database()");
+        assert_eq!(sql, "SELECT trex_chdb_start()");
     }
 
     #[test]
@@ -1086,7 +1101,7 @@ mod tests {
     fn start_sql_etl_with_required_fields_and_defaults() {
         let cfg = r#"{"pipeline_name":"p1","connection_string":"conn"}"#;
         let sql = get_start_service_sql("etl", cfg).unwrap().expect("some sql");
-        assert!(sql.contains("etl_start("));
+        assert!(sql.contains("trex_etl_start("));
         assert!(sql.contains("'p1'"));
         assert!(sql.contains("'conn'"));
         // defaults: batch_size=1000, batch_timeout_ms=5000, retry_delay_ms=10000, retry_max_attempts=5
@@ -1121,37 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn start_sql_distributed_scheduler_defaults() {
-        let sql = get_start_service_sql("distributed-scheduler", "{}")
-            .unwrap()
-            .expect("some sql");
-        assert!(sql.contains("swarm_start_distributed_scheduler("));
-        assert!(sql.contains("0.0.0.0"));
-        assert!(sql.contains("50050"));
-    }
-
-    #[test]
-    fn start_sql_distributed_executor_defaults() {
-        let sql = get_start_service_sql("distributed-executor", "{}")
-            .unwrap()
-            .expect("some sql");
-        assert!(sql.contains("swarm_start_distributed_executor("));
-        assert!(sql.contains("50051"));
-        assert!(sql.contains("http://localhost:50050"));
-    }
-
-    #[test]
-    fn start_sql_distributed_executor_custom_scheduler_url() {
-        let cfg = r#"{"host":"1.2.3.4","port":50061,"scheduler_url":"http://other:50050"}"#;
-        let sql = get_start_service_sql("distributed-executor", cfg)
-            .unwrap()
-            .expect("some sql");
-        assert!(sql.contains("1.2.3.4"));
-        assert!(sql.contains("50061"));
-        assert!(sql.contains("http://other:50050"));
-    }
-
-    #[test]
     fn start_sql_table_driven_all_known_extensions() {
         // Each known extension must return Some(sql) with a non-empty SELECT.
         let known = [
@@ -1160,8 +1144,6 @@ mod tests {
             ("trexas", "{}"),
             ("chdb", "{}"),
             ("etl", r#"{"pipeline_name":"p","connection_string":"c"}"#),
-            ("distributed-scheduler", "{}"),
-            ("distributed-executor", "{}"),
             ("quack", r#"{"token":"abcd"}"#),
         ];
         for (ext, cfg) in known {
@@ -1259,7 +1241,7 @@ mod tests {
         // cert_path is *present* (even if empty), so the TLS branch is taken.
         let cfg = r#"{"cert_path":""}"#;
         let sql = get_start_service_sql("flight", cfg).unwrap().expect("some sql");
-        assert!(sql.contains("start_flight_server_tls("));
+        assert!(sql.contains("trex_db_flight_start_tls("));
     }
 
     #[test]
@@ -1268,7 +1250,7 @@ mod tests {
         let sql = get_start_service_sql("flight", cfg).unwrap().expect("some sql");
         assert!(sql.contains("192.168.1.1"));
         assert!(sql.contains("9000"));
-        assert!(!sql.contains("start_flight_server_tls"));
+        assert!(!sql.contains("trex_db_flight_start_tls"));
     }
 
     #[test]
@@ -1289,28 +1271,6 @@ mod tests {
     fn start_sql_trexas_with_empty_config() {
         let sql = get_start_service_sql("trexas", "{}").unwrap().expect("some sql");
         assert!(sql.contains("trex_start_server_with_config("));
-    }
-
-    #[test]
-    fn start_sql_distributed_executor_partial_overrides() {
-        // Override only host, keep default port and default scheduler_url.
-        let cfg = r#"{"host":"10.0.0.5"}"#;
-        let sql = get_start_service_sql("distributed-executor", cfg)
-            .unwrap()
-            .expect("some sql");
-        assert!(sql.contains("10.0.0.5"));
-        assert!(sql.contains("50051"));
-        assert!(sql.contains("http://localhost:50050"));
-    }
-
-    #[test]
-    fn start_sql_distributed_scheduler_with_overrides() {
-        let cfg = r#"{"host":"1.2.3.4","port":60060}"#;
-        let sql = get_start_service_sql("distributed-scheduler", cfg)
-            .unwrap()
-            .expect("some sql");
-        assert!(sql.contains("1.2.3.4"));
-        assert!(sql.contains("60060"));
     }
 
     #[test]
@@ -1418,5 +1378,194 @@ mod tests {
         assert_eq!(c.status, info.status);
         assert_eq!(c.uptime_seconds, info.uptime_seconds);
         assert_eq!(c.config, info.config);
+    }
+
+    // ---------- start functions must match what extensions register ----------
+
+    #[test]
+    fn start_sql_distributed_roles_return_clear_error() {
+        // No extension registers a SQL start function for the distributed
+        // scheduler/executor (they are driven by node roles), so the generator
+        // must refuse rather than emit SQL that can never bind.
+        for ext in ["distributed-scheduler", "distributed-executor"] {
+            let err = get_start_service_sql(ext, "{}").unwrap_err();
+            assert!(err.contains("role"), "{ext}: {err}");
+            assert!(err.contains(ext), "{ext}: {err}");
+        }
+    }
+
+    #[test]
+    fn start_sql_flight_rejects_out_of_range_port() {
+        // trex_db_flight_start takes an INTEGER port; anything above u16 can
+        // never bind and larger literals would not even match the signature.
+        let err = get_start_service_sql("flight", r#"{"port":70000}"#).unwrap_err();
+        assert!(err.contains("port"), "got: {err}");
+    }
+
+    #[test]
+    fn start_sql_etl_rejects_values_that_overflow_integer() {
+        // trex_etl_start's numeric parameters are INTEGER (i32).
+        let cfg = r#"{"pipeline_name":"p","connection_string":"c","batch_size":3000000000}"#;
+        let err = get_start_service_sql("etl", cfg).unwrap_err();
+        assert!(err.contains("batch_size"), "got: {err}");
+    }
+
+    #[test]
+    fn start_sql_exact_calls_match_registered_signatures() {
+        // Argument order/types follow the registered signatures:
+        //   trex_db_flight_start(VARCHAR host, INTEGER port)
+        //   trex_db_flight_start_tls(VARCHAR, INTEGER, VARCHAR cert, VARCHAR key, VARCHAR ca)
+        //   trex_chdb_start() / trex_chdb_start(VARCHAR path)
+        //   trex_etl_start(VARCHAR name, VARCHAR conn, INTEGER x4)
+        let s = |e: &str, c: &str| get_start_service_sql(e, c).unwrap().unwrap();
+        assert_eq!(s("flight", "{}"), "SELECT trex_db_flight_start('0.0.0.0', 8815)");
+        assert_eq!(
+            s("flight", r#"{"host":"h","port":1,"cert_path":"/c","key_path":"/k","ca_cert_path":"/ca"}"#),
+            "SELECT trex_db_flight_start_tls('h', 1, '/c', '/k', '/ca')"
+        );
+        assert_eq!(s("chdb", "{}"), "SELECT trex_chdb_start()");
+        assert_eq!(s("chdb", r#"{"data_path":"/d"}"#), "SELECT trex_chdb_start('/d')");
+        assert_eq!(
+            s("etl", r#"{"pipeline_name":"p","connection_string":"c"}"#),
+            "SELECT trex_etl_start('p', 'c', 1000, 5000, 10000, 5)"
+        );
+    }
+
+    /// Function names called by the SQL text, i.e. identifiers directly
+    /// followed by `(`. Inputs are generator output for configs without
+    /// parentheses in their string values.
+    fn called_functions(sql: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut ident = String::new();
+        let mut in_str = false;
+        for c in sql.chars() {
+            if c == '\'' {
+                in_str = !in_str;
+                ident.clear();
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if c.is_ascii_alphanumeric() || c == '_' {
+                ident.push(c);
+            } else {
+                if c == '(' && !ident.is_empty() {
+                    names.push(ident.clone());
+                }
+                ident.clear();
+            }
+        }
+        names
+    }
+
+    /// True if any `.rs` file under `dir` registers `name` via
+    /// `register_scalar_function` / `register_table_function` (also matches the
+    /// `_with_state` variants and calls split across lines).
+    fn registers_function(dir: &std::path::Path, name: &str) -> bool {
+        let needle = format!("\"{name}\"");
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&path) else { continue };
+                for (idx, _) in src.match_indices(&needle) {
+                    let start = src[..idx]
+                        .char_indices()
+                        .rev()
+                        .nth(200)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let window = &src[start..idx];
+                    // Only the call this literal belongs to: the text after the
+                    // last statement boundary must be a register_* call.
+                    let call = window.rsplit(';').next().unwrap_or(window);
+                    if call.contains("register_scalar_function")
+                        || call.contains("register_table_function")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Guard against the start SQL drifting from what extensions register.
+    ///
+    /// Unit tests can't load the other extensions (each is a separate cdylib
+    /// needing a matching DuckDB), so this greps their sources instead: every
+    /// function name the generator emits, for configs covering every branch,
+    /// must appear as a `register_*_function(…, "name")` literal in the plugin
+    /// that owns the service. The test also parses the generator's own match
+    /// arms so a new service branch can't be added without a row here.
+    /// Argument order/types are pinned separately by
+    /// `start_sql_exact_calls_match_registered_signatures`.
+    #[test]
+    fn start_sql_emitted_functions_are_registered_by_owning_plugin() {
+        // (service, owning plugin dir under plugins/ or None if external, configs)
+        let cases: &[(&str, Option<&str>, &[&str])] = &[
+            ("flight", Some("db"), &["{}", r#"{"cert_path":"/c","key_path":"/k","ca_cert_path":"/a"}"#]),
+            ("pgwire", Some("pgwire"), &["{}"]),
+            ("trexas", Some("runtime"), &["{}"]),
+            ("chdb", Some("chdb"), &["{}", r#"{"data_path":"/d"}"#]),
+            ("etl", Some("etl"), &[r#"{"pipeline_name":"p","connection_string":"c"}"#]),
+            // quack_serve comes from DuckDB's own quack extension bundled with
+            // the engine (src/engine.rs), not from a plugin in this repo.
+            ("quack", None, &[r#"{"token":"abcd"}"#]),
+            // No SQL start function exists; generator returns an error.
+            ("distributed-scheduler", None, &[]),
+            ("distributed-executor", None, &[]),
+        ];
+
+        // Every match arm in get_start_service_sql must have a row above.
+        let src = include_str!("service_functions.rs");
+        let body_start = src.find("pub fn get_start_service_sql").unwrap();
+        let body_end = body_start + src[body_start..].find("\n}\n").unwrap();
+        let arms: Vec<&str> = src[body_start..body_end]
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"'))
+            .filter_map(|l| l.split_once(" =>").map(|(pat, _)| pat))
+            .flat_map(|pat| pat.split('|').map(|p| p.trim().trim_matches('"')))
+            .collect();
+        assert!(!arms.is_empty(), "failed to parse match arms");
+        for arm in &arms {
+            assert!(
+                cases.iter().any(|(svc, _, _)| svc == arm),
+                "get_start_service_sql handles '{arm}' but this test has no row for it"
+            );
+        }
+
+        let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (svc, owner, configs) in cases {
+            for cfg in *configs {
+                let sql = get_start_service_sql(svc, cfg)
+                    .unwrap_or_else(|e| panic!("{svc} {cfg}: {e}"))
+                    .unwrap_or_else(|| panic!("{svc}: no sql"));
+                let names = called_functions(&sql);
+                assert!(!names.is_empty(), "{svc}: no function call in {sql}");
+                let Some(owner) = owner else {
+                    assert_eq!(names, vec!["quack_serve".to_string()], "{svc}: {sql}");
+                    continue;
+                };
+                let dir = plugins.join(owner).join("src");
+                assert!(dir.is_dir(), "missing plugin sources: {}", dir.display());
+                for name in names {
+                    assert!(
+                        registers_function(&dir, &name),
+                        "{svc}: emits `{name}` but plugins/{owner}/src registers no such function (sql: {sql})"
+                    );
+                }
+            }
+        }
     }
 }
