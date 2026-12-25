@@ -81,9 +81,10 @@ const PASSTHROUGH_ENV = [
   // derivation. Pass it through instead.
   "DEVX_ENCRYPTION_KEY",
   // Whether tool images (screenshots, Read on an image) go to the model:
-  // on/off/auto, and a model-id regex opting more models in
-  // (agents/service/tool-media.ts). A per-agent `env` entry can set them too.
-  "AGENTS_IMAGE_INPUT", "AGENTS_IMAGE_INPUT_MODELS",
+  // on/off/auto, a model-id regex opting more models in, and how many of the
+  // turn's newest images one request carries (agents/service/tool-media.ts).
+  // A per-agent `env` entry can set them too.
+  "AGENTS_IMAGE_INPUT", "AGENTS_IMAGE_INPUT_MODELS", "AGENTS_IMAGE_MAX_PER_REQUEST",
 ];
 
 // Resolve the on-disk agents runtime dir (core/server/agents). import.meta.url

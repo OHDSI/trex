@@ -6,7 +6,7 @@ import { loadAgent } from "../loader.ts";
 import type { LoadedAgent } from "../loader.ts";
 import { createStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
-import type { HookCtx } from "../eve-shim/types.ts";
+import type { HookCtx, ToolDef } from "../eve-shim/types.ts";
 import { createSpawnCapabilities, type SpawnCapabilities } from "./spawn.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
 import { assembleHistory, ensureToolResultsPresent, SYNTHETIC_RESULT_TEXT, type TurnRow } from "./context/history.ts";
@@ -2081,4 +2081,63 @@ Deno.test("turn.completed usage leaves cache/reasoning fields unset when the pro
   assertEquals(done.data.usage?.outputTokens, 1);
   assertEquals(done.data.usage?.cacheReadInputTokens, undefined);
   assertEquals(done.data.usage?.reasoningTokens, undefined);
+});
+
+// --- per-request image cap -----------------------------------------------------
+// Every step re-sends the turn's tool images; providers cap them per request
+// (Bedrock 20, Anthropic 100). Only the newest AGENTS_IMAGE_MAX_PER_REQUEST
+// (default 4) stay as images; older results go as their text note.
+
+const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+async function lookingAgent(): Promise<LoadedAgent> {
+  const base = await loadAgent(TOY);
+  return {
+    ...base,
+    tools: {
+      ...base.tools,
+      look: {
+        description: "look",
+        inputSchema: { type: "object", properties: {} },
+        execute: () =>
+          Promise.resolve({ type: "tool-media", text: "a screenshot", media: [{ type: "image", data: PNG_1X1, mediaType: "image/png", label: "s.png" }] }),
+      } as unknown as ToolDef,
+    },
+  };
+}
+// deno-lint-ignore no-explicit-any
+const promptImages = (prompt: any[]) => JSON.stringify(prompt).split('"image-data"').length - 1;
+
+Deno.test("image cap: a long screenshot loop sends only the newest 4 images per request; cache markers stay last", async () => {
+  const agent = await lookingAgent();
+  const { store } = memoryStoreCalls();
+  const steps = Array.from({ length: 6 }, (_, i) => toolCallChunks("look", {}, `c-${i}`));
+  const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...steps, textChunks("done"));
+  const out = await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history: [], message: "look a lot", store, emit: () => {}, model });
+  assertEquals(out.text, "done");
+  assertEquals(calls.length, 7);
+  assertEquals(calls.map((c) => promptImages(c.prompt)), [0, 1, 2, 3, 4, 4, 4]);
+  const last = calls[6].prompt;
+  // The oldest results now carry their note, saying the image is not shown.
+  // deno-lint-ignore no-explicit-any
+  const first = last.find((m: any) => m.role === "tool" && m.content[0].toolCallId === "c-0").content[0].output;
+  assertEquals(first.type, "text");
+  assert(first.value.includes("Image not shown"), first.value);
+  assertEquals(last.at(-1).providerOptions?.anthropic?.cacheControl, { type: "ephemeral" });
+  assert(totalMarkers(calls[6]) <= 4);
+});
+
+Deno.test("image cap: AGENTS_IMAGE_MAX_PER_REQUEST overrides the default", async () => {
+  const saved = Deno.env.get("AGENTS_IMAGE_MAX_PER_REQUEST");
+  Deno.env.set("AGENTS_IMAGE_MAX_PER_REQUEST", "2");
+  try {
+    const agent = await lookingAgent();
+    const { store } = memoryStoreCalls();
+    const steps = Array.from({ length: 4 }, (_, i) => toolCallChunks("look", {}, `c-${i}`));
+    const { model, calls } = capturingModelAs(ANTHROPIC_ID, ...steps, textChunks("done"));
+    await runTurn({ agent, sessionId: "s-1", turnId: "t-1", history: [], message: "look", store, emit: () => {}, model });
+    assertEquals(calls.map((c) => promptImages(c.prompt)), [0, 1, 2, 2, 2]);
+  } finally {
+    if (saved === undefined) Deno.env.delete("AGENTS_IMAGE_MAX_PER_REQUEST");
+    else Deno.env.set("AGENTS_IMAGE_MAX_PER_REQUEST", saved);
+  }
 });

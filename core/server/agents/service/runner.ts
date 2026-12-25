@@ -16,6 +16,7 @@ import {
 import { estimatePrefixTokens, resolveContextWindow } from "./context/budget.ts";
 import type { ModelMessage } from "./context/history.ts";
 import { makeMidTurnCompactor } from "./context/midturn.ts";
+import { limitRequestImages, maxImagesPerRequest } from "./tool-media.ts";
 import type { HookCtx, ToolDef } from "../eve-shim/types.ts";
 import type { LoadedAgent } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
@@ -311,6 +312,11 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
     // Malformed static model string: keep the resolved model's own id (or ""
     // -> the conservative fallback window), as handler.ts does pre-turn.
   }
+  // Per-request image cap (tool-media.ts limitRequestImages): applied inside
+  // compaction, so its estimate counts only the images actually sent, and
+  // once more on the final list below (steering/follow-ups may follow it).
+  const maxImages = maxImagesPerRequest();
+  const limitImages = (msgs: any[]) => limitRequestImages(msgs, maxImages);
   const compactor = makeMidTurnCompactor({
     config: contextConfig,
     window: resolveContextWindow(modelId, contextConfig.contextWindow),
@@ -341,6 +347,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
     emit,
     onCompact: agent.config.onCompact,
     hookCtx: opts.hookCtx,
+    shapeMessages: limitImages,
   });
   // A child's follow-ups go on top of compaction: they are meant for this step
   // only (makePrepareStep) and must not be summarized away. Steered messages
@@ -372,7 +379,11 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // a retried attempt (a fresh streamText, see startStream) starts clean.
   let previousLength: number | undefined;
   const prepareStep = async (args: { messages: any[]; steps?: any[]; stepNumber?: number }) => {
-    const r = await prepareMessages(args);
+    const prepared = await prepareMessages(args);
+    // The image cap goes on after compaction/steering/follow-ups and before
+    // the cache markers, which stay LAST.
+    const limited = limitImages(prepared.messages ?? args.messages);
+    const r = limited === args.messages ? prepared : { ...prepared, messages: limited };
     const sent = r.messages ?? args.messages;
     const boundary = args.stepNumber === 0 ? undefined : previousLength;
     previousLength = sent.length;

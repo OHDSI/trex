@@ -167,7 +167,8 @@ export async function materializeAttachments(
       // Prefix with an index to keep same-named files from clobbering.
       const rel = `attachments/${saved.length}-${safe}`;
       await Deno.writeFile(`${workspacePath}/${rel}`, bytes);
-      saved.push({ path: rel, contentType: a.contentType });
+      // Who posted it (claw relays the Discord username) — optional.
+      saved.push({ path: rel, contentType: a.contentType, ...(a.author ? { author: a.author } : {}) });
     } catch (err) {
       console.warn(`[attachments] attachment '${safe}' skipped:`, err?.message || err);
     }
@@ -175,13 +176,33 @@ export async function materializeAttachments(
   return saved;
 }
 
+const AUTHOR_MAX_CHARS = 64;
+
+// The poster's name is remote input headed for a prompt: one line, no markup
+// that could close the block, bounded. "" when nothing usable is left.
+function safeAuthor(author) {
+  if (typeof author !== "string") return "";
+  return author
+    .replace(/[\u0000-\u001f\u007f<>`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, AUTHOR_MAX_CHARS)
+    .trim();
+}
+
 // The prompt half of the same feature. It lived inline in the sidecar
 // engine; both engines need identical wording, so it moves here rather than
-// being retyped — only paths ever enter a prompt, never file content.
+// being retyped — only paths ever enter a prompt, never file content. In a
+// channel task several people post files into one thread, so each entry
+// names its poster when claw relayed one ("posted by alice").
 export function renderAttachmentBlock(saved) {
   if (!saved?.length) return "";
   const listing = saved
-    .map((s) => `- ${s.path}${s.contentType ? ` (${s.contentType})` : ""}`)
+    .map((s) => {
+      const author = safeAuthor(s.author);
+      const meta = [s.contentType, author ? `posted by ${author}` : ""].filter(Boolean).join(", ");
+      return `- ${s.path}${meta ? ` (${meta})` : ""}`;
+    })
     .join("\n");
   const firstImage = saved.find((s) => /^image\//i.test(s.contentType ?? "") || /\.(png|jpe?g|gif|webp)$/i.test(s.path));
   const imageHint = firstImage

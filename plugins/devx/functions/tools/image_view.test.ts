@@ -85,3 +85,66 @@ Deno.test("imageForModel: bytes that are not a supported image are rejected", ()
   const r = imageForModel(new TextEncoder().encode("not an image"), "fake.png");
   assert(!r.ok);
 });
+
+// --- truncated files ---------------------------------------------------------
+// The header alone can be valid while the file stops early (an interrupted
+// download or copy). A provider rejects such an image and fails the request,
+// so it is refused here with a message instead.
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+const IEND = new Uint8Array([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+// SOI, APP0, SOF0, SOS + a little entropy data, EOI.
+function jpegFile(width: number, height: number, withEoi = true): Uint8Array {
+  const body = concat(jpegHeader(width, height), new Uint8Array([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34, 0xff, 0x00, 0x56]));
+  return withEoi ? concat(body, new Uint8Array([0xff, 0xd9])) : body;
+}
+function webpFile(width: number, height: number, declaredExtra = 0): Uint8Array {
+  const b = webpVp8xHeader(width, height);
+  new DataView(b.buffer).setUint32(4, b.length - 8 + declaredExtra, true);
+  return b;
+}
+
+Deno.test("imageForModel: a truncated PNG (valid IHDR, no IEND) is refused", () => {
+  const truncated = PNG_1X1.slice(0, 40);
+  assert(sniffImage(truncated), "the header alone still sniffs");
+  const r = imageForModel(truncated, "cut.png");
+  assert(!r.ok);
+  if (r.ok) return;
+  assertStringIncludes(r.message, "cut.png");
+  assertStringIncludes(r.message, "truncated");
+  assert(imageForModel(concat(pngHeader(10, 10), IEND), "whole.png").ok);
+});
+
+Deno.test("imageForModel: a JPEG without its EOI marker is refused; with it, accepted", () => {
+  const r = imageForModel(jpegFile(100, 80, false), "cut.jpg");
+  assert(!r.ok);
+  if (!r.ok) assertStringIncludes(r.message, "truncated");
+  assert(imageForModel(jpegFile(100, 80), "ok.jpg").ok);
+  // Trailing zero padding after EOI is fine.
+  assert(imageForModel(concat(jpegFile(100, 80), new Uint8Array(16)), "padded.jpg").ok);
+});
+
+Deno.test("imageForModel: a GIF must end with its 0x3B trailer", () => {
+  const head = concat(gifHeader(10, 10), new Uint8Array([0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]));
+  assert(!imageForModel(concat(head, new Uint8Array([0x00, 0x2c])), "cut.gif").ok);
+  assert(imageForModel(concat(head, new Uint8Array([0x00, 0x3b])), "ok.gif").ok);
+});
+
+Deno.test("imageForModel: a WebP shorter than its RIFF size is refused", () => {
+  assert(!imageForModel(webpFile(10, 10, 100), "cut.webp").ok);
+  assert(imageForModel(webpFile(10, 10), "ok.webp").ok);
+});
+
+Deno.test("MAX_IMAGE_DIMENSION is 2000px per side (Anthropic's many-images limit)", () => {
+  assertEquals(MAX_IMAGE_DIMENSION, 2000);
+  assert(!imageForModel(concat(pngHeader(2001, 100), IEND), "wide.png").ok);
+  assert(imageForModel(concat(pngHeader(2000, 2000), IEND), "max.png").ok);
+});

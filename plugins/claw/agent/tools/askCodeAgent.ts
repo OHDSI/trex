@@ -65,8 +65,10 @@ interface Input {
   app?: string;
   // Files the team attached in the channel (from an <attachments> block),
   // relayed VERBATIM — claw never downloads, describes, or embeds them. The
-  // devx side materializes them into the coder's workspace.
-  attachments?: Array<{ name: string; url: string; contentType?: string }>;
+  // devx side materializes them into the coder's workspace. `author` is the
+  // Discord username of whoever posted the file (the block carries it), so
+  // the coder can tell whose screenshot/mockup it is.
+  attachments?: Array<{ name: string; url: string; contentType?: string; author?: string }>;
 }
 
 // Discord sessions carry no trex user; CLAW_CODE_USER_ID pins the Code
@@ -401,13 +403,14 @@ export default defineTool({
       attachments: {
         type: "array",
         description:
-          "Files the team attached in the channel, copied VERBATIM from the message's <attachments> block (name/url/contentType) — or from an [attachment: {...}] entry in the thread/channel history block when the file was posted in an earlier message. They are materialized into the coder's workspace automatically — do not download, describe, or paste them anywhere yourself. Never claim a file is available to the coder before relaying it here.",
+          "Files the team attached in the channel, copied VERBATIM from the message's <attachments> block (name/url/contentType/author) — or from an [attachment: {...}] entry in the thread/channel history block when the file was posted in an earlier message. They are materialized into the coder's workspace automatically — do not download, describe, or paste them anywhere yourself. Never claim a file is available to the coder before relaying it here.",
         items: {
           type: "object",
           properties: {
             name: { type: "string", description: "Filename as attached, e.g. screen.png." },
             url: { type: "string", description: "The attachment url from the <attachments> block, unchanged." },
             contentType: { type: "string", description: "MIME type when present, e.g. image/png." },
+            author: { type: "string", description: "Who posted the file (the entry's author), unchanged, when present." },
           },
           required: ["name", "url"],
         },

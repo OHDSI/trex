@@ -192,6 +192,11 @@ export function makeMidTurnCompactor(deps: {
   emit?: (e: AgentEvent) => void;
   onCompact?: AgentConfig["onCompact"];
   hookCtx?: HookCtx;
+  // Applied to the effective list before anything is estimated or kept, so
+  // the size this sees is the size the model gets: runner.ts passes the
+  // per-request image cap (tool-media.ts limitRequestImages), without which
+  // every image of the turn would count although only the newest are sent.
+  shapeMessages?: (messages: any[]) => any[];
 }) {
   let state: {
     prefix: any[];
@@ -210,8 +215,9 @@ export function makeMidTurnCompactor(deps: {
 
   const prepare = async (args: { messages: any[]; steps?: any[] }): Promise<any[] | undefined> => {
     const raw = args.messages;
-    const effective = state ? [...state.prefix, ...raw.slice(state.coveredLen)] : raw;
-    const unchanged = state ? effective : undefined;
+    const joined = state ? [...state.prefix, ...raw.slice(state.coveredLen)] : raw;
+    const effective = deps.shapeMessages ? deps.shapeMessages(joined) : joined;
+    const unchanged = state || effective !== raw ? effective : undefined;
     const sinceLast = lastRawLen === undefined ? undefined : raw.slice(lastRawLen);
     lastRawLen = raw.length;
     if (disabled) return unchanged;

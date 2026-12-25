@@ -60,8 +60,10 @@ export interface DevxMetadata {
   // same defensive shape filter + cap-of-10 the legacy path applies at
   // functions/index.ts:405-408 before ever fetching anything. Reachable from
   // the browser UI, not just a chat channel (ChatInput.tsx), so it must be
-  // handled on this loop too. Never used for authorization.
-  attachments?: Array<{ url: string; name: string; contentType?: string }>;
+  // handled on this loop too. Never used for authorization. `author` (who
+  // posted the file in a channel thread, relayed by claw) is optional and
+  // only ever rendered as text (attachments.ts renderAttachmentBlock).
+  attachments?: Array<{ url: string; name: string; contentType?: string; author?: string }>;
 }
 
 // Exported for agent.ts's buildInstructions hook (V3), which needs the same

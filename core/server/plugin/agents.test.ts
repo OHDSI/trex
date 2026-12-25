@@ -586,7 +586,11 @@ Deno.test("buildAgentWorkerConfig passes the secrets the agents loop needs to de
 // worker; without the passthrough, setting them on the host would do nothing.
 Deno.test("buildAgentWorkerConfig passes the image-input switches through", async () => {
   const toyPlugin = new URL("../agents/testdata/toy-agent", import.meta.url).pathname;
-  const sentinels: Record<string, string> = { AGENTS_IMAGE_INPUT: "on", AGENTS_IMAGE_INPUT_MODELS: "llava|qwen2\\.5-vl" };
+  const sentinels: Record<string, string> = {
+    AGENTS_IMAGE_INPUT: "on",
+    AGENTS_IMAGE_INPUT_MODELS: "llava|qwen2\\.5-vl",
+    AGENTS_IMAGE_MAX_PER_REQUEST: "6",
+  };
   const saved = new Map<string, string | undefined>();
   for (const k of Object.keys(sentinels)) {
     saved.set(k, Deno.env.get(k));

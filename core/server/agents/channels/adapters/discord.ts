@@ -884,7 +884,8 @@ export function discordChannel(opts: DiscordChannelOptions = {}): ChannelDef {
 
     // Attachment metadata rides along as a structured block (never content):
     // the agent relays the files onward (askCodeAgent attachments) untouched.
-    const attachmentsBlock = formatAttachmentsBlock(event.attachments);
+    // Each entry names its poster: a task thread has several people in it.
+    const attachmentsBlock = formatAttachmentsBlock(event.attachments, event.author.username);
 
     // 27 of 43 approval gates (63%) were never clicked — the human answered by
     // typing "approve" in the thread instead, and only a button click could

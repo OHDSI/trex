@@ -21,7 +21,13 @@ import { resolveReviewerModel, reviewerGenerate, scratchDirFor, skillScriptRoots
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
-import { createMediaStash, mediaToModelOutput, modelAcceptsImages, resolveMediaResult } from "./tool-media.ts";
+import {
+  createMediaStash,
+  type MediaStash,
+  mediaToModelOutput,
+  modelAcceptsImages,
+  resolveMediaResult,
+} from "./tool-media.ts";
 import { type SpawnCapabilities, WAIT_DEFAULT_MS, WAIT_MAX_MS } from "./spawn.ts";
 
 // Re-exported: the gate itself now lives in approval-gate.ts (shared with the
@@ -165,6 +171,7 @@ function authoredTool(
   isAuthored: boolean,
   workspace: string | undefined,
   lock: ToolLock,
+  media: MediaStash,
 ): any {
   const schema = isZodSchema(def.inputSchema) ? def.inputSchema : jsonSchema(def.inputSchema);
   if (def.clientOnly) {
@@ -172,10 +179,10 @@ function authoredTool(
     // finishReason "tool-calls" — the frontend renders it (proposal cards).
     return tool({ description: def.description, inputSchema: schema });
   }
-  // Image results (tool-media.ts): images wait here, keyed by toolCallId,
-  // for toModelOutput; the tool's own result becomes text before anything
-  // else (hooks, the step store, clients, the cap) sees it.
-  const media = createMediaStash();
+  // Image results (tool-media.ts): images wait in the turn's shared `media`
+  // stash, keyed by toolCallId, for toModelOutput; the tool's own result
+  // becomes text before anything else (hooks, the step store, clients, the
+  // cap) sees it.
   return tool({
     description: def.description,
     inputSchema: schema,
@@ -924,8 +931,11 @@ export async function buildSdkTools(ctx: ToolBuildCtx): Promise<Record<string, a
   // it: they change no workspace state, and a long agent/agent_wait call
   // holding even a shared slot would stall every edit of the turn.
   const lock = createToolLock();
+  // One image stash per turn, shared by every tool, so its byte budget covers
+  // the whole step (tool-media.ts createMediaStash).
+  const media = createMediaStash();
   for (const [name, def] of Object.entries(defs)) {
-    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock);
+    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock, media);
   }
 
   // Step 3: built-ins at top level only; authored/dynamic tools of the same

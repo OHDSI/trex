@@ -1204,6 +1204,8 @@ Deno.test("messages route: an attachment-only reply (empty text) never attempts 
   assertEquals(res.status, 200);
   assertEquals(resumes, []);
   assertEquals(sends.length, 1);
+  // The <attachments> block names who posted the file.
+  assert(JSON.stringify(sends[0].message).includes('\\"author\\":\\"alice\\"'), JSON.stringify(sends[0].message));
 });
 
 Deno.test("messages route: bot-authored message ignored", async () => {

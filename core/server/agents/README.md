@@ -211,17 +211,31 @@ stream and every later turn get only `text` plus a short note naming the image (
 again), so base64 never lands in `agents.steps`. Models not known to take images get the text and an
 explicit "Image not shown" note instead.
 
-Known image-capable by default: direct/Vertex/Foundry Anthropic, Gemini, Bedrock Anthropic and Nova,
-OpenAI/Azure Responses models named `gpt-4o`/`gpt-4.1`/`gpt-5`/`o1`/`o3`/`o4`. Everything else (e.g. a
-self-hosted OpenAI-compatible model) is text-only unless configured:
+Every step of a turn re-sends the turn's messages, so each request keeps image content only for the
+newest `AGENTS_IMAGE_MAX_PER_REQUEST` tool images (default 4); older image results go as their text
+note ("Image not shown ... Read the file to look at it again"). Providers cap images per request
+(Bedrock Converse 20; Anthropic 100, and at most 2000px per side once a request has more than 20), so
+an image over 2000px per side is never sent — the tool result says so and how to resize it.
+
+Known image-capable by default: direct/Vertex/Foundry Anthropic, Gemini, Bedrock Anthropic and Nova
+(`nova-pro`/`lite`/`premier`, `nova-2-lite`/`pro`/`omni`), OpenAI/Azure Responses models named
+`gpt-4o`/`gpt-4.1`/`gpt-5`/`o1`/`o3`/`o4` (not the text-only `o1-mini`, `o1-preview`, `o3-mini`, nor
+audio/realtime variants). Everything else (e.g. a self-hosted OpenAI-compatible model) is text-only
+unless configured. The model id is all the gate sees, so an **Azure deployment** (whose model id is the
+deployment name) or a **Bedrock application inference profile** ARN needs `AGENTS_IMAGE_INPUT_MODELS`
+to match it (e.g. `^my-gpt4o-deployment$` or the profile id):
 
 | Env var | Values |
 |---|---|
 | `AGENTS_IMAGE_INPUT` | `auto` (default), `on`, `off` — force image input on/off for every model |
-| `AGENTS_IMAGE_INPUT_MODELS` | regex over the model id that opts more models in, e.g. `llava\|qwen2\.5-vl` |
+| `AGENTS_IMAGE_INPUT_MODELS` | regex over the model id (or Azure deployment name / Bedrock profile ARN) that opts more models in, e.g. `llava\|qwen2\.5-vl` |
+| `AGENTS_IMAGE_MAX_PER_REQUEST` | how many of the turn's newest tool images one request carries (default `4`, `0` = none) |
 
-Both are forwarded into agent workers; an agent's `env` entry in `trex.agents` can set them per agent.
-OpenAI/Azure chat-completions models never get images (their converter would send the base64 as text).
+All three are forwarded into agent workers; an agent's `env` entry in `trex.agents` can set them per agent.
+A provider whose id ends in `.chat` (OpenAI/Azure chat completions, `vertex.maas.chat`,
+`@ai-sdk/openai-compatible`'s `<name>.chat`) never gets images, not even when forced on: those
+converters send a content tool result as JSON text, base64 included. A provider that rejects an image
+anyway fails the turn (an HTTP 400 is not retried); set `AGENTS_IMAGE_INPUT=off` for that model.
 
 ## Runtime hooks
 
