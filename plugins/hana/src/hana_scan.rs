@@ -649,15 +649,21 @@ impl HanaScanVTab {
         let query = arg_string(arguments, 0)?;
         let url = arg_string(arguments, 1)?;
         let session_id = crate::hana_session_pool::parse_session_id(&arg_varchar(context, arguments, 2)?);
-        Self::bind_query(&query, url, session_id, None)
+        Self::bind_query(&query, url, session_id, None, false)
     }
 
     /// Bind data for running `query` on the HANA system at `url`, with the result columns probed from HANA.
+    ///
+    /// A query whose columns cannot be probed binds a single VARCHAR column, and its error surfaces when the scan
+    /// runs it. With `fail_on_probe_error` the bind fails instead: the pool's pushdown wrapper selects the
+    /// rewriter's `c1`…`cN` from the scan, so a single fallback column would turn HANA's error into a binder error
+    /// about a missing `c1`.
     pub(crate) fn bind_query(
         query: &str,
         url: String,
         session_id: u64,
         params: Option<Arc<BoundParams>>,
+        fail_on_probe_error: bool,
     ) -> std::result::Result<HanaScanBindData, Box<dyn Error>> {
         // Strip trailing semicolons/whitespace. A trailing ';' breaks the
         // schema-detection wrap `SELECT * FROM (<query>) AS subquery LIMIT 0`,
@@ -701,7 +707,12 @@ impl HanaScanVTab {
                 }
                 Ok(_) => fallback(),
                 // Logs never carry HANA's error text: it can quote the query, and with pushdown the query holds a
-                // user statement's literals. The error itself surfaces when the scan runs the query.
+                // user statement's literals. The error is returned to the caller instead.
+                Err(error) if fail_on_probe_error => {
+                    hana_warn!("SCHEMA", "Column probe failed; failing the pushed statement");
+                    return Err(HanaError::new(&format!("HANA could not run the pushed statement: {error}")));
+                }
+                // The error itself surfaces when the scan runs the query.
                 Err(_) => {
                     hana_warn!("SCHEMA", "Column probe failed; binding a single VARCHAR column");
                     fallback()
@@ -1129,7 +1140,9 @@ impl HanaScanAttachedVTab {
                     .ok_or_else(|| HanaError::new("no pushdown parameters for this statement"))?,
             ),
         };
-        HanaScanVTab::bind_query(&query, attached.url, session_id, params)
+        // A session id means the pool's pushdown wrapper is the caller (see `bind_query`).
+        let pushed = session_id != crate::hana_session_pool::NO_SESSION;
+        HanaScanVTab::bind_query(&query, attached.url, session_id, params, pushed)
     }
 }
 
