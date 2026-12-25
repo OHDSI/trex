@@ -1634,6 +1634,28 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
                 Err(_) => return Ok(()),
             };
 
+            // Node-to-node Flight clients (distributed queries, catalog sync,
+            // remote sessions, shuffle, partition DDL) must speak TLS when the
+            // cluster's Flight servers require it. Configure before any
+            // service or catalog refresh can dial a peer.
+            match flight_client::client_tls_from_cluster(&config, node_cfg) {
+                Ok(Some(settings)) => {
+                    logging::SwarmLogger::info(
+                        "flight-client",
+                        &format!(
+                            "Node-to-node Flight clients use TLS (client certificate: {})",
+                            settings.has_identity()
+                        ),
+                    );
+                    flight_client::set_client_tls(Some(settings));
+                }
+                Ok(None) => flight_client::set_client_tls(None),
+                Err(e) => logging::SwarmLogger::error(
+                    "flight-client",
+                    &format!("Flight client TLS config could not be loaded, peers will be dialed without TLS: {e}"),
+                ),
+            }
+
             let seeds: Vec<String> = config
                 .nodes
                 .iter()

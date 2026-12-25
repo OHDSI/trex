@@ -1,4 +1,4 @@
-use std::sync::Once;
+use std::sync::{Arc, Once, RwLock};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -23,6 +23,166 @@ fn ensure_crypto_provider() {
     });
 }
 
+/// TLS material this node presents when dialing peer Flight servers.
+///
+/// PEM bytes are read once at startup (`client_tls_from_cluster`) so a bad
+/// path fails loudly at boot instead of on every query.
+#[derive(Clone)]
+pub struct ClientTlsSettings {
+    ca_pem: Vec<u8>,
+    /// (cert PEM, key PEM) for mutual TLS. `None` = server-auth only.
+    identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for ClientTlsSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientTlsSettings")
+            .field("has_identity", &self.identity.is_some())
+            .finish()
+    }
+}
+
+impl ClientTlsSettings {
+    /// Load the CA used to verify peers and, optionally, this node's client
+    /// certificate/key pair. Files are read in cert, key, CA order.
+    pub fn from_files(ca_cert_path: &str, identity: Option<(&str, &str)>) -> Result<Self, String> {
+        let identity = match identity {
+            Some((cert_path, key_path)) => {
+                let cert = std::fs::read(cert_path)
+                    .map_err(|e| format!("Failed to read client certificate {cert_path}: {e}"))?;
+                let key = std::fs::read(key_path)
+                    .map_err(|e| format!("Failed to read client key {key_path}: {e}"))?;
+                Some((cert, key))
+            }
+            None => None,
+        };
+        let ca_pem = std::fs::read(ca_cert_path)
+            .map_err(|e| format!("Failed to read CA certificate {ca_cert_path}: {e}"))?;
+        Ok(Self { ca_pem, identity })
+    }
+
+    pub fn has_identity(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    fn tonic_config(&self) -> ClientTlsConfig {
+        let mut cfg = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&self.ca_pem));
+        if let Some((cert, key)) = &self.identity {
+            cfg = cfg.identity(Identity::from_pem(cert, key));
+        }
+        cfg
+    }
+}
+
+/// Process-wide client TLS config for node-to-node Flight traffic. Set once at
+/// extension init from SWARM_CONFIG; `None` means plaintext (the default).
+static CLIENT_TLS: RwLock<Option<Arc<ClientTlsSettings>>> = RwLock::new(None);
+
+pub fn set_client_tls(settings: Option<ClientTlsSettings>) {
+    let mut guard = CLIENT_TLS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = settings.map(Arc::new);
+}
+
+pub fn client_tls() -> Option<Arc<ClientTlsSettings>> {
+    CLIENT_TLS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// File paths for the client TLS config, resolved from SWARM_CONFIG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientTlsPaths {
+    pub ca_cert: String,
+    pub cert: Option<String>,
+    pub key: Option<String>,
+}
+
+/// Decide whether (and with which files) this node dials peers over TLS.
+///
+/// - CA: cluster `tls.ca_cert`, else this node's flight service `ca_cert_path`.
+/// - Identity: node `tls.cert`/`tls.key`, else the flight service
+///   `cert_path`/`key_path` (the server certificate doubles as the client
+///   certificate, so if it carries an extendedKeyUsage it must include
+///   clientAuth).
+///
+/// Client TLS is on iff a CA is found. Empty strings count as unset.
+pub fn resolve_client_tls_paths(
+    cluster: &crate::config::ClusterConfig,
+    node: &crate::config::NodeConfig,
+) -> Option<ClientTlsPaths> {
+    fn non_empty(s: Option<&str>) -> Option<String> {
+        s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+    let flight = node
+        .extensions
+        .iter()
+        .find(|e| e.name == "flight")
+        .and_then(|e| e.config.as_ref());
+    let flight_str = |k: &str| non_empty(flight.and_then(|c| c.get(k)).and_then(|v| v.as_str()));
+
+    let ca_cert = non_empty(cluster.tls.as_ref().map(|t| t.ca_cert.as_str()))
+        .or_else(|| flight_str("ca_cert_path"))?;
+
+    let (cert, key) = match node.tls.as_ref() {
+        Some(t) if non_empty(Some(&t.cert)).is_some() => {
+            (non_empty(Some(&t.cert)), non_empty(Some(&t.key)))
+        }
+        _ => (flight_str("cert_path"), flight_str("key_path")),
+    };
+    Some(ClientTlsPaths { ca_cert, cert, key })
+}
+
+/// Resolve and load the client TLS config for `node`. `Ok(None)` = plaintext.
+pub fn client_tls_from_cluster(
+    cluster: &crate::config::ClusterConfig,
+    node: &crate::config::NodeConfig,
+) -> Result<Option<ClientTlsSettings>, String> {
+    let Some(paths) = resolve_client_tls_paths(cluster, node) else {
+        return Ok(None);
+    };
+    let identity = match (&paths.cert, &paths.key) {
+        (Some(c), Some(k)) => Some((c.as_str(), k.as_str())),
+        (None, None) => None,
+        _ => return Err("client TLS needs both a certificate and a key".to_string()),
+    };
+    ClientTlsSettings::from_files(&paths.ca_cert, identity).map(Some)
+}
+
+/// Peers advertise `http://host:port`; with TLS on, dial `https://` instead.
+pub(crate) fn endpoint_for_tls(endpoint: &str, tls: bool) -> String {
+    match endpoint.strip_prefix("http://") {
+        Some(rest) if tls => format!("https://{rest}"),
+        _ => endpoint.to_string(),
+    }
+}
+
+/// Open a gRPC channel to a peer Flight server, over TLS when `tls` is set.
+/// Errors carry only the cause; callers add the endpoint context.
+pub(crate) async fn connect_channel(
+    endpoint: &str,
+    tls: Option<&ClientTlsSettings>,
+) -> Result<Channel, String> {
+    ensure_crypto_provider();
+    let target = endpoint_for_tls(endpoint, tls.is_some());
+    let mut ep = Endpoint::from_shared(target).map_err(|e| format!("invalid URI: {e}"))?;
+    if let Some(settings) = tls {
+        ep = ep
+            .tls_config(settings.tonic_config())
+            .map_err(|e| format!("Failed to configure TLS: {e}"))?;
+    }
+    ep.connect().await.map_err(|e| {
+        if tls.is_some() {
+            format!("{e} (with TLS)")
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// Channel to a peer using the process-wide client TLS config.
+pub(crate) async fn connect_peer_channel(endpoint: &str) -> Result<Channel, String> {
+    let tls = client_tls();
+    connect_channel(endpoint, tls.as_deref()).await
+}
+
 /// Arrow Flight gRPC client for executing SQL queries via DoGet.
 #[derive(Debug)]
 pub struct FlightClient {
@@ -32,21 +192,30 @@ pub struct FlightClient {
 }
 
 impl FlightClient {
+    /// Connect to a peer, over TLS iff the node's client TLS config is set
+    /// (see [`set_client_tls`]); plaintext otherwise.
     pub async fn connect(endpoint: &str) -> Result<Self, String> {
+        let tls = client_tls();
+        Self::connect_using(endpoint, tls.as_deref()).await
+    }
+
+    /// Connect with an explicit TLS choice (`None` = plaintext). An
+    /// `http://` endpoint is dialed as `https://` when TLS is used.
+    pub async fn connect_using(
+        endpoint: &str,
+        tls: Option<&ClientTlsSettings>,
+    ) -> Result<Self, String> {
         SwarmLogger::debug(
             "flight-client",
-            &format!("Connecting to Flight server at {endpoint}"),
+            &format!(
+                "Connecting to Flight server at {endpoint}{}",
+                if tls.is_some() { " with TLS" } else { "" }
+            ),
         );
 
-        ensure_crypto_provider();
-
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| format!("Failed to connect to {endpoint}: invalid URI: {e}"))?
-            .connect()
+        let channel = connect_channel(endpoint, tls)
             .await
             .map_err(|e| format!("Failed to connect to {endpoint}: {e}"))?;
-
-        let client = FlightServiceClient::new(channel);
 
         SwarmLogger::debug(
             "flight-client",
@@ -55,59 +224,20 @@ impl FlightClient {
 
         Ok(Self {
             endpoint: endpoint.to_string(),
-            client,
+            client: FlightServiceClient::new(channel),
             session_token: None,
         })
     }
 
-    /// Connect with mutual TLS (mTLS). Endpoint should use `https://`.
+    /// Connect with mutual TLS (mTLS) using explicit file paths.
     pub async fn connect_with_tls(
         endpoint: &str,
         cert_path: &str,
         key_path: &str,
         ca_cert_path: &str,
     ) -> Result<Self, String> {
-        SwarmLogger::debug(
-            "flight-client",
-            &format!("Connecting to Flight server at {endpoint} with mTLS"),
-        );
-
-        ensure_crypto_provider();
-
-        let cert = std::fs::read(cert_path)
-            .map_err(|e| format!("Failed to read client certificate {cert_path}: {e}"))?;
-        let key = std::fs::read(key_path)
-            .map_err(|e| format!("Failed to read client key {key_path}: {e}"))?;
-        let ca_cert = std::fs::read(ca_cert_path)
-            .map_err(|e| format!("Failed to read CA certificate {ca_cert_path}: {e}"))?;
-
-        let identity = Identity::from_pem(cert, key);
-        let ca = Certificate::from_pem(ca_cert);
-
-        let tls_config = ClientTlsConfig::new()
-            .identity(identity)
-            .ca_certificate(ca);
-
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| format!("Failed to connect to {endpoint}: invalid URI: {e}"))?
-            .tls_config(tls_config)
-            .map_err(|e| format!("Failed to configure TLS for {endpoint}: {e}"))?
-            .connect()
-            .await
-            .map_err(|e| format!("Failed to connect to {endpoint} with TLS: {e}"))?;
-
-        let client = FlightServiceClient::new(channel);
-
-        SwarmLogger::debug(
-            "flight-client",
-            &format!("Connected to Flight server at {endpoint} with mTLS"),
-        );
-
-        Ok(Self {
-            endpoint: endpoint.to_string(),
-            client,
-            session_token: None,
-        })
+        let settings = ClientTlsSettings::from_files(ca_cert_path, Some((cert_path, key_path)))?;
+        Self::connect_using(endpoint, Some(&settings)).await
     }
 
     /// Bind subsequent requests to a server-side session token.
@@ -669,5 +799,342 @@ mod tests {
         ensure_crypto_provider();
         ensure_crypto_provider();
         ensure_crypto_provider();
+    }
+}
+
+/// Node-to-node client TLS: config resolution, scheme selection, and a real
+/// mTLS round trip against a TLS-only Flight server.
+#[cfg(test)]
+mod client_tls_tests {
+    use super::*;
+    use crate::config::ClusterConfig;
+    use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+    use arrow_flight::{
+        ActionType, Criteria, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest,
+        HandshakeResponse, PollInfo, PutResult, SchemaResult,
+    };
+    use futures::stream::{self, BoxStream, StreamExt};
+    use tonic::transport::{Server, ServerTlsConfig};
+    use tonic::{Request, Response, Status, Streaming};
+
+    fn cluster(json: &str) -> ClusterConfig {
+        ClusterConfig::from_json(json).expect("valid cluster config")
+    }
+
+    #[test]
+    fn endpoint_scheme_follows_tls() {
+        assert_eq!(endpoint_for_tls("http://n1:8815", true), "https://n1:8815");
+        assert_eq!(endpoint_for_tls("https://n1:8815", true), "https://n1:8815");
+        assert_eq!(endpoint_for_tls("http://n1:8815", false), "http://n1:8815");
+    }
+
+    #[test]
+    fn no_tls_configured_resolves_to_none() {
+        let cfg = cluster(
+            r#"{"cluster_id":"c","nodes":{"n1":{"gossip_addr":"10.0.0.1:4200",
+                "extensions":[{"name":"flight","config":{"host":"0.0.0.0","port":8815}}]}}}"#,
+        );
+        let node = &cfg.nodes["n1"];
+        assert!(resolve_client_tls_paths(&cfg, node).is_none());
+    }
+
+    #[test]
+    fn flight_service_tls_config_is_reused_for_clients() {
+        let cfg = cluster(
+            r#"{"cluster_id":"c","nodes":{"n1":{"gossip_addr":"10.0.0.1:4200",
+                "extensions":[{"name":"flight","config":{"host":"0.0.0.0","port":8815,
+                  "cert_path":"/s/n1.pem","key_path":"/s/n1.key","ca_cert_path":"/s/ca.pem"}}]}}}"#,
+        );
+        let paths = resolve_client_tls_paths(&cfg, &cfg.nodes["n1"]).expect("tls paths");
+        assert_eq!(paths.ca_cert, "/s/ca.pem");
+        assert_eq!(paths.cert.as_deref(), Some("/s/n1.pem"));
+        assert_eq!(paths.key.as_deref(), Some("/s/n1.key"));
+    }
+
+    #[test]
+    fn cluster_tls_keys_take_precedence_and_enable_tls_without_local_flight() {
+        let cfg = cluster(
+            r#"{"cluster_id":"c","tls":{"ca_cert":"/c/ca.pem"},"nodes":{
+                "n1":{"gossip_addr":"10.0.0.1:4200","tls":{"cert":"/c/n1.pem","key":"/c/n1.key"},
+                  "extensions":[{"name":"flight","config":{"cert_path":"/s/n1.pem",
+                    "key_path":"/s/n1.key","ca_cert_path":"/s/ca.pem"}}]},
+                "coord":{"gossip_addr":"10.0.0.2:4200","data_node":false}}}"#,
+        );
+        let n1 = resolve_client_tls_paths(&cfg, &cfg.nodes["n1"]).expect("n1 tls");
+        assert_eq!(n1.ca_cert, "/c/ca.pem");
+        assert_eq!(n1.cert.as_deref(), Some("/c/n1.pem"));
+        assert_eq!(n1.key.as_deref(), Some("/c/n1.key"));
+
+        // A node with no Flight service of its own still dials TLS peers.
+        let coord = resolve_client_tls_paths(&cfg, &cfg.nodes["coord"]).expect("coord tls");
+        assert_eq!(coord.ca_cert, "/c/ca.pem");
+        assert!(coord.cert.is_none() && coord.key.is_none());
+    }
+
+    #[test]
+    fn empty_flight_cert_paths_do_not_enable_client_tls() {
+        let cfg = cluster(
+            r#"{"cluster_id":"c","nodes":{"n1":{"gossip_addr":"10.0.0.1:4200",
+                "extensions":[{"name":"flight","config":{"cert_path":"","ca_cert_path":""}}]}}}"#,
+        );
+        assert!(resolve_client_tls_paths(&cfg, &cfg.nodes["n1"]).is_none());
+    }
+
+    // ---------- real mTLS round trip ----------
+
+    struct TestPki {
+        _dir: tempfile::TempDir,
+        ca: String,
+        server_cert: String,
+        server_key: String,
+        client_cert: String,
+        client_key: String,
+    }
+
+    fn make_pki() -> TestPki {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf = |sans: Vec<String>| {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(sans)
+                .unwrap()
+                .signed_by(&key, &ca_cert, &ca_key)
+                .unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        let (server_pem, server_key) = leaf(vec!["localhost".into(), "127.0.0.1".into()]);
+        let (client_pem, client_key) = leaf(vec!["node-b".into()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        TestPki {
+            ca: write("ca.pem", &ca_cert.pem()),
+            server_cert: write("server.pem", &server_pem),
+            server_key: write("server.key", &server_key),
+            client_cert: write("client.pem", &client_pem),
+            client_key: write("client.key", &client_key),
+            _dir: dir,
+        }
+    }
+
+    /// Minimal Flight service: answers DoAction("ping") with "pong".
+    struct PingService;
+
+    #[tonic::async_trait]
+    impl FlightService for PingService {
+        type HandshakeStream = BoxStream<'static, Result<HandshakeResponse, Status>>;
+        type ListFlightsStream = BoxStream<'static, Result<FlightInfo, Status>>;
+        type DoGetStream = BoxStream<'static, Result<FlightData, Status>>;
+        type DoPutStream = BoxStream<'static, Result<PutResult, Status>>;
+        type DoActionStream = BoxStream<'static, Result<arrow_flight::Result, Status>>;
+        type ListActionsStream = BoxStream<'static, Result<ActionType, Status>>;
+        type DoExchangeStream = BoxStream<'static, Result<FlightData, Status>>;
+
+        async fn handshake(
+            &self,
+            _r: Request<Streaming<HandshakeRequest>>,
+        ) -> Result<Response<Self::HandshakeStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn list_flights(
+            &self,
+            _r: Request<Criteria>,
+        ) -> Result<Response<Self::ListFlightsStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn get_flight_info(
+            &self,
+            _r: Request<FlightDescriptor>,
+        ) -> Result<Response<FlightInfo>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn poll_flight_info(
+            &self,
+            _r: Request<FlightDescriptor>,
+        ) -> Result<Response<PollInfo>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn get_schema(
+            &self,
+            _r: Request<FlightDescriptor>,
+        ) -> Result<Response<SchemaResult>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn do_get(&self, _r: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn do_put(
+            &self,
+            _r: Request<Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoPutStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn do_action(
+            &self,
+            _r: Request<Action>,
+        ) -> Result<Response<Self::DoActionStream>, Status> {
+            let out = arrow_flight::Result { body: "pong".as_bytes().to_vec().into() };
+            Ok(Response::new(stream::once(async { Ok(out) }).boxed()))
+        }
+        async fn list_actions(
+            &self,
+            _r: Request<arrow_flight::Empty>,
+        ) -> Result<Response<Self::ListActionsStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn do_exchange(
+            &self,
+            _r: Request<Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoExchangeStream>, Status> {
+            Err(Status::unimplemented(""))
+        }
+    }
+
+    /// Start a TLS-only Flight server that requires client certs signed by the
+    /// test CA (the same config `start_flight_server_with_tls` builds).
+    async fn start_mtls_server(pki: &TestPki) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        ensure_crypto_provider();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(
+                std::fs::read(&pki.server_cert).unwrap(),
+                std::fs::read(&pki.server_key).unwrap(),
+            ))
+            .client_ca_root(Certificate::from_pem(std::fs::read(&pki.ca).unwrap()));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_service(FlightServiceServer::new(PingService))
+                .serve_with_shutdown(addr, async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        // Wait until the listener accepts connections.
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        (addr.port(), tx)
+    }
+
+    #[tokio::test]
+    async fn client_path_uses_mtls_against_tls_server() {
+        let pki = make_pki();
+        let (port, stop) = start_mtls_server(&pki).await;
+        // Peers advertise plain `http://host:port`; the TLS-configured client
+        // must upgrade it and present its certificate.
+        let endpoint = format!("http://localhost:{port}");
+
+        let settings =
+            ClientTlsSettings::from_files(&pki.ca, Some((&pki.client_cert, &pki.client_key)))
+                .expect("load client tls");
+        let mut client = FlightClient::connect_using(&endpoint, Some(&settings))
+            .await
+            .expect("mTLS connect");
+        let body = client.do_action("ping", "{}").await.expect("ping over mTLS");
+        assert_eq!(body, "pong");
+
+        // Plaintext client (today's behaviour) cannot talk to the TLS server.
+        let plain = async {
+            let mut c = FlightClient::connect_using(&endpoint, None).await?;
+            c.do_action("ping", "{}").await
+        }
+        .await;
+        assert!(plain.is_err(), "plaintext client unexpectedly succeeded");
+
+        // Server-auth-only client is rejected: the server demands a client cert.
+        let ca_only = ClientTlsSettings::from_files(&pki.ca, None).unwrap();
+        let no_identity = async {
+            let mut c = FlightClient::connect_using(&endpoint, Some(&ca_only)).await?;
+            c.do_action("ping", "{}").await
+        }
+        .await;
+        assert!(no_identity.is_err(), "client without cert unexpectedly accepted");
+
+        let _ = stop.send(());
+    }
+
+    /// The production entry points (`FlightClient::connect`, the one-shot
+    /// helpers) pick up the process-wide client TLS config set at startup.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn global_client_tls_is_used_by_one_shot_helpers() {
+        let pki = make_pki();
+        let (port, stop) = start_mtls_server(&pki).await;
+        let endpoint = format!("http://localhost:{port}");
+
+        set_client_tls(None);
+        assert!(client_tls().is_none());
+        assert!(refresh_remote_catalog(&endpoint).await.is_err(), "plain must fail");
+
+        set_client_tls(Some(
+            ClientTlsSettings::from_files(&pki.ca, Some((&pki.client_cert, &pki.client_key)))
+                .unwrap(),
+        ));
+        let res = refresh_remote_catalog(&endpoint).await;
+        set_client_tls(None);
+        assert!(res.is_ok(), "global TLS not applied: {res:?}");
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn tls_client_rejects_host_not_in_server_cert_san() {
+        let pki = make_pki();
+        let (port, stop) = start_mtls_server(&pki).await;
+        let settings =
+            ClientTlsSettings::from_files(&pki.ca, Some((&pki.client_cert, &pki.client_key)))
+                .unwrap();
+        // 127.0.0.2 routes to loopback but is not a SAN on the server cert.
+        let res = async {
+            let mut c =
+                FlightClient::connect_using(&format!("http://127.0.0.2:{port}"), Some(&settings))
+                    .await?;
+            c.do_action("ping", "{}").await
+        }
+        .await;
+        assert!(res.is_err(), "SAN mismatch must fail verification");
+        let _ = stop.send(());
+    }
+
+    #[test]
+    fn client_tls_from_cluster_loads_flight_service_files() {
+        let pki = make_pki();
+        let json = serde_json::json!({
+            "cluster_id": "c",
+            "nodes": {"n1": {"gossip_addr": "127.0.0.1:4200", "extensions": [
+                {"name": "flight", "config": {"host": "0.0.0.0", "port": 8815,
+                  "cert_path": pki.client_cert, "key_path": pki.client_key,
+                  "ca_cert_path": pki.ca}}]}}
+        })
+        .to_string();
+        let cfg = cluster(&json);
+        let settings = client_tls_from_cluster(&cfg, &cfg.nodes["n1"])
+            .expect("load ok")
+            .expect("tls enabled");
+        assert!(settings.has_identity());
+
+        let missing = cluster(
+            r#"{"cluster_id":"c","tls":{"ca_cert":"/nonexistent/ca.pem"},
+                "nodes":{"n1":{"gossip_addr":"127.0.0.1:4200"}}}"#,
+        );
+        let err = client_tls_from_cluster(&missing, &missing.nodes["n1"]).unwrap_err();
+        assert!(err.contains("/nonexistent/ca.pem"), "got: {err}");
     }
 }

@@ -12,7 +12,6 @@ use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::FlightData;
 use arrow_flight::FlightDescriptor;
 use futures::TryStreamExt;
-use tonic::transport::Endpoint;
 use tonic::Request;
 
 use crate::logging::SwarmLogger;
@@ -52,9 +51,8 @@ pub async fn send_partition(
         ),
     );
 
-    let channel = Endpoint::from_shared(endpoint.to_string())
-        .map_err(|e| format!("Invalid flight endpoint {endpoint}: {e}"))?
-        .connect()
+    // Same TLS choice as every other node-to-node Flight client.
+    let channel = crate::flight_client::connect_peer_channel(endpoint)
         .await
         .map_err(|e| format!("Failed to connect to flight server {endpoint}: {e}"))?;
 
