@@ -1,4 +1,4 @@
-use crate::subprocess::{filtered_env, has_exited, kill_group};
+use crate::subprocess::{filtered_env, kill_group, leader_state, Leader};
 use crate::validation;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -46,15 +46,48 @@ struct OutputLine {
     nl: bool,
 }
 
+/// Both streams' lines in one buffer under one lock: a line's id is assigned
+/// under the same lock that appends it, so ids are contiguous in the buffer
+/// and a line can never land at or below a read cursor that has already moved
+/// past it; and the lines evicted before the first one still buffered are
+/// exactly the ones lost, whichever stream they came from.
+struct OutputBuffer {
+    lines: VecDeque<OutputLine>,
+    /// Last id handed out.
+    next_id: u64,
+    bytes: usize,
+    max_lines: usize,
+    max_bytes: Option<usize>,
+}
+
+impl OutputBuffer {
+    fn new(max_lines: usize, max_bytes: Option<usize>) -> Self {
+        OutputBuffer { lines: VecDeque::new(), next_id: 0, bytes: 0, max_lines, max_bytes }
+    }
+
+    fn push(&mut self, text: String, stream: &'static str, nl: bool) {
+        self.next_id += 1;
+        self.bytes += text.len();
+        self.lines.push_back(OutputLine { id: self.next_id, text, stream, timestamp_ms: now_ms(), nl });
+        while self.lines.len() > self.max_lines
+            || (self.lines.len() > 1 && self.max_bytes.is_some_and(|m| self.bytes > m))
+        {
+            if let Some(old) = self.lines.pop_front() {
+                self.bytes -= old.text.len();
+            }
+        }
+    }
+}
+
+type Output = Arc<Mutex<OutputBuffer>>;
+
 struct ManagedProcess {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
-    stdout_buf: Arc<Mutex<VecDeque<OutputLine>>>,
-    stderr_buf: Arc<Mutex<VecDeque<OutputLine>>>,
+    output: Output,
     status: Arc<Mutex<Status>>,
     port: Option<u16>,
     detected_url: Arc<Mutex<Option<String>>>,
-    next_line_id: Arc<Mutex<u64>>,
     // --- background-shell mode (all off for the dev server) ---
     /// Started as its own process-group leader: stop and leader exit kill the
     /// whole group, so a shell's background jobs cannot outlive it.
@@ -74,8 +107,16 @@ struct ManagedProcess {
     max_lifetime_ms: Option<u64>,
 }
 
-const MAX_BUFFER_LINES: usize = 1000;
+/// Lines kept per process, both streams together (the same total the two
+/// former 1000-line per-stream buffers held). `max_buffer_lines` overrides it.
+const MAX_BUFFER_LINES: usize = 2000;
 const REAPER_TICK: Duration = Duration::from_millis(250);
+/// An exited process whose output has all been read is removed this long
+/// after its last access, so a reader that is about to fetch its exit code
+/// still finds it.
+const FINISHED_GRACE_MS: u64 = 5_000;
+/// How long process_input waits for the child to take the text.
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Registry = Mutex<HashMap<String, ManagedProcess>>;
 
@@ -84,44 +125,43 @@ fn registry() -> &'static Registry {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_id(counter: &Arc<Mutex<u64>>) -> u64 {
-    let mut n = counter.lock().unwrap();
-    *n += 1;
-    *n
-}
-
-fn push_line(buf: &Arc<Mutex<VecDeque<OutputLine>>>, line: OutputLine) {
-    let mut b = buf.lock().unwrap();
-    b.push_back(line);
-    while b.len() > MAX_BUFFER_LINES {
-        b.pop_front();
-    }
+fn record_exit(proc: &mut ManagedProcess, code: i32) {
+    proc.exit_code = Some(code);
+    *proc.status.lock().unwrap() = Status::Stopped;
 }
 
 /// Records the leader's exit, if it has exited. Cheap (no allocation), so it
 /// may run under the Registry lock. In process-group mode the leftover group
 /// members are killed BEFORE the leader is reaped: until then the zombie
-/// leader keeps the group id from being recycled.
+/// leader keeps the group id from being recycled. A leader something else
+/// already reaped is recorded as exited (code -1 when its status is lost)
+/// without touching the group, whose id may now be someone else's.
 fn refresh_exit(proc: &mut ManagedProcess) {
     if proc.exit_code.is_some() {
         return;
     }
     if proc.process_group {
-        if !has_exited(proc.child.id()) {
-            return;
+        match leader_state(proc.child.id()) {
+            Leader::Running => return,
+            Leader::Exited => kill_group(proc.child.id()),
+            Leader::Gone => {}
         }
-        kill_group(proc.child.id());
     }
-    if let Ok(Some(st)) = proc.child.try_wait() {
-        use std::os::unix::process::ExitStatusExt;
-        proc.exit_code = Some(st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)));
-        *proc.status.lock().unwrap() = Status::Stopped;
+    match proc.child.try_wait() {
+        Ok(Some(st)) => {
+            use std::os::unix::process::ExitStatusExt;
+            record_exit(proc, st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)));
+        }
+        Ok(None) => {}
+        Err(_) if proc.process_group => record_exit(proc, -1),
+        Err(_) => {}
     }
 }
 
 /// Kills a process removed from the Registry. Called with the lock released.
 fn kill_removed(mut proc: ManagedProcess) {
-    if proc.process_group && proc.exit_code.is_none() {
+    // Never signal the group of a leader reaped elsewhere: its id may be reused.
+    if proc.process_group && proc.exit_code.is_none() && leader_state(proc.child.id()) != Leader::Gone {
         kill_group(proc.child.id());
     }
     let _ = proc.child.kill();
@@ -132,8 +172,7 @@ fn kill_removed(mut proc: ManagedProcess) {
 fn spawn_line_reader<R: Read + Send + 'static>(
     pipe: R,
     stream: &'static str,
-    buf: Arc<Mutex<VecDeque<OutputLine>>>,
-    nid: Arc<Mutex<u64>>,
+    buf: Output,
     open: Arc<AtomicUsize>,
     on_line: impl Fn(&str) + Send + 'static,
 ) {
@@ -142,8 +181,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(
         for line in reader.lines() {
             let Ok(text) = line else { break };
             on_line(&text);
-            let id = next_id(&nid);
-            push_line(&buf, OutputLine { id, text, stream, timestamp_ms: now_ms(), nl: true });
+            buf.lock().unwrap().push(text, stream, true);
         }
         open.fetch_sub(1, Ordering::SeqCst);
     });
@@ -156,17 +194,15 @@ fn spawn_line_reader<R: Read + Send + 'static>(
 fn spawn_chunk_reader<R: Read + Send + 'static>(
     mut pipe: R,
     stream: &'static str,
-    buf: Arc<Mutex<VecDeque<OutputLine>>>,
-    nid: Arc<Mutex<u64>>,
+    buf: Output,
     open: Arc<AtomicUsize>,
 ) {
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         let mut pending: Vec<u8> = Vec::new();
         let emit = |bytes: &[u8], nl: bool| {
-            let id = next_id(&nid);
             let text = String::from_utf8_lossy(bytes).to_string();
-            push_line(&buf, OutputLine { id, text, stream, timestamp_ms: now_ms(), nl });
+            buf.lock().unwrap().push(text, stream, nl);
         };
         loop {
             let n = match pipe.read(&mut chunk) {
@@ -200,38 +236,56 @@ fn spawn_chunk_reader<R: Read + Send + 'static>(
     });
 }
 
-/// Live processes whose id starts with `prefix`. Runs under the Registry lock.
-fn live_count(reg: &mut HashMap<String, ManagedProcess>, prefix: &str) -> usize {
-    reg.iter_mut()
-        .filter(|(id, _)| id.starts_with(prefix))
-        .map(|(_, p)| {
-            refresh_exit(p);
-            p
-        })
-        .filter(|p| p.exit_code.is_none())
-        .count()
+struct Limit {
+    prefix: String,
+    max: usize,
+    /// Spans other callers' scopes (the server-wide cap): refused without
+    /// counts, which would tell one session how many processes others run.
+    shared: bool,
 }
 
-fn parse_limits(config: &serde_json::Value) -> Result<Vec<(String, usize)>, Box<dyn Error>> {
+fn parse_limits(config: &serde_json::Value) -> Result<Vec<Limit>, Box<dyn Error>> {
     let mut out = Vec::new();
     if let Some(arr) = config["limits"].as_array() {
         for l in arr {
             let prefix = l["prefix"].as_str().filter(|p| !p.is_empty()).ok_or("limits[].prefix required")?;
             let max = l["max"].as_u64().ok_or("limits[].max required")? as usize;
-            out.push((prefix.to_string(), max));
+            let shared = l["shared"].as_bool().unwrap_or(false);
+            out.push(Limit { prefix: prefix.to_string(), max, shared });
         }
     }
     Ok(out)
 }
 
-fn check_limits(reg: &mut HashMap<String, ManagedProcess>, limits: &[(String, usize)]) -> Result<(), String> {
-    for (prefix, max) in limits {
-        let live = live_count(reg, prefix);
-        if live >= *max {
-            return Err(format!("process limit reached: {live} of {max} running for this scope"));
+/// Counts EVERY registered entry under each prefix, running or not: an exited
+/// process holds its buffered output until it is read (or reaped), so it
+/// takes a slot until then. Runs under the Registry lock.
+fn check_limits(reg: &HashMap<String, ManagedProcess>, limits: &[Limit]) -> Result<(), String> {
+    for l in limits {
+        let n = reg.keys().filter(|id| id.starts_with(&l.prefix)).count();
+        if n >= l.max {
+            return Err(if l.shared {
+                "too many background processes on this server; try again later".to_string()
+            } else {
+                format!(
+                    "process limit reached: {n} of {} for this session (finished processes count until their output is read)",
+                    l.max
+                )
+            });
         }
     }
     Ok(())
+}
+
+/// An exited process whose output has all been read, idle past the grace.
+fn finished_and_read(p: &mut ManagedProcess, now: u64) -> bool {
+    if p.idle_timeout_ms.is_none() || now.saturating_sub(p.last_access_ms) <= FINISHED_GRACE_MS {
+        return false;
+    }
+    refresh_exit(p);
+    p.exit_code.is_some()
+        && p.readers_open.load(Ordering::SeqCst) == 0
+        && p.read_cursor >= p.output.lock().unwrap().next_id
 }
 
 /// The reaper: stops processes past their idle timeout or maximum lifetime.
@@ -251,12 +305,13 @@ fn reap_expired(now: u64) {
     let expired: Vec<ManagedProcess> = {
         let mut reg = registry().lock().unwrap();
         let ids: Vec<String> = reg
-            .iter()
-            .filter(|(_, p)| {
-                p.max_lifetime_ms.is_some_and(|m| now.saturating_sub(p.started_ms) > m)
+            .iter_mut()
+            .filter_map(|(id, p)| {
+                let expired = p.max_lifetime_ms.is_some_and(|m| now.saturating_sub(p.started_ms) > m)
                     || p.idle_timeout_ms.is_some_and(|m| now.saturating_sub(p.last_access_ms) > m)
+                    || finished_and_read(p, now);
+                expired.then(|| id.clone())
             })
-            .map(|(id, _)| id.clone())
             .collect();
         ids.iter().filter_map(|id| reg.remove(id)).collect()
     };
@@ -273,7 +328,7 @@ fn ensure_exit_hook() {
         // try_lock: a thread that exits while holding the lock must not hang exit.
         if let Ok(reg) = registry().try_lock() {
             for p in reg.values() {
-                if p.process_group && p.exit_code.is_none() {
+                if p.process_group && p.exit_code.is_none() && leader_state(p.child.id()) != Leader::Gone {
                     kill_group(p.child.id());
                 }
             }
@@ -289,9 +344,13 @@ fn ensure_exit_hook() {
 ///
 /// Optional (background-shell mode): "port" may be omitted (no PORT is set);
 /// "process_group", "partial_lines", "raw_stdin" (bools); "label" (string);
-/// "idle_timeout_ms", "max_lifetime_ms" (reaped past either); "limits":
-/// [{"prefix", "max"}] refuses the start while `max` live processes with that
-/// id prefix already run.
+/// "idle_timeout_ms", "max_lifetime_ms" (reaped past either; with an idle
+/// timeout, an exited process whose output has all been read is also reaped
+/// FINISHED_GRACE_MS after its last access); "limits": [{"prefix", "max",
+/// "shared"}] refuses the start while `max` processes with that id prefix are
+/// registered, running or exited-but-unread ("shared": a cap across callers,
+/// refused without counts); "max_buffer_lines", "max_buffer_bytes" bound the
+/// output kept (both streams together; oldest lines evicted first).
 pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<dyn Error>> {
     let config: serde_json::Value =
         serde_json::from_str(config_json).map_err(|e| format!("Invalid config JSON: {e}"))?;
@@ -313,6 +372,8 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
     let idle_timeout_ms = config["idle_timeout_ms"].as_u64();
     let max_lifetime_ms = config["max_lifetime_ms"].as_u64();
     let limits = parse_limits(&config)?;
+    let max_lines = config["max_buffer_lines"].as_u64().map(|n| n.max(1) as usize).unwrap_or(MAX_BUFFER_LINES);
+    let max_bytes = config["max_buffer_bytes"].as_u64().map(|n| n as usize);
 
     validation::validate_workspace_path(path)?;
     let (cmd, args) = validation::validate_command(command)?;
@@ -322,7 +383,7 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
     let old = {
         let mut reg = registry().lock().unwrap();
         let old = reg.remove(process_id);
-        if let Err(e) = check_limits(&mut reg, &limits) {
+        if let Err(e) = check_limits(&reg, &limits) {
             if let Some(o) = old {
                 reg.insert(process_id.to_string(), o);
             }
@@ -361,28 +422,25 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
 
     let pid = child.id();
 
-    let stdout_buf: Arc<Mutex<VecDeque<OutputLine>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_buf: Arc<Mutex<VecDeque<OutputLine>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let output: Output = Arc::new(Mutex::new(OutputBuffer::new(max_lines, max_bytes)));
     let status = Arc::new(Mutex::new(Status::Starting));
     let detected_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let next_line_id = Arc::new(Mutex::new(0u64));
     let readers_open = Arc::new(AtomicUsize::new(0));
 
-    for (pipe, stream, buf) in [
-        (child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), "stdout", &stdout_buf),
-        (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), "stderr", &stderr_buf),
+    for (pipe, stream) in [
+        (child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), "stdout"),
+        (child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), "stderr"),
     ] {
         let Some(pipe) = pipe else { continue };
         readers_open.fetch_add(1, Ordering::SeqCst);
-        let buf = Arc::clone(buf);
-        let nid = Arc::clone(&next_line_id);
+        let buf = Arc::clone(&output);
         let open = Arc::clone(&readers_open);
         if partial_lines {
-            spawn_chunk_reader(pipe, stream, buf, nid, open);
+            spawn_chunk_reader(pipe, stream, buf, open);
         } else if stream == "stdout" {
             let st = Arc::clone(&status);
             let url = Arc::clone(&detected_url);
-            spawn_line_reader(pipe, stream, buf, nid, open, move |text| {
+            spawn_line_reader(pipe, stream, buf, open, move |text| {
                 // Detect URL or "listening on port" pattern
                 if let Some(m) = text.find("http://localhost:") {
                     let rest = &text[m..];
@@ -402,7 +460,7 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
                 }
             });
         } else {
-            spawn_line_reader(pipe, stream, buf, nid, open, |_| {});
+            spawn_line_reader(pipe, stream, buf, open, |_| {});
         }
     }
 
@@ -410,12 +468,10 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
     let managed = ManagedProcess {
         child,
         stdin: child_stdin,
-        stdout_buf,
-        stderr_buf,
+        output,
         status,
         port,
         detected_url,
-        next_line_id,
         process_group,
         raw_stdin,
         exit_code: None,
@@ -429,17 +485,28 @@ pub fn process_start(process_id: &str, config_json: &str) -> Result<String, Box<
     };
 
     // Re-check under the lock: a concurrent start may have filled the scope
-    // while this one was spawning.
-    let refused = {
+    // while this one was spawning. A concurrent start of the SAME id is
+    // replaced (as the first removal above would have done), not counted, and
+    // the process it registered is killed rather than dropped still running.
+    let (refused, displaced) = {
         let mut reg = registry().lock().unwrap();
-        match check_limits(&mut reg, &limits) {
+        let displaced = reg.remove(process_id);
+        match check_limits(&reg, &limits) {
             Ok(()) => {
                 reg.insert(process_id.to_string(), managed);
-                None
+                (None, displaced)
             }
-            Err(e) => Some((managed, e)),
+            Err(e) => {
+                if let Some(d) = displaced {
+                    reg.insert(process_id.to_string(), d);
+                }
+                (Some((managed, e)), None)
+            }
         }
     };
+    if let Some(d) = displaced {
+        kill_removed(d);
+    }
     if let Some((managed, e)) = refused {
         kill_removed(managed);
         return Err(e.into());
@@ -573,7 +640,7 @@ pub fn process_output(process_id: &str, since_line_id: &str) -> Result<String, B
     // drop it before iterating. Previously this function iterated up to 1000
     // buffered lines and JSON-serialized each one while the global lock was
     // held, serializing every concurrent process_* poll and stalling DB workers.
-    let (stdout_buf, stderr_buf, since, exit_code, output_done) = {
+    let (output, since, exit_code, output_done) = {
         let mut reg = registry().lock().unwrap();
         match reg.get_mut(process_id) {
             Some(proc) => {
@@ -583,7 +650,7 @@ pub fn process_output(process_id: &str, since_line_id: &str) -> Result<String, B
                 proc.last_access_ms = now_ms();
                 let since = if unread { proc.read_cursor } else { since_line_id.parse().unwrap_or(0) };
                 let done = proc.readers_open.load(Ordering::SeqCst) == 0;
-                (Arc::clone(&proc.stdout_buf), Arc::clone(&proc.stderr_buf), since, proc.exit_code, done)
+                (Arc::clone(&proc.output), since, proc.exit_code, done)
             }
             None => {
                 let since: u64 = since_line_id.parse().unwrap_or(0);
@@ -592,25 +659,25 @@ pub fn process_output(process_id: &str, since_line_id: &str) -> Result<String, B
         }
     };
 
-    let mut lines = Vec::new();
-    for buf in [&stdout_buf, &stderr_buf] {
-        let buf = buf.lock().unwrap();
-        for ol in buf.iter() {
-            if ol.id > since {
-                lines.push(json!({
-                    "id": ol.id,
-                    "type": ol.stream,
-                    "text": ol.text,
-                    "ts": ol.timestamp_ms,
-                    "nl": ol.nl,
-                }));
-            }
-        }
-    }
-
-    lines.sort_by_key(|l| l["id"].as_u64().unwrap_or(0));
-    let last_id = lines.last().and_then(|l| l["id"].as_u64()).unwrap_or(since);
-    let dropped = lines.first().and_then(|l| l["id"].as_u64()).map(|first| first.saturating_sub(since + 1)).unwrap_or(0);
+    // One buffer, ids contiguous and ascending: the lines lost between the
+    // cursor and the first one returned are exactly those evicted.
+    // Copied out under the buffer lock, serialized after it is released, so
+    // the reader threads and concurrent polls of the same process are not
+    // held up by the JSON work.
+    let picked: Vec<(u64, &'static str, String, u64, bool)> = {
+        let buf = output.lock().unwrap();
+        let start = match buf.lines.front() {
+            Some(f) if since >= f.id => (since - f.id + 1) as usize,
+            _ => 0,
+        };
+        buf.lines.range(start.min(buf.lines.len())..).map(|ol| (ol.id, ol.stream, ol.text.clone(), ol.timestamp_ms, ol.nl)).collect()
+    };
+    let last_id = picked.last().map(|l| l.0).unwrap_or(since);
+    let dropped = picked.first().map(|l| l.0.saturating_sub(since + 1)).unwrap_or(0);
+    let lines: Vec<serde_json::Value> = picked
+        .into_iter()
+        .map(|(id, stream, text, ts, nl)| json!({"id": id, "type": stream, "text": text, "ts": ts, "nl": nl}))
+        .collect();
     if unread {
         if let Some(proc) = registry().lock().unwrap().get_mut(process_id) {
             proc.read_cursor = proc.read_cursor.max(last_id);
@@ -627,38 +694,53 @@ pub fn process_output(process_id: &str, since_line_id: &str) -> Result<String, B
     .to_string())
 }
 
+const NOT_READING: &str = "process is not reading input";
+
 /// Write input to a managed process's stdin.
+///
+/// The pipe is taken out of the entry and written from a helper thread: a
+/// process that is not reading its stdin fills the pipe and blocks the write,
+/// which must stall neither the Registry nor the caller (a pooled DuckDB
+/// connection). After INPUT_WRITE_TIMEOUT the call returns an error while the
+/// thread keeps writing as the process reads (or fails once it exits) and
+/// then puts the pipe back; until then a further input is refused.
 pub fn process_input(process_id: &str, input_text: &str) -> Result<String, Box<dyn Error>> {
     use std::io::Write;
-    // The pipe is taken out of the entry and written with the Registry lock
-    // released: a process that is not reading its stdin fills the pipe and
-    // blocks the write, which must not stall every other process_* call.
-    let (mut stdin, raw) = {
+    let (mut stdin, raw, pid) = {
         let mut reg = registry().lock().unwrap();
         let Some(proc) = reg.get_mut(process_id) else {
             return Err(format!("Process not found: {process_id}").into());
         };
         proc.last_access_ms = now_ms();
         match proc.stdin.take() {
-            Some(s) => (s, proc.raw_stdin),
-            None => return Err("Process stdin not available".into()),
+            Some(s) => (s, proc.raw_stdin, proc.child.id()),
+            None => return Err(format!("{NOT_READING} (an earlier write is still pending)").into()),
         }
     };
-    let result = stdin
-        .write_all(input_text.as_bytes())
-        .map_err(|e| format!("Failed to write to stdin: {e}"))
-        .and_then(|_| {
-            if raw {
-                Ok(())
-            } else {
-                stdin.write_all(b"\n").map_err(|e| format!("Failed to write newline: {e}"))
-            }
-        })
-        .and_then(|_| stdin.flush().map_err(|e| format!("Failed to flush stdin: {e}")));
-    if let Some(proc) = registry().lock().unwrap().get_mut(process_id) {
-        proc.stdin = Some(stdin);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = process_id.to_string();
+    let mut bytes = input_text.as_bytes().to_vec();
+    if !raw {
+        bytes.push(b'\n');
     }
-    result?;
+    std::thread::spawn(move || {
+        let result = stdin
+            .write_all(&bytes)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("Failed to write to stdin: {e}"));
+        // Back into the entry it came from, not a process started since
+        // under the same id.
+        if let Some(proc) = registry().lock().unwrap().get_mut(&id) {
+            if proc.child.id() == pid && proc.stdin.is_none() {
+                proc.stdin = Some(stdin);
+            }
+        }
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(INPUT_WRITE_TIMEOUT) {
+        Ok(result) => result?,
+        Err(_) => return Err(format!("{NOT_READING} (the write did not complete in {}s)", INPUT_WRITE_TIMEOUT.as_secs()).into()),
+    }
     Ok(json!({"ok": true}).to_string())
 }
 

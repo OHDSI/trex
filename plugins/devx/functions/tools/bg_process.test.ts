@@ -203,7 +203,7 @@ Deno.test("BashStart: runs like Bash — workspace cwd, scratch env, own group, 
   assertEquals(p.config.idle_timeout_ms, BG_IDLE_TIMEOUT_MS);
   assertEquals(p.config.max_lifetime_ms, BG_MAX_LIFETIME_MS);
   assertEquals(p.config.limits, [
-    { prefix: BG_PREFIX, max: BG_MAX_TOTAL },
+    { prefix: BG_PREFIX, max: BG_MAX_TOTAL, shared: true },
     { prefix: `${BG_PREFIX}s-sess-A:`, max: BG_MAX_PER_SESSION },
   ]);
   assertEquals(p.config.label, "npm run dev -- --port 4000");
@@ -503,4 +503,247 @@ Deno.test("duckdbBackend: a process the manager no longer has reads as gone", as
   } finally {
     restore();
   }
+});
+
+// ---------------------------------------------------------------------------
+// A persistent shell or REPL would let one command be split across BashInput
+// calls, each checked alone (the escalate floor and the default-branch push
+// rule never see `git push origin main` whole), and it keeps aliases,
+// functions, cwd and env between calls. BashStart refuses them.
+
+const BARE = [
+  "sh",
+  "bash",
+  "/bin/bash",
+  "bash -i",
+  "bash -l",
+  "bash -s",
+  "sh -",
+  "dash",
+  "zsh",
+  "ksh",
+  "fish",
+  "busybox sh",
+  "FOO=1 bash",
+  "env bash",
+  "env -i PATH=/bin sh",
+  "env -S 'python3 -i'",
+  "exec sh",
+  "nohup bash",
+  "stdbuf -oL sh",
+  "timeout 600 python3",
+  "timeout -s KILL 600 sh",
+  "nice -n 5 node",
+  "command sh",
+  "\\sh",
+  '"$SHELL"',
+  "python",
+  "python3",
+  "python3.12 -u",
+  "python -i",
+  "python3 -i script.py",
+  "python3 -",
+  "python3 -m code",
+  "python3 -m pdb app.py",
+  "python3 /dev/stdin",
+  "ipython",
+  "node",
+  "node -i",
+  "node --interactive",
+  "node inspect app.js",
+  "deno",
+  "deno repl",
+  "bun repl",
+  "irb",
+  "ruby",
+  "perl",
+  "perl -de0",
+  "php -a",
+  "psql",
+  "psql -h localhost -U postgres mydb",
+  "mysql -u root",
+  "sqlite3 app.db",
+  "duckdb",
+  "duckdb data.db",
+  "redis-cli",
+  "redis-cli -h localhost -p 6379",
+  "mongosh",
+  "mongo mongodb://localhost/test",
+  "ssh host",
+  "ssh -p 2222 user@host",
+  "ssh host bash",
+  "telnet host 23",
+  "nc host 4444",
+  "R",
+  "julia",
+  "ghci",
+  "lua",
+  "su",
+  "su - root",
+  "sudo -i",
+  "sudo -u app bash",
+  "script -q /dev/null",
+  "chroot /srv/root",
+  "cd app && bash",
+  "true; sh",
+  "cat | sh",
+  "cat | python3",
+  "echo hi && (bash)",
+  "{ sh; }",
+  "x=$(sh)",
+  "if true; then sh; fi",
+  "bash -c 'sh'",
+  "sh -c \"cd /tmp && python3\"",
+  'while read l; do eval "$l"; done',
+  "while read -r l; do $l; done",
+  "xargs -n1 sh -c",
+  "xargs rm -rf",
+  "poetry run python",
+  "uv run python3",
+  "npx ts-node",
+  "python manage.py shell",
+  "rails console",
+  "docker run -it ubuntu",
+  "docker exec -i web bash",
+  "kubectl exec -it pod -- sh",
+  "awk '{ system($0) }'",
+];
+
+const PROGRAMS = [
+  "npm run dev",
+  "npm test -- --watch",
+  "pnpm dev --port 4000",
+  "vite --host",
+  "python3 -m http.server 8000",
+  "python3 app.py",
+  "python -c 'print(1)'",
+  "python3 -u -m pytest -x",
+  "node server.js",
+  "node -e 'setInterval(()=>{},1000)'",
+  "deno run -A main.ts",
+  "deno task dev",
+  "bun run dev",
+  "sh -c 'npm run dev'",
+  "bash scripts/dev.sh",
+  "bash -lc 'cargo watch -x test'",
+  "sh ./start.sh --port 3000",
+  "cd app && npm run dev",
+  "FOO=1 npm start",
+  "env NODE_ENV=test npm test",
+  "timeout 600 npm test",
+  "psql -c 'select 1'",
+  "psql -f migrate.sql mydb",
+  "psql mydb < dump.sql",
+  "mysql -e 'select 1'",
+  "sqlite3 app.db 'select 1'",
+  "duckdb -c 'select 1'",
+  "redis-cli ping",
+  "redis-cli -h localhost monitor",
+  "mongosh --eval 'db.stats()'",
+  "ssh host uptime",
+  "ssh -N -L 5432:localhost:5432 host",
+  "ruby script.rb",
+  "ruby -e 'puts 1'",
+  "perl -e 'print 1'",
+  "php -S localhost:8000",
+  "php artisan serve",
+  "lua script.lua",
+  "Rscript analysis.R",
+  "julia script.jl",
+  "cargo watch -x run",
+  "git log --oneline",
+  "tail -f log.txt",
+  "npx vite",
+  "uv run pytest",
+  "poetry run python app.py",
+  "python3 <<'EOF'\nimport sys\nprint(1)\nEOF",
+  "cat <<EOF > notes.txt\nsh\nbash -i\nEOF\nnpm run dev",
+  "echo 'run sh to start' && npm run dev",
+  "docker run --rm -p 8080:80 nginx",
+  "docker compose up",
+  "make watch",
+  "pytest -x # then sh",
+  "xargs -a files.txt rm",
+  "find . -name '*.ts' | xargs wc -l < /dev/null",
+  "awk '{ print $1 }' access.log",
+  "yes | npx create-vite app",
+];
+
+for (const command of BARE) {
+  Deno.test(`BashStart refuses a bare interactive shell or REPL: ${JSON.stringify(command)}`, async () => {
+    const { backend, bashStart } = setup();
+    const out = await bashStart.execute({ command }, ctxFor("s1"));
+    assertMatch(out, /^Error: /, out);
+    assertStringIncludes(out, "Use Bash");
+    assertEquals(backend.procs.size, 0, "nothing may be started");
+  });
+}
+
+for (const command of PROGRAMS) {
+  Deno.test(`BashStart still starts a program: ${JSON.stringify(command)}`, async () => {
+    const { backend, bashStart } = setup();
+    backend.nextProgram = {};
+    const out = await bashStart.execute({ command, wait_seconds: 0 }, ctxFor("s1"));
+    assert(!out.startsWith("Error"), out);
+    assertEquals(backend.procs.size, 1);
+  });
+}
+
+Deno.test("BashInput refuses a trailing line continuation (a command split across calls)", async () => {
+  const { backend, bashStart, bashInput } = setup();
+  backend.nextProgram = {};
+  const id = idOf(await bashStart.execute({ command: "node prompt.js", wait_seconds: 0 }, ctxFor("s1")));
+  for (const text of ["git push origin \\", "git push origin \\\n", "sudo \\\r\n", "a \\\\\\"]) {
+    const out = await bashInput.execute({ id, text }, ctxFor("s1"));
+    assertMatch(out, /^Error: /, `${JSON.stringify(text)} -> ${out}`);
+  }
+  // An escaped backslash is not a continuation.
+  const ok = await bashInput.execute({ id, text: "C:\\\\" }, ctxFor("s1"));
+  assert(!ok.startsWith("Error"), ok);
+  assertEquals([...backend.procs.values()][0].inputs, ["C:\\\\\n"]);
+});
+
+Deno.test("the split-command bypasses from the review are closed at BashStart", async () => {
+  const { backend, bashStart } = setup();
+  // BashStart `sh`, then BashInput "g" (newline:false) + "it push origin main";
+  // a trailing-backslash continuation; "su" + "do rm -rf". Each needs a shell
+  // reading BashInput, which can no longer be started.
+  for (const command of ["sh", "bash", "sh -i", "env sh", "exec bash -l"]) {
+    const out = await bashStart.execute({ command }, ctxFor("s1"));
+    assertMatch(out, /^Error: /, out);
+  }
+  assertEquals(backend.procs.size, 0);
+});
+
+Deno.test("cancellation: a turn aborted while BashStart is starting stops the new process", async () => {
+  const { backend, bashStart } = setup();
+  backend.nextProgram = {};
+  const ac = new AbortController();
+  // The abort lands after watchTurnAbort's stopPrefix ran (nothing to stop
+  // yet) but before the process manager registered the process.
+  const realStart = backend.start.bind(backend);
+  backend.start = async (rid, config) => {
+    ac.abort("turn cancelled by user");
+    await new Promise((r) => setTimeout(r, 0));
+    await realStart(rid, config);
+  };
+  const out = await bashStart.execute({ command: "npm run dev", wait_seconds: 30 }, ctxFor("s1", { signal: ac.signal }));
+  assertMatch(out, /cancel/i);
+  assertEquals(backend.procs.size, 0, "the process outlived its aborted turn");
+});
+
+Deno.test("BashStart: the server-wide cap is reported without the session's list", async () => {
+  const { backend, bashStart } = setup();
+  backend.startError = "too many background processes on this server; try again later";
+  const out = await bashStart.execute({ command: "npm test", wait_seconds: 0 }, ctxFor("s1"));
+  assertStringIncludes(out, "try again later");
+});
+
+Deno.test("BashStart: passes an output byte cap and marks the server-wide limit shared", async () => {
+  const { backend, bashStart } = setup();
+  backend.nextProgram = {};
+  await bashStart.execute({ command: "npm run dev", wait_seconds: 0 }, ctxFor("s1"));
+  const [p] = [...backend.procs.values()];
+  assertEquals(p.config.max_buffer_bytes, 1024 * 1024);
+  assertEquals((p.config.limits as any[])[0].shared, true);
 });

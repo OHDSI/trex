@@ -9,8 +9,11 @@ const PATCH_TOOLS = new Set(["ApplyPatch"]);
 
 // Tools that run a shell command, and the input field holding it: devx's
 // background-process tools (functions/tools/bg_process.ts) start a command
-// (BashStart) or write a line to a running one, possibly a shell (BashInput).
-// They key, escalate and get reviewed exactly like Bash.
+// (BashStart) or write a line to a running one (BashInput). They key, escalate
+// and get reviewed exactly like Bash. A BashInput is keyed on its text alone
+// (the gate never sees the process behind the id), which is why BashStart
+// refuses bare shells and REPLs, and why approval-policy.ts lets no sticky
+// "always" answer a BashInput.
 const SHELL_COMMAND_FIELD: Record<string, string> = { Bash: "command", BashStart: "command", BashInput: "text" };
 
 /** The shell command a call runs, for Bash and the tools that run like it. */

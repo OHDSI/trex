@@ -148,13 +148,167 @@ fn prefix_limit_refuses_a_live_process_over_the_cap() {
     start_bg("t-bg-lim:a", "sleep 30\n", limits.clone()).unwrap();
     let err = start_bg("t-bg-lim:b", "sleep 30\n", limits.clone()).unwrap_err().to_string();
     assert!(err.contains("limit"), "{err}");
-    // An exited process does not count.
     process_stop("t-bg-lim:a", "").unwrap();
-    start_bg("t-bg-lim:c", "exit 0\n", limits.clone()).unwrap();
-    read_to_end("t-bg-lim:c");
-    start_bg("t-bg-lim:d", "sleep 30\n", limits).unwrap();
+    // An exited process still counts until it is removed: its buffered
+    // output is held until read, so exited-but-unread entries cannot pile up.
+    start_bg("t-bg-lim:c", "echo out; exit 0\n", limits.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s: Value = serde_json::from_str(&process_status("t-bg-lim:c", "").unwrap()).unwrap();
+        if !s["exit_code"].is_null() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let err = start_bg("t-bg-lim:d", "sleep 30\n", limits.clone()).unwrap_err().to_string();
+    assert!(err.contains("limit"), "an exited, unread process must take a slot: {err}");
     process_stop("t-bg-lim:c", "").unwrap();
+    start_bg("t-bg-lim:d", "sleep 30\n", limits).unwrap();
     process_stop("t-bg-lim:d", "").unwrap();
+}
+
+#[test]
+fn shared_limit_refuses_without_revealing_counts() {
+    let limits = json!({"limits": [{"prefix": "t-bg-shared:", "max": 1, "shared": true}]});
+    start_bg("t-bg-shared:a", "sleep 30\n", limits.clone()).unwrap();
+    let err = start_bg("t-bg-shared:b", "sleep 30\n", limits).unwrap_err().to_string();
+    assert_eq!(err, "too many background processes on this server; try again later");
+    process_stop("t-bg-shared:a", "").unwrap();
+}
+
+#[test]
+fn fully_read_exited_processes_are_reaped_after_a_grace() {
+    let id = "t-bg-finished:a";
+    let other = "t-bg-finished:unread";
+    start_bg(id, "echo done\n", json!({"idle_timeout_ms": 3_600_000})).unwrap();
+    start_bg(other, "echo done\n", json!({"idle_timeout_ms": 3_600_000})).unwrap();
+    read_to_end(id);
+    // Exited too, but its output is still unread.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s: Value = serde_json::from_str(&process_status(other, "").unwrap()).unwrap();
+        if !s["exit_code"].is_null() && s["output_done"].as_bool() == Some(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Within the grace it stays, so a reader can still fetch the exit code.
+    reap_expired(now_ms());
+    let listed: Value = serde_json::from_str(&process_list("t-bg-finished:", "").unwrap()).unwrap();
+    assert_eq!(listed["processes"].as_array().unwrap().len(), 2, "{listed}");
+    reap_expired(now_ms() + FINISHED_GRACE_MS + 1_000);
+    let listed: Value = serde_json::from_str(&process_list("t-bg-finished:", "").unwrap()).unwrap();
+    let ids: Vec<&str> = listed["processes"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![other], "only the fully-read one is reaped");
+    process_stop(other, "").unwrap();
+}
+
+#[test]
+fn output_is_capped_in_bytes() {
+    let id = "t-bg-bytes:a";
+    start_bg(
+        id,
+        "i=0; while [ $i -lt 100 ]; do printf '%01000d\\n' $i; i=$((i+1)); done\n",
+        json!({"partial_lines": false, "max_buffer_bytes": 10_000}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s: Value = serde_json::from_str(&process_status(id, "").unwrap()).unwrap();
+        if !s["exit_code"].is_null() && s["output_done"].as_bool() == Some(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let v = read(id);
+    let lines = v["lines"].as_array().unwrap();
+    let bytes: usize = lines.iter().map(|l| l["text"].as_str().unwrap().len()).sum();
+    assert!(bytes <= 10_000, "kept {bytes} bytes");
+    assert_eq!(lines.len() as u64 + v["dropped"].as_u64().unwrap(), 100, "every line is either kept or counted");
+    process_stop(id, "").unwrap();
+}
+
+#[test]
+fn dropped_counts_lines_lost_from_either_stream() {
+    // One early stderr line, then a flood on stdout: the eviction must be
+    // counted although the oldest line returned is not the oldest one lost.
+    let id = "t-bg-drop2:a";
+    start_bg(
+        id,
+        "echo first >&2; i=0; while [ $i -lt 3000 ]; do echo line$i; i=$((i+1)); done\n",
+        json!({"partial_lines": false}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s: Value = serde_json::from_str(&process_status(id, "").unwrap()).unwrap();
+        if !s["exit_code"].is_null() && s["output_done"].as_bool() == Some(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let v = read(id);
+    let kept = v["lines"].as_array().unwrap().len() as u64;
+    assert_eq!(kept + v["dropped"].as_u64().unwrap(), 3001, "{} kept, {} dropped", kept, v["dropped"]);
+    process_stop(id, "").unwrap();
+}
+
+#[test]
+fn input_to_a_process_that_does_not_read_returns_instead_of_blocking() {
+    let id = "t-bg-stdin:a";
+    start_bg(id, "sleep 10\n", json!({})).unwrap();
+    let big = "x".repeat(300_000);
+    let t0 = Instant::now();
+    let err = process_input(id, &big).unwrap_err().to_string();
+    let took = t0.elapsed();
+    assert!(err.contains("not reading input"), "{err}");
+    assert!(took < Duration::from_secs(4), "blocked for {took:?}");
+    // While that write is pending, a further input is refused, not queued.
+    let err = process_input(id, "y\n").unwrap_err().to_string();
+    assert!(err.contains("not reading input"), "{err}");
+    process_stop(id, "").unwrap();
+}
+
+#[test]
+fn a_concurrent_start_of_the_same_id_kills_the_process_it_replaces() {
+    let id = "t-bg-same:a";
+    let path = script("same", "sleep 30\n");
+    let cfg = json!({"path": "/tmp", "command": format!("sh {path}"), "process_group": true}).to_string();
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let cfg = cfg.clone();
+            thread::spawn(move || {
+                let r: Value = serde_json::from_str(&process_start(id, &cfg).unwrap()).unwrap();
+                r["pid"].as_i64().unwrap() as i32
+            })
+        })
+        .collect();
+    let pids: Vec<i32> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let listed: Value = serde_json::from_str(&process_list(id, "").unwrap()).unwrap();
+    let kept = listed["processes"][0]["pid"].as_i64().unwrap() as i32;
+    for pid in pids.iter().filter(|&&p| p != kept) {
+        assert!(wait_dead(*pid), "replaced process {pid} still running");
+    }
+    assert!(alive(kept));
+    process_stop(id, "").unwrap();
+}
+
+#[test]
+fn a_leader_reaped_elsewhere_reads_as_exited_and_its_group_is_left_alone() {
+    let id = "t-bg-reaped:a";
+    let started: Value = serde_json::from_str(&start_bg(id, "exit 0\n", json!({})).unwrap()).unwrap();
+    let pid = started["pid"].as_i64().unwrap() as i32;
+    // Reap the leader behind the process manager's back.
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(leader_state(pid as u32), Leader::Gone);
+    let (_, last) = read_to_end(id);
+    assert_eq!(last["exit_code"].as_i64(), Some(-1), "an exit whose status was lost");
+    process_stop(id, "").unwrap();
 }
 
 #[test]
@@ -199,7 +353,7 @@ fn dropped_lines_are_counted() {
     let id = "t-bg-drop:a";
     start_bg(
         id,
-        "i=0; while [ $i -lt 1500 ]; do echo line$i; i=$((i+1)); done\n",
+        "i=0; while [ $i -lt 2500 ]; do echo line$i; i=$((i+1)); done\n",
         json!({"partial_lines": false}),
     )
     .unwrap();
@@ -214,7 +368,7 @@ fn dropped_lines_are_counted() {
     }
     let v = read(id);
     assert_eq!(v["dropped"].as_u64(), Some(500), "{}", v["dropped"]);
-    assert_eq!(v["lines"].as_array().unwrap().len(), 1000);
+    assert_eq!(v["lines"].as_array().unwrap().len(), 2000);
     assert_eq!(v["lines"][0]["text"], "line500");
     process_stop(id, "").unwrap();
 }

@@ -212,8 +212,19 @@ pub(crate) fn kill_group(pid: u32) {
     }
 }
 
-/// True once `pid` has exited, without reaping it (WNOWAIT).
-pub(crate) fn has_exited(pid: u32) -> bool {
+/// A process-group leader, as seen without reaping it (WNOWAIT).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Leader {
+    Running,
+    /// Exited but not yet reaped: the zombie still holds the pid, so the group
+    /// id cannot have been recycled and killing the group is safe.
+    Exited,
+    /// Already reaped by someone else (ECHILD). Its pid, and so the group id,
+    /// may now belong to an unrelated process: never signal it.
+    Gone,
+}
+
+pub(crate) fn leader_state(pid: u32) -> Leader {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let rc = libc::waitid(
@@ -222,8 +233,20 @@ pub(crate) fn has_exited(pid: u32) -> bool {
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
+        if rc == -1 {
+            // EINTR and the like: look again on the next call.
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                Leader::Gone
+            } else {
+                Leader::Running
+            };
+        }
         // WNOHANG leaves si_pid at 0 while the child is still running.
-        rc == -1 || info.si_pid() != 0
+        if info.si_pid() != 0 {
+            Leader::Exited
+        } else {
+            Leader::Running
+        }
     }
 }
 
@@ -255,12 +278,17 @@ pub fn run_command_with_timeout(
 
     let mut timed_out = false;
     let status = loop {
-        if has_exited(child.id()) {
-            // The leader is a zombie, not yet reaped, so its pid (= pgid)
-            // can't be recycled: kill the background jobs it left in its
-            // group so they neither outlive the command nor hold the pipes.
-            kill_group(child.id());
-            break child.wait().ok();
+        match leader_state(child.id()) {
+            Leader::Exited => {
+                // The leader is a zombie, not yet reaped, so its pid (= pgid)
+                // can't be recycled: kill the background jobs it left in its
+                // group so they neither outlive the command nor hold the pipes.
+                kill_group(child.id());
+                break child.wait().ok();
+            }
+            // Reaped elsewhere: the pgid may be recycled, so no group kill.
+            Leader::Gone => break child.wait().ok(),
+            Leader::Running => {}
         }
         if Instant::now() >= deadline {
             timed_out = true;
