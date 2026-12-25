@@ -299,7 +299,8 @@ Deno.test("security review: runs on eve and returns the findings its reply carri
       const done = frames.find((f) => f.type === "review_done");
       assertEquals(frames.some((f) => f.type === "review_error"), false);
       assertEquals((done?.review as { findings: unknown[] }).findings, [
-        { title: "Hardcoded key", level: "high", description: "main.ts embeds an API key." },
+        // reviewTarget: which tree the review ran on (task_review.ts reviewTargetKey).
+        { title: "Hardcoded key", level: "high", description: "main.ts embeds an API key.", reviewTarget: "shared" },
       ]);
       assertEquals((done?.review as { denials: unknown[] }).denials, []);
 
@@ -558,8 +559,8 @@ function taskGit(diff: string): Record<string, string> {
     "git log -1 --format": "abc1234|2026-12-20T00:00:00Z",
     "git rev-list --count": "0",
     "--abbrev-ref HEAD": `claw/${TASK}`,
-    "git diff abc1234": diff,
-    "git ls-files --others": "",
+    "diff abc1234": diff,
+    "ls-files --others": "",
   };
 }
 
@@ -678,6 +679,34 @@ Deno.test("a review that ended without a reply is an error marked incomplete, an
       assertEquals(err?.incomplete, true);
       assertStringIncludes(String(err?.error), "did not complete");
       assertEquals(db.calls.some((q) => q.includes("INSERT INTO devx.agent_results")), false);
+    });
+  });
+});
+
+Deno.test("a task code review is reminded only of this task's previous in-change findings", async () => {
+  await withWorkspace(async () => {
+    await makeTaskWorktree();
+    const db = makeFakeDb(OPENAI_ROW);
+    const prev = [
+      { title: "Still in this task", level: "high", description: "x", reviewTarget: `task:${TASK}`, inDiff: true },
+      { title: "Outside this change", level: "high", description: "x", reviewTarget: `task:${TASK}`, inDiff: false },
+      { title: "Another task", level: "high", description: "x", reviewTarget: "task:other" },
+    ];
+    const sql = (q: string, p?: unknown[]) =>
+      q.includes("SELECT findings, created_at FROM devx.agent_results")
+        ? Promise.resolve({ rows: [{ findings: JSON.stringify(prev), created_at: "2026-12-20" }] })
+        : db.sql(q, p);
+    await withGit(taskGit("diff --git a/feature.ts b/feature.ts\n+export const feature = 1;"), async () => {
+      await withEve(turnEvents(`Nothing wrong.\n${REVIEW_COMPLETE_MARKER}`), async (calls) => {
+        const res = await handleSecurityRoutes(`/apps/${APP}/code/review`, "POST", taskReviewRequest(), USER, sql, CORS);
+        await sseFrames(res);
+        const turn = JSON.parse(calls.find((c) => c.method === "POST" && c.url.endsWith("/s-rev"))!.body);
+        assertStringIncludes(turn.message, "Still in this task");
+        assert(!turn.message.includes("Outside this change"), "inDiff:false findings must not be fed back");
+        assert(!turn.message.includes("Another task"), "other targets' findings must not be fed back");
+        assert(!turn.message.includes("MUST appear"), "no MUST for a change-scoped review");
+        assert(!turn.message.includes("explore the codebase in depth"));
+      });
     });
   });
 });

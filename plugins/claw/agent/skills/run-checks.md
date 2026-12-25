@@ -22,7 +22,10 @@ with `postPlan` (title e.g. "Security review", the result's `report` as
 verdict (patch is correct/incorrect, confidence, one-line why) first, then the
 findings above the confidence threshold, most severe first, with the rest only
 counted — post it as given rather than re-listing `findings`. Only
-`status: "complete"` with no findings is a clean review. `incomplete` (the
+`clean: true` (a complete review that reported no findings at all) is a clean
+review — an empty `findings` list alone is not: every finding may have been
+filtered out as low-confidence or outside the change, and `omitted` counts
+those. `incomplete` (the
 review stopped before reporting — no reply, step limit, timeout) and
 `no_changes` (nothing on the task's worktree to review) are NEVER "0 findings".
 

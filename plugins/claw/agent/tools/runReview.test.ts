@@ -272,3 +272,66 @@ Deno.test("probe proceeds normally without a decline", async () => {
   assertEquals(await probeSkipFromLedger(undefined, "s1"), null);
   assertEquals(await probeSkipFromLedger(() => Promise.reject(new Error("x")), "s1"), null);
 });
+
+// ── Review fixes: P0/P1 outside the diff, the length cap, clean, Discord ───
+
+Deno.test("a P0/P1 finding outside the diff is listed, marked as outside the change; lower ones are counted", () => {
+  const { shown, omitted } = selectFindings([
+    F({ title: "p1 elsewhere", priority: "P1", confidence: 0.9, inDiff: false, file: "src/x.ts" }),
+    F({ title: "p0 elsewhere", level: "critical", inDiff: false }),
+    F({ title: "p2 elsewhere", priority: "P2", confidence: 0.9, inDiff: false }),
+  ], 0.5);
+  assertEquals(shown.map((f) => f.title), ["p0 elsewhere", "p1 elsewhere"]);
+  assertEquals(omitted, { lowConfidence: 0, outsideChange: 1 });
+  const report = reviewReport({ kind: "code", status: "complete", findings: shown, counts: { critical: 1, high: 1, medium: 1 }, omitted });
+  assertStringIncludes(report, "p1 elsewhere");
+  assertStringIncludes(report, "outside the change");
+});
+
+Deno.test("the report never exceeds 1800 chars, even with a huge verdict explanation and notes", () => {
+  const findings = Array.from({ length: 12 }, (_, i) =>
+    F({ title: `Issue ${i} ${"t".repeat(70)}`, priority: "P2", confidence: 0.9, file: `src/${"d/".repeat(40)}f${i}.ts`, description: "x".repeat(1000) })
+  );
+  const report = reviewReport({
+    kind: "code",
+    status: "complete",
+    findings,
+    counts: { medium: 12 },
+    omitted: { lowConfidence: 3, outsideChange: 4 },
+    overall: { correctness: "incorrect", confidence: 0.7, explanation: "e".repeat(3000) },
+  });
+  assert(report.length <= 1800, `report is ${report.length} chars`);
+  assertStringIncludes(report, "- [P2] Issue 0");
+  assertStringIncludes(report, "lower-confidence");
+  assertStringIncludes(report, "outside the change");
+});
+
+Deno.test("a complete review whose findings were all filtered out is not clean", async () => {
+  const { f } = recordingFetch(() =>
+    sse([{ type: "code_review_done", review: { id: "r1", findings: [F({ confidence: 0.1 })] } }])
+  );
+  const r = await runReviewCore("app-1", "code", "u1", f, { mint, minConfidence: 0.5 });
+  assertEquals(r.status, "complete");
+  assertEquals(r.findings, []);
+  assertEquals(r.clean, false);
+  const { f: f2 } = recordingFetch(() => sse([{ type: "code_review_done", review: { id: "r2", findings: [] } }]));
+  assertEquals((await runReviewCore("app-1", "code", "u1", f2, { mint })).clean, true);
+});
+
+Deno.test("posted text cannot ping people or break out of code formatting", () => {
+  const report = reviewReport({
+    kind: "code",
+    status: "complete",
+    findings: [F({
+      title: "Ping <@123> and <@&456> in <#789> @everyone",
+      priority: "P1",
+      file: "src/we`ird.ts",
+      description: "Bad: ```js\nboom()\n``` then @here",
+    })],
+    counts: { high: 1 },
+    overall: { correctness: "incorrect", explanation: "see <@!42>" },
+  });
+  for (const bad of ["<@123>", "<@&456>", "<#789>", "<@!42>", "@everyone", "@here", "```", "we`ird"]) {
+    assert(!report.includes(bad), `report contains ${bad}: ${report}`);
+  }
+});

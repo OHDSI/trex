@@ -78,7 +78,10 @@ export function priorityOf(f: ReviewFinding): string | null {
 /**
  * The findings worth listing to the team, most severe first (then most
  * confident), and how many were left out: below `minConfidence`, or located
- * outside the reviewed change. A finding with no confidence is kept.
+ * outside the reviewed change. A finding with no confidence is kept. A P0/P1
+ * finding is never hidden just for being outside the change — the overlap
+ * check is a heuristic, and a blocker is worth a look; it is listed, and the
+ * report marks it as outside the change.
  */
 export function selectFindings(
   findings: ReviewFinding[],
@@ -87,7 +90,8 @@ export function selectFindings(
   const omitted: OmittedFindings = { lowConfidence: 0, outsideChange: 0 };
   const shown: ReviewFinding[] = [];
   for (const f of findings) {
-    if (f.inDiff === false) omitted.outsideChange++;
+    const blocker = /^P[01]$/.test(priorityOf(f) ?? "");
+    if (f.inDiff === false && !blocker) omitted.outsideChange++;
     else if (typeof f.confidence === "number" && f.confidence < minConfidence) omitted.lowConfidence++;
     else shown.push(f);
   }
@@ -118,6 +122,9 @@ export interface RunReviewResult {
   overall?: ReviewOverall;
   /** Findings not in `findings`, by reason. */
   omitted?: OmittedFindings;
+  /** True only for a complete review that reported NO findings at all —
+   * an empty `findings` list can also mean every finding was filtered out. */
+  clean?: boolean;
   error?: string;
   /** What was reviewed: the task's own worktree, or the shared app workspace. */
   target?: "task-worktree" | "shared";
@@ -132,6 +139,11 @@ export interface RunReviewResult {
 const TASK_SCOPED_KINDS: ReadonlySet<ReviewKind> = new Set(["code", "security"]);
 
 export function reviewReport(r: Omit<RunReviewResult, "report">): string {
+  const s = discordSafe(rawReviewReport(r));
+  return s.length > MAX_REPORT_CHARS ? `${s.slice(0, MAX_REPORT_CHARS - 1)}…` : s;
+}
+
+function rawReviewReport(r: Omit<RunReviewResult, "report">): string {
   const name = r.kind === "docs" ? "docs update" : `${r.kind} review`;
   const where = r.target === "shared" && r.targetNote
     ? ` (ran on the shared app workspace, not the task's worktree: ${r.targetNote})`
@@ -153,6 +165,28 @@ export function reviewReport(r: Omit<RunReviewResult, "report">): string {
 const MAX_REPORT_CHARS = 1800;
 const MAX_LISTED = 8;
 const MAX_SNIPPET = 220;
+const MAX_EXPLANATION = 300;
+const MAX_TITLE = 120;
+// Room kept for the closing notes line while findings are listed.
+const NOTES_RESERVE = 200;
+
+function clip(s: string, max: number): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+/**
+ * Text posted to a shared Discord thread comes from model output (titles,
+ * bodies, file names). Defence in depth beside allowed_mentions: no user,
+ * role or channel mention syntax, no @everyone/@here, and no code fence that
+ * would swallow the rest of the message.
+ */
+export function discordSafe(s: string): string {
+  return s
+    .replace(/`{3,}/g, "'".repeat(3))
+    .replace(/<(@[!&]?|#)/g, "<\u200b$1")
+    .replace(/@(everyone|here)/gi, "@\u200b$1");
+}
 
 /** The first sentence-ish of a finding's body, minus markdown labels. */
 function snippet(description: string): string {
@@ -164,12 +198,13 @@ function snippet(description: string): string {
 function findingLine(f: ReviewFinding): string {
   const p = priorityOf(f);
   const loc = f.file
-    ? `\`${f.file}${f.lines ? `:${f.lines.start === f.lines.end ? f.lines.start : `${f.lines.start}-${f.lines.end}`}` : ""}\``
+    ? `\`${f.file.replace(/`/g, "'")}${f.lines ? `:${f.lines.start === f.lines.end ? f.lines.start : `${f.lines.start}-${f.lines.end}`}` : ""}\``
     : null;
   const meta = [loc, typeof f.confidence === "number" ? `confidence ${f.confidence.toFixed(2)}` : null]
     .filter(Boolean).join(", ");
   const body = snippet(f.description ?? "");
-  return `- ${p ? `[${p}] ` : ""}${f.title}${meta ? ` (${meta})` : ""}${body ? `: ${body}` : ""}`;
+  const outside = f.inDiff === false ? " — outside the change" : "";
+  return `- ${p ? `[${p}] ` : ""}${clip(f.title ?? "", MAX_TITLE)}${meta ? ` (${meta})` : ""}${outside}${body ? `: ${body}` : ""}`;
 }
 
 function completeReport(name: string, r: Omit<RunReviewResult, "report">, where: string): string {
@@ -182,7 +217,7 @@ function completeReport(name: string, r: Omit<RunReviewResult, "report">, where:
 
   let head: string;
   if (verdict) {
-    const explanation = o!.explanation ? ` ${o!.explanation}` : "";
+    const explanation = o!.explanation ? ` ${clip(o!.explanation, MAX_EXPLANATION)}` : "";
     head = r.findings.length === 0 && total === 0
       ? `The ${name} completed: ${verdict}, no findings${where}.${explanation}`
       : `The ${name} completed: ${verdict}${where}.${explanation}`;
@@ -193,12 +228,14 @@ function completeReport(name: string, r: Omit<RunReviewResult, "report">, where:
   }
 
   const lines = [head];
+  let used = head.length;
   let listed = 0;
   for (const f of r.findings) {
     if (listed >= MAX_LISTED) break;
     const line = findingLine(f);
-    if (lines.join("\n").length + line.length + 80 > MAX_REPORT_CHARS) break;
+    if (used + 1 + line.length + NOTES_RESERVE > MAX_REPORT_CHARS) break;
     lines.push(line);
+    used += 1 + line.length;
     listed++;
   }
   const notes: string[] = [];
@@ -210,7 +247,9 @@ function completeReport(name: string, r: Omit<RunReviewResult, "report">, where:
     notes.push(`${omitted.outsideChange} finding${omitted.outsideChange === 1 ? "" : "s"} outside the change not listed`);
   }
   if (notes.length > 0) lines.push(`${notes.join("; ")} (see the devx UI).`);
-  return lines.join("\n");
+  const out = lines.join("\n");
+  // Backstop: head and notes are bounded, but never post past the cap.
+  return out.length > MAX_REPORT_CHARS ? `${out.slice(0, MAX_REPORT_CHARS - 1)}…` : out;
 }
 
 function withReport(r: Omit<RunReviewResult, "report">): RunReviewResult {
@@ -328,7 +367,7 @@ export async function runReviewCore(
   // Only worth saying when a task was named and the review still could not
   // use its worktree — the report must not let that pass for a task review.
   const targetNote = opts.codeSessionId && target === "shared"
-    ? (res.headers.get("x-devx-review-target-note") ?? "devx did not use the task's worktree")
+    ? clip(res.headers.get("x-devx-review-target-note") ?? "devx did not use the task's worktree", 200)
     : undefined;
   const where = { ...(target ? { target } : {}), ...(targetNote ? { targetNote } : {}) };
 
@@ -413,6 +452,7 @@ export async function runReviewCore(
     findings: shown,
     counts,
     omitted,
+    clean: review.findings.length === 0,
     ...where,
   });
 }
@@ -429,8 +469,9 @@ export default defineTool({
     "during a facilitated task whose work lives on a feature worktree, have the coder run " +
     "its documenting-d2e-features skill instead so the docs land on the feature branch. " +
     "'code' and 'security' run against this thread's task worktree (the coder's branch) when " +
-    "the thread has a coder session on that app. Post the returned `report` line: `status` " +
-    "'complete' is the ONLY result whose empty findings mean 'nothing found' — 'incomplete' " +
+    "the thread has a coder session on that app. Post the returned `report` line: only " +
+    "`clean: true` (status 'complete' with no findings at all) means 'nothing found' — an empty " +
+    "`findings` list alone may just mean everything was filtered out (see `omitted`); 'incomplete' " +
     "means the review did not finish and 'no_changes' means there was nothing to review; " +
     "never report either as '0 findings'. A code review's `overall` is its ship / don't-ship verdict " +
     "(patch is correct/incorrect, with confidence); `findings` are already filtered to the ones above the " +

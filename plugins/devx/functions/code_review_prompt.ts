@@ -186,7 +186,8 @@ actually opened.
 4. If a plan or spec is provided above, first check the change against it: report each item as DONE /
    PARTIAL / NOT DONE / CHANGED / UNVERIFIABLE. Be conservative with DONE — a file being touched is
    not evidence the behaviour exists, and code that *handles* a deliverable is not the deliverable.
-   Then flag changed files unrelated to the stated intent as scope creep.
+   Flag scope creep only when a change clearly contradicts the stated plan or task — not merely because a
+   changed file is not named in it.
 5. End with the \`<code-review-overall>\` verdict.
 
 Begin your code review.
@@ -234,17 +235,33 @@ export interface CodeReviewOverall {
   explanation: string;
 }
 
+// Attribute values are quoted with " or '; a `>` inside quotes (a title like
+// "Guard x > 0", "a->b", "Vec<T>") must not end the tag.
+const ATTRS = `((?:[^>"']|"[^"]*"|'[^']*')*)`;
+const FINDING_TAG = new RegExp(`<code-review-finding\\s+${ATTRS}>([\\s\\S]*?)<\\/code-review-finding>`, "g");
+const OVERALL_TAG = new RegExp(`<code-review-overall\\s+${ATTRS}>([\\s\\S]*?)<\\/code-review-overall>`, "g");
+
 function parseAttrs(s: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const m of s.matchAll(/([a-zA-Z_-]+)="([^"]*)"/g)) out[m[1].toLowerCase()] = m[2];
+  for (const m of s.matchAll(/([a-zA-Z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    out[m[1].toLowerCase()] = m[2] ?? m[3];
+  }
   return out;
 }
 
+/**
+ * 0..1, or undefined when the value is not a confidence. Models sometimes
+ * answer on a 0..100 scale: a value in (1, 100], with or without `%`, is a
+ * percentage. The echoed template range ("0.0-1.0") is not a number.
+ */
 function parseConfidence(v: string | undefined): number | undefined {
-  if (v === undefined || v.trim() === "") return undefined;
-  const n = Number(v);
-  if (!Number.isFinite(n)) return undefined;
-  return Math.min(1, Math.max(0, n));
+  const t = v?.trim() ?? "";
+  if (t === "") return undefined;
+  const pct = t.endsWith("%");
+  const n = Number(pct ? t.slice(0, -1).trim() : t);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  if (pct || n > 1) return n <= 100 ? n / 100 : undefined;
+  return n;
 }
 
 function parseLines(v: string | undefined): { start: number; end: number } | undefined {
@@ -262,15 +279,15 @@ function parseLines(v: string | undefined): { start: number; end: number } | und
  */
 export function parseCodeReviewFindings(text: string): CodeReviewFinding[] {
   const findings: CodeReviewFinding[] = [];
-  const regex = /<code-review-finding\s+([^>]*)>([\s\S]*?)<\/code-review-finding>/g;
-  for (const match of text.matchAll(regex)) {
+  for (const match of text.matchAll(FINDING_TAG)) {
     const a = parseAttrs(match[1]);
     if (!a.title) continue;
     const priority = a.priority && levelForPriority(a.priority) ? (a.priority.toUpperCase() as ReviewPriority) : undefined;
     // An unrecognised level (e.g. the format's "critical|high|..." echoed
-    // back) yields to the priority when there is one.
+    // back) yields to the priority when there is one, else to "medium".
     const rawLevel = a.level?.toLowerCase() ?? "";
-    const level = priority && !priorityForLevel(rawLevel) ? PRIORITY_LEVEL[priority] : rawLevel || "medium";
+    const validLevel = priorityForLevel(rawLevel) ? rawLevel : "";
+    const level = priority && !validLevel ? PRIORITY_LEVEL[priority] : validLevel || "medium";
     const f: CodeReviewFinding = { title: a.title, level, priority: priority ?? priorityForLevel(level), description: match[2].trim() };
     if (!f.priority) delete f.priority;
     const confidence = parseConfidence(a.confidence);
@@ -285,68 +302,167 @@ export function parseCodeReviewFindings(text: string): CodeReviewFinding[] {
 
 /** The `<code-review-overall>` verdict, or null when absent or malformed. */
 export function parseCodeReviewOverall(text: string): CodeReviewOverall | null {
-  // The LAST valid verdict wins: the reply may echo the format before it.
-  let found: CodeReviewOverall | null = null;
-  for (const m of text.matchAll(/<code-review-overall\s+([^>]*)>([\s\S]*?)<\/code-review-overall>/g)) {
+  // The reply may echo the format (confidence="0.0-1.0") before or after the
+  // real verdict: the LAST verdict whose confidence parses wins, and only
+  // when none parses does the last valid one without a confidence.
+  let withConfidence: CodeReviewOverall | null = null;
+  let without: CodeReviewOverall | null = null;
+  for (const m of text.matchAll(OVERALL_TAG)) {
     const a = parseAttrs(m[1]);
     const correctness = a.correctness?.toLowerCase().replace(/^patch is\s+/, "");
     if (correctness !== "correct" && correctness !== "incorrect") continue;
     const confidence = parseConfidence(a.confidence);
-    found = confidence !== undefined
-      ? { correctness, confidence, explanation: m[2].trim() }
-      : { correctness, explanation: m[2].trim() };
+    if (confidence !== undefined) withConfidence = { correctness, confidence, explanation: m[2].trim() };
+    else without = { correctness, explanation: m[2].trim() };
   }
-  return found;
+  return withConfidence ?? without;
 }
 
 // ── Diff overlap ─────────────────────────────────────────────────────────
 
-/** New-side line ranges per file touched by a unified diff. */
+/** Undo git's C-style path quoting (`"caf\303\251.ts"`); other paths pass through. */
+export function unquoteGitPath(p: string): string {
+  const t = p.trim();
+  if (!(t.length >= 2 && t.startsWith('"') && t.endsWith('"'))) return t;
+  const body = t.slice(1, -1);
+  const bytes: number[] = [];
+  const esc: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11, '"': 34, "\\": 92 };
+  const enc = new TextEncoder();
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c !== "\\" || i + 1 >= body.length) {
+      bytes.push(...enc.encode(c));
+      continue;
+    }
+    const oct = body.slice(i + 1, i + 4);
+    if (/^[0-7]{3}$/.test(oct)) {
+      bytes.push(parseInt(oct, 8));
+      i += 3;
+    } else {
+      const n = body[i + 1];
+      bytes.push(...(n in esc ? [esc[n]] : enc.encode(n)));
+      i += 1;
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+const stripSide = (p: string, side: "a" | "b") => p.startsWith(`${side}/`) ? p.slice(2) : p;
+
+/** The new-side path of a `diff --git a/X b/Y` header, or null. */
+function headerNewPath(line: string): string | null {
+  const rest = line.slice("diff --git ".length);
+  const tok = `(?:"((?:[^"\\\\]|\\\\.)*)"|(\\S+))`;
+  const m = rest.match(new RegExp(`^${tok} ${tok}$`));
+  if (m) return stripSide(m[3] !== undefined ? unquoteGitPath(`"${m[3]}"`) : m[4], "b");
+  // Unquoted paths with spaces: `a/P b/P` (same P both sides).
+  if (rest.length % 2 === 1 && rest.startsWith("a/")) {
+    const p = rest.slice(2, (rest.length - 1) / 2);
+    if (rest.slice((rest.length + 1) / 2) === `b/${p}`) return p;
+  }
+  return null;
+}
+
+/**
+ * New-side line ranges per file a unified diff touches. A file with no hunks
+ * (a pure rename, a binary or mode-only change) maps to an empty list, which
+ * counts as the whole file.
+ */
 function diffRanges(diff: string): Map<string, Array<[number, number]>> {
   const files = new Map<string, Array<[number, number]>>();
   let current: string | null = null;
+  let prev = "";
+  const enter = (p: string | null) => {
+    current = p;
+    if (p && !files.has(p)) files.set(p, []);
+  };
   for (const line of diff.split("\n")) {
-    if (line.startsWith("+++ ")) {
-      const p = line.slice(4).trim();
-      current = p === "/dev/null" ? null : p.replace(/^b\//, "");
-      if (current && !files.has(current)) files.set(current, []);
-      continue;
+    if (line.startsWith("diff --git ")) {
+      enter(headerNewPath(line));
+    } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+      const old = current;
+      enter(unquoteGitPath(line.slice(line.indexOf(" to ") + 4)));
+      // The header named the new path already; drop a stale guess.
+      if (old && old !== current && files.get(old)?.length === 0) files.delete(old);
+    } else if (line.startsWith("+++ ") && prev.startsWith("--- ")) {
+      const p = unquoteGitPath(line.slice(4));
+      if (p === "/dev/null") current = null;
+      else enter(stripSide(p, "b"));
+    } else if (current) {
+      const h = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+      if (h) {
+        const start = Number(h[1]);
+        const count = h[2] === undefined ? 1 : Number(h[2]);
+        files.get(current)!.push([start, start + Math.max(count, 1) - 1]);
+      }
     }
-    const h = current && line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-    if (h && current) {
-      const start = Number(h[1]);
-      const count = h[2] === undefined ? 1 : Number(h[2]);
-      files.get(current)!.push([start, start + Math.max(count, 1) - 1]);
-    }
+    prev = line;
   }
   return files;
 }
 
-function sameFile(findingPath: string, diffPath: string): boolean {
-  const f = findingPath.replace(/^\.\//, "");
-  return f === diffPath || f.endsWith(`/${diffPath}`);
+/** A finding's path relative to the repo root, as the diff names files. */
+function relativePath(findingPath: string, root?: string): string {
+  let f = findingPath.trim().replace(/^\.\//, "");
+  if (root) {
+    const r = root.replace(/\/+$/, "");
+    if (f.startsWith(`${r}/`)) f = f.slice(r.length + 1);
+  }
+  return f;
+}
+
+/** The diff path a finding is about: an exact repo-relative match, or — for an
+ * absolute path outside a known root — the longest whole-segment suffix. */
+function matchPath(findingPath: string, paths: Iterable<string>, root?: string): string | undefined {
+  const f = relativePath(findingPath, root);
+  let best: string | undefined;
+  for (const raw of paths) {
+    const p = unquoteGitPath(raw);
+    if (p === f) return raw;
+    if (f.startsWith("/") && f.endsWith(`/${p}`) && (!best || p.length > best.length)) best = raw;
+  }
+  return best;
 }
 
 /**
  * Mark each located finding with whether it overlaps the reviewed change.
  * Codex requires a finding's location to overlap the diff; a finding that does
  * not is, by that rule, about pre-existing code. Findings without a file, or
- * any finding when the diff is unknown (null), are left unmarked.
+ * any finding when the diff is unknown (null), are left unmarked. `root` is
+ * the reviewed tree, so absolute finding paths are matched relative to it.
  */
 export function markDiffOverlap<T extends CodeReviewFinding>(
   findings: T[],
   diff: string | null,
   untracked: string[],
+  root?: string,
 ): T[] {
   if (diff === null) return findings;
   const ranges = diffRanges(diff);
   return findings.map((f) => {
     if (!f.file) return f;
-    if (untracked.some((u) => sameFile(f.file!, u))) return { ...f, inDiff: true };
-    const entry = [...ranges.entries()].find(([p]) => sameFile(f.file!, p));
-    if (!entry) return { ...f, inDiff: false };
-    if (!f.lines) return { ...f, inDiff: true };
+    if (matchPath(f.file, untracked, root) !== undefined) return { ...f, inDiff: true };
+    const path = matchPath(f.file, ranges.keys(), root);
+    if (path === undefined) return { ...f, inDiff: false };
+    const hunks = ranges.get(path)!;
+    if (!f.lines || hunks.length === 0) return { ...f, inDiff: true };
     const { start, end } = f.lines;
-    return { ...f, inDiff: entry[1].some(([s, e]) => start <= e && end >= s) };
+    return { ...f, inDiff: hunks.some(([s, e]) => start <= e && end >= s) };
   });
+}
+
+/**
+ * What a code-review skill run (index.ts's agent-run path) stores: the parsed
+ * findings — marked against the change the run was given, as the review route
+ * does — and the verdict. `store` is true when there is anything to keep: a
+ * clean review's verdict is a result too, not "nothing".
+ */
+export function codeReviewRunResult(
+  content: string,
+  change: { diff: string | null; untracked: string[]; root?: string } | null,
+): { findings: CodeReviewFinding[]; overall: CodeReviewOverall | null; store: boolean } {
+  const parsed = parseCodeReviewFindings(content);
+  const findings = change ? markDiffOverlap(parsed, change.diff, change.untracked, change.root) : parsed;
+  const overall = parseCodeReviewOverall(content);
+  return { findings, overall, store: findings.length > 0 || overall !== null };
 }

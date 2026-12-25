@@ -235,3 +235,21 @@ Deno.test("channel profile puts disclosures in the prose and leftovers in the ha
   assertStringIncludes(flat, "Unrelated bugs or failing tests you left alone go in `remaining`");
   assertStringIncludes(flat, "goes in `blocked` as what it was and why the task needs it; so do changes by others that conflict with the task");
 });
+
+// "keep going" inside a gated step must never mean starting the next step.
+Deno.test("channel profile scopes the keep-going check to within the current step", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }))
+    .replace(/\s+/g, " ");
+  assertStringIncludes(prompt, "only within the current step");
+});
+
+// The finishing skill must agree with "mention unrelated failing tests instead
+// of fixing them": failures this change caused block; pre-existing ones are
+// reported with evidence and do not.
+Deno.test("the finishing skill blocks only on failures this change caused", async () => {
+  const skill = (await Deno.readTextFile(new URL("../skills/finishing-a-development-branch/SKILL.md", import.meta.url)))
+    .replace(/\s+/g, " ");
+  assertStringIncludes(skill, "caused by this change");
+  assertStringIncludes(skill, "fail on the base");
+  assertEquals(skill.includes("Must fix before completing"), false);
+});

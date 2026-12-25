@@ -32,7 +32,8 @@ const GATED_PROTOCOL_BLOCK = `<gated_protocol>
 Each turn is ONE step of an agreed protocol, named in the message.
 - Do exactly that step, then STOP after the step. Never run two steps (for
   example plan and implement) in one turn; within the step, finish it. The
-  keep-going check in <autonomy> applies only to an implement step.
+  keep-going check in <autonomy> applies only to an implement step, and only
+  within the current step: it never means starting the next step.
 - Put the step's output (the options, the plan, the result) in your reply: the
   facilitator can only show the channel what your reply contains.
 - Nobody is at the keyboard, so don't wait on a question tool or ask anyone to

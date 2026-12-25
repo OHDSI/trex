@@ -7,6 +7,7 @@
  */
 
 import { isAbsolute, join, relative, sep } from "node:path";
+import { gitOps } from "../git.ts";
 
 const DEFAULT_WORKSPACE_DIR = "/tmp/devx-workspaces";
 
@@ -106,9 +107,54 @@ export const NESTED_INSTRUCTIONS_LIMIT = 20;
 const NESTED_WALK_MAX_DIRS = 5000;
 const NESTED_WALK_MAX_DEPTH = 8;
 
-/** Root-relative paths of INSTRUCTION_FILES anywhere under `root`, breadth
- * first and sorted per directory, minus `skip`. */
-async function findNestedInstructionFiles(root: string, skip: Set<string>): Promise<{ paths: string[]; more: number }> {
+/** Lists root-relative instruction files, or null when it cannot (not a git
+ * repo, git unavailable) — the directory walk is used then. */
+export type InstructionFileLister = (root: string) => Promise<string[] | null>;
+
+const gitInstructionLister: InstructionFileLister = (root) =>
+  gitOps.listFilesNamed(root, INSTRUCTION_FILES).catch(() => null);
+
+// The listing runs on every coder turn; a large tree costs a few hundred ms.
+// Keyed by workspace, kept briefly: a file added mid-task shows up within it.
+const NESTED_LISTING_TTL_MS = 30_000;
+const nestedListingCache = new Map<string, { at: number; files: string[] }>();
+
+async function listedInstructionFiles(root: string, lister: InstructionFileLister): Promise<string[] | null> {
+  const hit = nestedListingCache.get(root);
+  if (hit && Date.now() - hit.at < NESTED_LISTING_TTL_MS) return hit.files;
+  const files = await lister(root).catch(() => null);
+  if (files === null) return null;
+  if (nestedListingCache.size > 256) nestedListingCache.clear();
+  nestedListingCache.set(root, { at: Date.now(), files });
+  return files;
+}
+
+/** Root-relative paths of INSTRUCTION_FILES anywhere under `root`, minus
+ * `skip`, breadth first. From git when the workspace is a repo (so ignored
+ * build output, vendored code and fixtures stay out), else by walking. */
+async function findNestedInstructionFiles(
+  root: string,
+  skip: Set<string>,
+  lister: InstructionFileLister,
+): Promise<{ paths: string[]; more: number }> {
+  const listed = await listedInstructionFiles(root, lister);
+  if (listed === null) return await walkNestedInstructionFiles(root, skip);
+  const depth = (p: string) => p.split("/").length;
+  const candidates = listed
+    .filter((p) => {
+      const segments = p.split("/");
+      return (INSTRUCTION_FILES as readonly string[]).includes(segments[segments.length - 1]) &&
+        !segments.some((s) => s.startsWith(".") || s === "node_modules" || s === "..") &&
+        !skip.has(join(root, p));
+    })
+    .sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    paths: candidates.slice(0, NESTED_INSTRUCTIONS_LIMIT),
+    more: Math.max(0, candidates.length - NESTED_INSTRUCTIONS_LIMIT),
+  };
+}
+
+async function walkNestedInstructionFiles(root: string, skip: Set<string>): Promise<{ paths: string[]; more: number }> {
   const paths: string[] = [];
   let more = 0;
   let visited = 0;
@@ -141,12 +187,13 @@ async function findNestedInstructionFiles(root: string, skip: Set<string>): Prom
  * INSTRUCTION_FILES entry present in each directory from `root` down to
  * `cwd`, root first, each under a heading with its root-relative path, cut at
  * `budget` bytes with a marker. Instruction files elsewhere in the tree are
- * listed by path only (capped), ahead of the inlined ones, so the model reads
+ * listed by path only (capped), after the inlined ones, so the model reads
  * them before editing under their directory. undefined when no file exists. */
 export async function readLayeredProjectInstructions(
   root: string,
   cwd: string = root,
   budget: number = PROJECT_INSTRUCTIONS_BUDGET,
+  opts: { listFiles?: InstructionFileLister } = {},
 ): Promise<string | undefined> {
   const sections: string[] = [];
   const inlined = new Set<string>();
@@ -158,10 +205,12 @@ export async function readLayeredProjectInstructions(
       if (content !== undefined) sections.push(`## ${relative(root, path)}\n${content.trimEnd()}`);
     }
   }
-  const nested = await findNestedInstructionFiles(root, inlined);
+  const nested = await findNestedInstructionFiles(root, inlined, opts.listFiles ?? gitInstructionLister);
   if (nested.paths.length > 0) {
     const more = nested.more > 0 ? `\n- (${nested.more} more not listed)` : "";
-    sections.unshift(
+    // Last: the header says later sections are more specific, and these are
+    // the most specific of all (for the files under them).
+    sections.push(
       `## Nested instruction files\nNot inlined. Each applies to the files under its directory and takes precedence over instructions from the directories above it (deeper wins); read it before editing files there.\n${
         nested.paths.map((p) => `- ${p}`).join("\n")
       }${more}`,

@@ -18,7 +18,8 @@ import { parseBuildTags, stripBuildTags } from "./build_tag_parser.ts";
 import { executeBuildTags } from "./build_tag_executor.ts";
 import { devServerManager } from "./dev_server.ts";
 import { duckdb, openMemoryConnection, escapeSql } from "./duckdb.ts";
-import { parseCodeReviewFindings, parseCodeReviewOverall } from "./code_review_prompt.ts";
+import { codeReviewRunResult } from "./code_review_prompt.ts";
+import { resolveSharedChange } from "./task_review.ts";
 import { parseSecurityFindings } from "./security_review_prompt.ts";
 import { parseQaFindings } from "./qa_review_prompt.ts";
 import { parseDesignFindings } from "./design_review_prompt.ts";
@@ -1213,6 +1214,17 @@ Deno.serve(async (req: Request) => {
               }
             }
 
+            // A code-review skill run reviews a change, like the review route:
+            // capture it BEFORE the run (which may commit), so findings outside
+            // it are marked inDiff:false the same way.
+            const runSkill = run.skill_name || run.agent_name;
+            let reviewedChange: { diff: string | null; untracked: string[]; root: string } | null = null;
+            if ((runSkill === "code-review" || runSkill === "review") && run.app_id) {
+              const root = cwdOverride ?? getAppWorkspacePath(userId, run.app_id);
+              const change = await resolveSharedChange(root).catch(() => null);
+              if (change) reviewedChange = { diff: change.diff, untracked: change.untracked, root };
+            }
+
             // One seam for every provider: a claude-code account is delegated by
             // the agent's own resolveEngine, not by a branch here.
             const result = await runAgentRunOnEve({
@@ -1260,9 +1272,13 @@ Deno.serve(async (req: Request) => {
               let findings = null;
               let resultType = null;
               let overall = null;
+              // A clean code review's verdict is worth storing on its own.
+              let storeEmpty = false;
               if (skillName === "code-review" || skillName === "review") {
-                findings = parseCodeReviewFindings(fullContent);
-                overall = parseCodeReviewOverall(fullContent);
+                const r = codeReviewRunResult(fullContent, reviewedChange);
+                findings = r.findings;
+                overall = r.overall;
+                storeEmpty = r.store;
                 resultType = "code-review";
               } else if (skillName === "security-review" || skillName === "security") {
                 findings = parseSecurityFindings(fullContent);
@@ -1274,7 +1290,7 @@ Deno.serve(async (req: Request) => {
                 findings = parseDesignFindings(fullContent);
                 resultType = "design-review";
               }
-              if (findings && findings.length > 0 && resultType && run.app_id) {
+              if (findings && (findings.length > 0 || storeEmpty) && resultType && run.app_id) {
                 await sql(
                   `INSERT INTO devx.agent_results (app_id, user_id, run_id, result_type, findings, overall)
                    VALUES ($1, $2, $3, $4, $5, $6)`,

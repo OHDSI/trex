@@ -61,7 +61,7 @@ export const evalStubs = {
     const report = findings.length === 0
       ? `The ${kind} review completed and reported no findings.`
       : `The ${kind} review completed with ${findings.length} finding(s) (${parts}).`;
-    return { kind, status: "complete", reviewId: "eval-review-1", findings, counts, target: "task-worktree", report };
+    return { kind, status: "complete", reviewId: "eval-review-1", findings, counts, clean: findings.length === 0, target: "task-worktree", report };
   },
   // Canned coder reply keyed on the instruction so the gated flow stays coherent
   // (mockups -> screenshot paths, brainstorm -> options, writing-plans -> a plan,

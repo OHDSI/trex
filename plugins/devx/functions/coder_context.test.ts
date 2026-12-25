@@ -200,6 +200,7 @@ Deno.test("every worktree rule variant asks for an upstream look before committi
     ]
   ) {
     assertStringIncludes(rule, "Before committing, fetch and look at what changed upstream");
+    assertStringIncludes(rule, "no remote");
     assertStringIncludes(rule, "non-interactive git");
   }
 });

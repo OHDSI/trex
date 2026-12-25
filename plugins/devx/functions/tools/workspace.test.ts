@@ -159,3 +159,42 @@ Deno.test("readProjectRules: a regular file still reads", async () => {
   const root = await tree({ "TREX.md": "trex rules" });
   assertEquals(await readProjectRules(root), "trex rules");
 });
+
+// ── Nested listing via git (respects .gitignore), cached, placed last ─────
+
+Deno.test("layered instructions: in a git repo the nested listing comes from git, so ignored dirs are not listed", async () => {
+  const root = await tree({
+    "AGENTS.md": "root rules",
+    "packages/api/AGENTS.md": "api rules",
+    "target/debug/AGENTS.md": "build output",
+    "venv/lib/AGENTS.md": "vendored",
+  });
+  const out = (await readLayeredProjectInstructions(root, root, PROJECT_INSTRUCTIONS_BUDGET, {
+    listFiles: () => Promise.resolve(["AGENTS.md", "packages/api/AGENTS.md"]),
+  }))!;
+  assertStringIncludes(out, "- packages/api/AGENTS.md");
+  assert(!out.includes("target/") && !out.includes("venv/"), out);
+});
+
+Deno.test("layered instructions: the git listing is cached per workspace for a short while", async () => {
+  const root = await tree({ "AGENTS.md": "root rules", "a/AGENTS.md": "a" });
+  let calls = 0;
+  const listFiles = () => (calls++, Promise.resolve(["AGENTS.md", "a/AGENTS.md"]));
+  await readLayeredProjectInstructions(root, root, PROJECT_INSTRUCTIONS_BUDGET, { listFiles });
+  await readLayeredProjectInstructions(root, root, PROJECT_INSTRUCTIONS_BUDGET, { listFiles });
+  assertEquals(calls, 1);
+});
+
+Deno.test("layered instructions: not a git repo (lister gives null) falls back to the walk", async () => {
+  const root = await tree({ "sub/AGENTS.md": "sub rules" });
+  const out = (await readLayeredProjectInstructions(root, root, PROJECT_INSTRUCTIONS_BUDGET, {
+    listFiles: () => Promise.resolve(null),
+  }))!;
+  assertStringIncludes(out, "- sub/AGENTS.md");
+});
+
+Deno.test("layered instructions: the nested listing follows the inlined files, matching 'later sections take precedence'", async () => {
+  const root = await tree({ "AGENTS.md": "root rules", "sub/AGENTS.md": "sub rules" });
+  const out = (await readLayeredProjectInstructions(root, root))!;
+  assert(out.indexOf("## AGENTS.md") < out.indexOf("## Nested instruction files"), out);
+});

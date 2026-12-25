@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import {
   CODE_REVIEW_SYSTEM_PROMPT,
+  codeReviewRunResult,
   levelForPriority,
   markDiffOverlap,
   parseCodeReviewFindings,
@@ -95,7 +96,7 @@ Deno.test("malformed confidence and line values are dropped, not guessed", () =>
   assertEquals(f.confidence, undefined);
   assertEquals(f.lines, undefined);
   const [g] = parseCodeReviewFindings(`<code-review-finding title="T" level="low" confidence="7">b</code-review-finding>`);
-  assertEquals(g.confidence, 1); // clamped into 0..1
+  assertEquals(g.confidence, 0.07); // above 1: read as a percentage
 });
 
 Deno.test("the priority/level mapping round-trips", () => {
@@ -164,4 +165,128 @@ Deno.test("findings are marked by whether their location overlaps the reviewed d
 Deno.test("no diff known: findings are left unmarked", () => {
   const f = { title: "t", level: "high", description: "d", file: "x.ts", lines: { start: 1, end: 1 } };
   assertEquals(markDiffOverlap([f], null, [])[0].inDiff, undefined);
+});
+
+// ── Quote-aware tags (a `>` inside a quoted attribute) ─────────────────────
+
+Deno.test("a title containing '>' or '<' keeps its finding", () => {
+  const text = [
+    `<code-review-finding title="Guard x > 0 before dividing" priority="P1" file="a.ts" lines="3">body one</code-review-finding>`,
+    `<code-review-finding title="Follow a->b only when set" priority="P2">body two</code-review-finding>`,
+    `<code-review-finding title='Return Vec<T> not Vec<&T>' priority='P2' confidence='0.7'>body three</code-review-finding>`,
+  ].join("\n");
+  const f = parseCodeReviewFindings(text);
+  assertEquals(f.map((x) => x.title), ["Guard x > 0 before dividing", "Follow a->b only when set", "Return Vec<T> not Vec<&T>"]);
+  assertEquals(f[0].file, "a.ts");
+  assertEquals(f[0].description, "body one");
+  assertEquals(f[2].confidence, 0.7);
+  assertEquals(f[2].priority, "P2");
+});
+
+Deno.test("an overall verdict with '>' in an attribute still parses", () => {
+  const o = parseCodeReviewOverall(`<code-review-overall correctness="correct" confidence="0.9" note="x > y">Fine.</code-review-overall>`);
+  assertEquals(o, { correctness: "correct", confidence: 0.9, explanation: "Fine." });
+});
+
+// ── Template echoes and percentage confidences ────────────────────────────
+
+Deno.test("an echoed template verdict after the real one does not win", () => {
+  const text = `<code-review-overall correctness="incorrect" confidence="0.8">Real.</code-review-overall>\n` +
+    `<code-review-overall correctness="correct" confidence="0.0-1.0">One to three sentences.</code-review-overall>`;
+  assertEquals(parseCodeReviewOverall(text), { correctness: "incorrect", confidence: 0.8, explanation: "Real." });
+});
+
+Deno.test("a verdict with no parseable confidence is still used when it is the only one", () => {
+  assertEquals(
+    parseCodeReviewOverall(`<code-review-overall correctness="correct">ok</code-review-overall>`),
+    { correctness: "correct", explanation: "ok" },
+  );
+});
+
+Deno.test("confidence given as a percentage is scaled, with or without %", () => {
+  const f = parseCodeReviewFindings(
+    `<code-review-finding title="a" priority="P1" confidence="85">x</code-review-finding>` +
+      `<code-review-finding title="b" priority="P1" confidence="85%">x</code-review-finding>` +
+      `<code-review-finding title="c" priority="P1" confidence="1">x</code-review-finding>` +
+      `<code-review-finding title="d" priority="P1" confidence="250">x</code-review-finding>`,
+  );
+  assertEquals(f.map((x) => x.confidence), [0.85, 0.85, 1, undefined]);
+});
+
+Deno.test("an invalid level with no priority is not stored as-is", () => {
+  const f = parseCodeReviewFindings(`<code-review-finding title="t" level="critical|high|medium|low">x</code-review-finding>`);
+  assertEquals(f[0].level, "medium");
+  assertEquals(f[0].priority, "P2");
+});
+
+// ── Diff overlap: renames, binary/mode-only changes, quoted paths, suffixes ─
+
+const DIFF2 = `diff --git a/src/old.ts b/src/renamed.ts
+similarity index 100%
+rename from src/old.ts
+rename to src/renamed.ts
+diff --git a/img/logo.png b/img/logo.png
+index 1111111..2222222 100644
+Binary files a/img/logo.png and b/img/logo.png differ
+diff --git a/bin/run.sh b/bin/run.sh
+old mode 100644
+new mode 100755
+diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"
+--- "a/caf\\303\\251.ts"
++++ "b/caf\\303\\251.ts"
+@@ -1,2 +1,3 @@
+ a
++b
+ c
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -5 +5 @@
+-x
++y
+`;
+
+Deno.test("renamed, binary, mode-only and C-quoted non-ASCII paths count as in the diff", () => {
+  const base = { title: "t", level: "high", description: "d" };
+  const out = markDiffOverlap([
+    { ...base, file: "src/renamed.ts", lines: { start: 3, end: 3 } },
+    { ...base, file: "img/logo.png" },
+    { ...base, file: "bin/run.sh", lines: { start: 1, end: 1 } },
+    { ...base, file: "café.ts", lines: { start: 2, end: 2 } },
+  ], DIFF2, []);
+  assertEquals(out.map((f) => f.inDiff), [true, true, true, true]);
+});
+
+Deno.test("a path that merely ends with a changed path is a different file", () => {
+  const base = { title: "t", level: "high", description: "d" };
+  const out = markDiffOverlap([
+    { ...base, file: "plugins/other/src/index.ts", lines: { start: 5, end: 5 } },
+    { ...base, file: "./src/index.ts", lines: { start: 5, end: 5 } },
+    { ...base, file: "/ws/repo/src/index.ts", lines: { start: 5, end: 5 } },
+    { ...base, file: "/ws/repo/plugins/other/src/index.ts", lines: { start: 5, end: 5 } },
+  ], DIFF2, [], "/ws/repo");
+  assertEquals(out.map((f) => f.inDiff), [false, true, true, false]);
+});
+
+// ── A code-review skill run (index.ts's agent-run path) ───────────────────
+
+Deno.test("a skill-run code review with a verdict but no findings is stored, so the verdict is kept", () => {
+  const r = codeReviewRunResult(
+    `Nothing to report.\n<code-review-overall correctness="correct" confidence="0.9">Sound.</code-review-overall>`,
+    null,
+  );
+  assertEquals(r.findings, []);
+  assertEquals(r.overall, { correctness: "correct", confidence: 0.9, explanation: "Sound." });
+  assert(r.store);
+  assert(!codeReviewRunResult("I looked around.", null).store);
+});
+
+Deno.test("a skill-run code review marks diff overlap like the route path", () => {
+  const r = codeReviewRunResult(
+    `<code-review-finding title="t" priority="P1" file="src/a.ts" lines="12">x</code-review-finding>` +
+      `<code-review-finding title="u" priority="P1" file="src/z.ts" lines="1">x</code-review-finding>`,
+    { diff: DIFF, untracked: [] },
+  );
+  assertEquals(r.findings.map((f) => f.inDiff), [true, false]);
+  assert(r.store);
 });

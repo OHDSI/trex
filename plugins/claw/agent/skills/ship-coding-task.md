@@ -112,12 +112,17 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
     - `complete` with findings → the `report` as returned: for a code review it
       leads with the verdict (patch is correct/incorrect, with confidence and
       why), then the findings worth the team's attention, most severe first;
-      lower-confidence findings and ones outside the change are only counted.
-      Do not list those yourself — that noise is exactly what was filtered.
-    - `complete` with no findings → a clean report ("The code review completed
-      and reported no findings."). This is the ONLY status that is clean. A
-      code review whose verdict is "incorrect" with nothing listed is still not
-      clean — say so and offer to look at it in the devx UI.
+      lower-confidence findings and ones outside the change are only counted
+      (a P0/P1 outside the change is still listed, marked as such).
+      Do not list the counted ones yourself — that noise is exactly what was
+      filtered.
+    - `complete` with `clean: true` → a clean report ("The code review completed
+      and reported no findings."). This is the ONLY result that is clean. An
+      empty `findings` list without `clean: true` means every finding was
+      filtered out (see `omitted`) — post the `report`, which counts them, and
+      do not call it clean. A code review whose verdict is "incorrect" with
+      nothing listed is not clean either — say so and offer to look at it in
+      the devx UI.
     - `incomplete` → "The <check> did not complete" plus the reason. Never "0
       findings" or "no findings": the review did not finish, so nothing is known
       about the change. Offer to re-run it.
@@ -132,7 +137,7 @@ Continues `build-coding-task` (steps 6-7). The Voice rules in
     `awaitApproval` (`what: "apply the fixes from the <check>"`). Approve →
     `askCodeAgent`: "Apply the fixes for those findings, re-run the checks, and
     confirm what changed." Post the result. Deny → leave them and note it in the
-    channel. A clean report (`status: complete`, no findings) needs no gate —
+    channel. A clean report (`status: complete`, `clean: true`) needs no gate —
     just say so. An `incomplete` or `no_changes` result is not clean: it has no
     fixes to apply, but it must not be presented as a passed check.
 13. **Commit + PR gate.** Reach this ONLY after, for visual/UI work, the feature has
