@@ -46,6 +46,8 @@ export interface AgentContext {
     toolDescription?: string;
     inputPreview?: string;
   }) => Promise<boolean>;
+  /** The turn's abort signal (cancel, agent_stop, a reaped turn); absent on the legacy route */
+  signal?: AbortSignal;
 }
 
 export interface AgentTodo {

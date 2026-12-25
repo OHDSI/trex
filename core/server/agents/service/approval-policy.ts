@@ -1,6 +1,8 @@
 // Decides what happens when a needsApproval tool is called. Pure by contract so
 // the precedence below is exhaustively testable without Postgres — see
 // approval-policy.test.ts, which pins rule 2 above rules 3 and 4.
+import { runsLikeBash } from "./scope-key.ts";
+
 export type ApprovalOutcome = "allow" | "gate" | "deny";
 
 export interface ApprovalVerdict {
@@ -133,7 +135,8 @@ export function matchEscalate(
   const parts = scope.split("+");
   let soft: EscalateTier | null = null;
   for (const e of list) {
-    if (e.tool !== toolName) continue;
+    // A `Bash` entry also covers the tools that run a shell command like it.
+    if (e.tool !== toolName && !(e.tool === "Bash" && runsLikeBash(toolName))) continue;
     if (e.scopes.length !== 0 && !e.scopes.some((s) => parts.includes(s))) continue;
     if (e.tier === "hard") return "hard"; // hard wins outright
     soft = "soft";

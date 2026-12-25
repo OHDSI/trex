@@ -204,7 +204,7 @@ fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> Reader {
 /// later output isn't part of this command's result.
 const EOF_GRACE: Duration = Duration::from_secs(1);
 
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     // The child was started as its own process-group leader, so -pid hits
     // it and every descendant that didn't move to another group.
     unsafe {
@@ -213,7 +213,7 @@ fn kill_group(pid: u32) {
 }
 
 /// True once `pid` has exited, without reaping it (WNOWAIT).
-fn has_exited(pid: u32) -> bool {
+pub(crate) fn has_exited(pid: u32) -> bool {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let rc = libc::waitid(

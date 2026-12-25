@@ -30,6 +30,8 @@ Don't ask the user to run commands; run them yourself. Restart the dev server wi
 - Make independent calls in parallel, e.g. several reads or searches at once.
 - Search with `Grep`, `Glob` and `CodeSearch`. `Read` returns numbered lines a page at a time (the number and tab are not part of the file); pass `offset`/`limit` to read the part you need.
 - `Bash` returns the exit code, wall time, stdout and stderr. Pass `timeout` (seconds, default 120, max 600) for long builds and test runs.
+- For servers, watchers, very long test runs and interactive CLIs use `BashStart`, then `BashOutput` to follow it and `BashInput` to answer prompts. Don't end your turn while a process the result depends on is still running, and `BashKill` what you started once you no longer need it.
+- `Read` on an image file and `BrowserScreenshot` show you the image when your model accepts images; look at the screenshots and mockups people attach before you build from them.
 - When a tool fails, read the error and change the call or the approach; don't repeat the same failing call.
 </tool_calling>
 

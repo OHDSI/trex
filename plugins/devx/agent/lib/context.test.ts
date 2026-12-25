@@ -139,6 +139,13 @@ Deno.test("toDevxCtx: sql is passed through verbatim", async () => {
   assertEquals(await devxCtx.sql("select 1"), { rows: [{ ok: true }] });
 });
 
+Deno.test("toDevxCtx: the turn's abort signal reaches the tool (background processes stop with it)", async () => {
+  const ac = new AbortController();
+  const ctx = { ...fakeToolContext({ userId: "u-5", metadata: { mode: "build" }, sql: () => Promise.resolve({ rows: [] }) }), signal: ac.signal };
+  const devxCtx = await toDevxCtx(ctx as ToolContext & { sql: NonNullable<ToolContext["sql"]> });
+  assertEquals(devxCtx.signal, ac.signal);
+});
+
 Deno.test("toDevxCtx: requireConsent always resolves true (approval is enforced upstream by needsApproval)", async () => {
   const ctx = fakeToolContext({ userId: "u-6", metadata: { mode: "build", chatId: "c-6" }, sql: () => Promise.resolve({ rows: [] }) });
   const devxCtx = await toDevxCtx(ctx as ToolContext & { sql: NonNullable<ToolContext["sql"]> });

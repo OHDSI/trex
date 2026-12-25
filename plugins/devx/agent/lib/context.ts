@@ -34,6 +34,7 @@ import type { QueryFn, ToolContext, ToolDef } from "eve/core/eve-shim/types.ts";
 import { ensureAppWorkspace, ensureWorkspace } from "../../functions/tools/workspace.ts";
 import { acceptDeclaredWorkspace, peekSessionScope } from "./session_scope.ts";
 import { taskWorkspacePath } from "./task_worktree.ts";
+import { watchTurnAbort } from "../../functions/tools/bg_process.ts";
 import type { AgentContext as DevxAgentContext, ConsentLevel } from "../../functions/tools/types.ts";
 
 export type { DevxAgentContext };
@@ -187,6 +188,7 @@ export async function toDevxCtx(evectx: ToolContext & { sql: QueryFn }): Promise
     },
     sql: evectx.sql,
     requireConsent: () => Promise.resolve(true),
+    signal: evectx.signal,
   };
 }
 
@@ -224,6 +226,10 @@ export function wrap<T = unknown>(def: LegacyToolDef<T>): ToolDef & { modifiesSt
     modifiesState: def.modifiesState,
     execute: async (input: unknown, ctx?: ToolContext) => {
       const devxCtx = await toDevxCtx((ctx ?? { sessionId: "" }) as ToolContext & { sql: QueryFn });
+      // Any tool call arms the kill of this session's background processes
+      // (functions/tools/bg_process.ts) for when the turn is aborted, so a
+      // cancelled turn stops them even if it never touched a Bash* tool.
+      watchTurnAbort(devxCtx.signal, devxCtx);
       return await (def.executeRich ?? def.execute)(input as T, devxCtx);
     },
   };
