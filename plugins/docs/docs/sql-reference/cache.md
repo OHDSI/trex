@@ -26,7 +26,13 @@ target schema.
 | dialect | VARCHAR | Source type: `postgres` (or `postgresql`), `mysql`, `sqlite`, or `bigquery`. |
 | source | VARCHAR | Connection string / path, passed to DuckDB `ATTACH ... (TYPE <dialect>, READ_ONLY)`. |
 | schema | VARCHAR | Source schema to copy. For SQLite this is forced to `main`. |
-| target | VARCHAR | Optional. Local target schema name. Defaults to `<dialect>_<schema>`. |
+| target | VARCHAR | Optional. Local target schema name. Defaults to `<dialect>_<schema>` with the canonical dialect name (`postgresql` becomes `postgres`) and the effective schema (`sqlite_main` for SQLite). An empty string also uses the default. |
+
+Only base tables are copied (those listed in `duckdb_tables()` for the
+attached schema); views are skipped. Each table is dropped and recreated in
+the target schema. If the schema has no tables, the summary carries a
+`warning` instead of failing. An unknown dialect or a failed copy raises an
+error, and the source is detached either way.
 
 **Returns:** VARCHAR — a JSON summary: `{ "tables": [...], "copied": N, "rows": N, "target_schema": "...", "elapsed_ms": N, "warning": "..."? }`.
 

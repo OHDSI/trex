@@ -17,20 +17,24 @@ cd trex
 docker compose up -d
 ```
 
-The first run pulls the images and starts several services — the data node
-(`trex-data`), the API/GraphQL/MCP/pgwire server (`trex-server`), Postgres 16,
-PostgREST, Studio, and Realtime. After ~30 seconds the stack is healthy.
+The first run pulls the images and starts several services — the one-shot
+key generator (`trex-init`, which writes `./secrets/root.env` and
+`./secrets/derived.env` and exits), Postgres 16, the data node (`trex-data`),
+the API/GraphQL/MCP/pgwire server (`trex-server`, which also serves the REST API
+and Realtime in-process), and the Studio sidecar. The server's healthcheck
+allows up to a minute of start-up before it reports healthy.
 
 ```bash
 docker compose ps
 ```
 
-You should see the services in `running (healthy)` state.
+You should see `postgres`, `trex-data`, `trex-server` and `studio` in
+`running (healthy)` state, and `trex-init` exited with code 0.
 
 ## 2. Log in as the admin user
 
 Self-registration is **disabled by default**. A default admin account is
-seeded on first boot:
+seeded on first boot (`core/schema/V2__seed_default_admin.sql`):
 
 - **Email:** `admin@trex.local`
 - **Password:** `password`
@@ -38,17 +42,22 @@ seeded on first boot:
 Open the admin UI:
 
 ```
-http://localhost:8001/trex/
+http://localhost:8001/plugins/trex/web/
 ```
 
-Log in with those credentials. After login you'll land on the admin
-dashboard. **Change the default password** under **Settings** right away —
-the seeded credentials are well-known.
+(`http://localhost:8001/` redirects there.) Log in with those credentials.
+**Change the default password** on your **Profile** page right away — the
+seeded credentials are well-known.
+
+Native email/password login only works because the compose file sets
+`TREX_IDP_ENABLED: "true"` on `trex-server`; without it every native login
+endpoint answers `403`.
 
 :::tip
-To let other users sign up themselves, enable `auth.selfRegistration` in the
-admin UI's settings (or via the auth config). It's off by default so a fresh
-deployment isn't open to public registration.
+To let other users sign up themselves, set `auth.selfRegistration` to `true`
+(admin UI: **Admin → Auth → Settings**, or `disable_signup: false` through the
+management API's auth config). It's off by default so a fresh deployment isn't
+open to public registration.
 :::
 
 ## 3. Try the GraphQL endpoint
@@ -89,21 +98,37 @@ query {
 }
 ```
 
-You should see your admin user.
+GraphiQL runs as whoever the request authenticates as — the session cookie
+from the web UI login works — so as the admin you should see your admin user.
 
 ## 4. Connect to the analytical engine via psql
 
-The pgwire endpoint is published on host port `5433`:
+The pgwire endpoint is published on host port `5433`, but pgwire refuses to
+start without a password and the shipped `SWARM_CONFIG` sets none. Add one to
+the `pgwire` entry of the `server` node in `docker-compose.yml`:
 
-```bash
-psql -h localhost -p 5433 -U trex -d main
+```json
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
 ```
 
-The default password is empty. Once connected, try a federated query:
+and recreate both nodes (they share the `x-swarm-config` anchor):
+
+```bash
+docker compose up -d trex-data trex-server
+```
+
+Then connect — the password is the one you set; the user name is not checked:
+
+```bash
+PGPASSWORD=change-me psql -h localhost -p 5433 -U trex -d main
+```
+
+Once connected, try a federated query:
 
 ```sql
--- attach a remote Postgres (use any reachable PG)
-ATTACH 'postgresql://postgres:mypass@localhost:65433/testdb' AS pg (TYPE postgres);
+-- attach a remote Postgres; the engine runs inside the compose network,
+-- so the metadata Postgres is reachable as postgres:5432
+ATTACH 'postgresql://postgres:mypass@postgres:5432/testdb' AS pg (TYPE postgres);
 
 -- query across both Trex storage and the attached Postgres
 SELECT * FROM pg.public.<some_table> LIMIT 10;
@@ -114,9 +139,11 @@ For a deeper federation example, see
 
 ## 5. Issue an API key for code access
 
-Back in the admin UI, navigate to **Settings → API Keys** and create a key.
-Copy the `trex_…` value — you'll need it for MCP, the CLI, or any
-server-to-server integration.
+Back in the admin UI, open your **Profile** page and its **API Keys** tab
+(shown to admins) and create a key. Copy the `trex_…` value — it is only shown
+once, and you'll need it for MCP or any server-to-server integration. (The CLI
+uses a separate `sbp_…` access token — see
+[Quickstart: Connect with the CLI](connect-with-cli).)
 
 ```bash
 # example: hit the MCP server with the new key
@@ -128,13 +155,15 @@ curl -X POST http://localhost:8001/trex/mcp \
 
 ## What just happened
 
-The compose file started several services: Postgres (auth + plugin metadata),
-the `trex-data` node (the analytical engine + Arrow Flight transport), the
-`trex-server` node (everything else — GraphQL, auth, MCP, pgwire, the
-edge-function runtime, and the plugin loader), PostgREST (auto-REST over the
-Postgres metadata DB), plus Studio and Realtime. Inside the Trex nodes, the
-Rust binary loaded every SQL extension out of `EXTENSION_DIR`, then the
-`trexas` HTTP server brought up the Deno-based core management application. See
+The compose file started several services: `trex-init` (generated the root
+key and its derived secrets), Postgres (auth + plugin metadata), the
+`trex-data` node (the analytical engine + Arrow Flight transport; it also ran
+the schema migrations), the `trex-server` node (everything else — GraphQL,
+auth, MCP, pgwire, the in-process REST API and Realtime, the edge-function
+runtime, and the plugin loader), plus Studio. Inside the Trex nodes, the Rust
+binary loaded every SQL extension out of `EXTENSION_DIR`, the `db` extension
+started the services listed for that node in `SWARM_CONFIG`, and the `trexas`
+HTTP server brought up the Deno-based core management application. See
 [Concepts → Architecture](../concepts/architecture) for the full picture.
 
 ## Next steps

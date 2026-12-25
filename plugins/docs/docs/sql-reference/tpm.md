@@ -18,7 +18,7 @@ the plugin system as a whole, see [Concepts → Plugin System](../concepts/plugi
 ### Registry
 
 `tpm` reads from the URL configured in the `TPM_REGISTRY_URL` environment
-variable. The registry must speak the standard NPM HTTP API (the same one
+variable (default `https://registry.npmjs.org`). The registry must speak the standard NPM HTTP API (the same one
 `npm install` uses) — `pkgs.dev.azure.com`, GitHub Packages, npm.js,
 Verdaccio, and Sonatype Nexus all work.
 
@@ -46,10 +46,10 @@ take effect after restart. There is no live hot-reload of installed plugins
 ### Dependency resolution
 
 `trex_plugin_install` installs a single package. `trex_plugin_install_with_deps`
-walks the dep tree (using semver ranges from each `package.json`) and
-installs every dependency too — same algorithm as `npm install`, but only
-within the Trex-plugin scope (it doesn't pull in arbitrary npm packages,
-only those that are themselves Trex plugins).
+walks the `dependencies` of each resolved version (semver ranges, up to 10
+levels deep) and installs every dependency from the same registry into the
+same directory. Dev dependencies are ignored and there is no scope filter —
+every listed dependency is installed.
 
 ## Typical workflow
 
@@ -75,23 +75,26 @@ SELECT * FROM trex_plugin_delete('@trex/notebook', './plugins');
 
 ## Functions
 
-Every function returns JSON wrapped in a single `VARCHAR` column. Most return
-multiple rows (one per package).
+Every function is a table function that returns a single `VARCHAR` column
+holding one JSON document per row. Errors from the registry are returned as a
+JSON row with an `error` key rather than raised.
 
 ### `trex_plugin(name)`
 
-Fetch a package's npm metadata document (the `/{name}` endpoint of the
-registry). Lower-level than `trex_plugin_info` — useful when you need raw
-fields (deprecated flags, dist-tags, maintainers).
+Smoke-test function: returns one row with the text `TPM <name> 📦` in a
+column named `column0`. It does not contact the registry.
 
 ```sql
-SELECT * FROM trex_plugin('@trex/notebook');
+SELECT * FROM trex_plugin('hello');
 ```
 
 ### `trex_plugin_info(package_name)`
 
-Return a curated JSON describing the package: name, versions, latest, deps.
-Used by the admin UI's plugin browser.
+Fetch a package's registry metadata and return a curated summary. Used by
+the admin UI's plugin browser.
+
+**Returns:** TABLE(`package_info` VARCHAR) — one row:
+`{"name", "description", "latest_version", "versions": [...], "dist_tags": {...}}`.
 
 ```sql
 SELECT * FROM trex_plugin_info('@trex/notebook');
@@ -99,18 +102,25 @@ SELECT * FROM trex_plugin_info('@trex/notebook');
 
 ### `trex_plugin_resolve(package_spec)`
 
-Resolve a semver range to a concrete version without downloading. Returns
-the chosen version plus the resolved tarball URL.
+Resolve a version or semver range (or dist-tag) to a concrete version
+without downloading.
+
+**Returns:** TABLE(`resolve_info` VARCHAR) — one row:
+`{"package", "resolved_version", "tarball_url", "dependencies": {...}, "shasum"}`.
 
 ```sql
 SELECT * FROM trex_plugin_resolve('@trex/notebook@^1.0.0');
--- → {"name":"@trex/notebook","version":"1.4.2","tarball":"https://..."}
+-- → {"package":"@trex/notebook","resolved_version":"1.4.2","tarball_url":"https://...","dependencies":{},"shasum":"..."}
 ```
 
 ### `trex_plugin_tree(package_spec)`
 
-Show the full dependency tree, one row per node. Good for verifying what
-`install_with_deps` will pull in before you run it.
+Show the dependency tree (up to 5 levels), one row per package. Good for
+verifying what `install_with_deps` will pull in before you run it.
+Dependencies that fail to resolve are skipped.
+
+**Returns:** TABLE(`tree_info` VARCHAR) — one row per node:
+`{"package", "version", "depth", "parent", "tree_line"}`.
 
 ```sql
 SELECT * FROM trex_plugin_tree('@trex/notebook@1.4.2');
@@ -118,13 +128,18 @@ SELECT * FROM trex_plugin_tree('@trex/notebook@1.4.2');
 
 ### `trex_plugin_install(package_spec, install_dir)`
 
-Install a single package — no dependencies. Use only when you're certain
-the deps already exist on disk; otherwise prefer `install_with_deps`.
+Install a single package — no dependencies. Downloads the tarball, verifies
+its `shasum`, and extracts it to `<install_dir>/<scope>/<name>`. Use only
+when you're certain the deps already exist on disk; otherwise prefer
+`install_with_deps`.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| package_spec | VARCHAR | `@scope/name@version` or `@scope/name@semver-range`. |
+| package_spec | VARCHAR | `@scope/name`, `@scope/name@version` or `@scope/name@semver-range`. |
 | install_dir | VARCHAR | Target plugin directory (typically `./plugins`). |
+
+**Returns:** TABLE(`install_results` VARCHAR) — one row:
+`{"package", "version", "install_path", "success", "error"}`.
 
 ```sql
 SELECT * FROM trex_plugin_install('@trex/notebook@1.4.2', './plugins');
@@ -132,20 +147,24 @@ SELECT * FROM trex_plugin_install('@trex/notebook@1.4.2', './plugins');
 
 ### `trex_plugin_install_with_deps(package_spec, install_dir)`
 
-Install a package and all of its transitive dependencies. Idempotent —
-already-installed deps are skipped.
+Install a package and all of its transitive dependencies. A package that
+appears several times in the tree is installed once per call; packages
+already on disk are downloaded and extracted again.
+
+**Returns:** TABLE(`install_results` VARCHAR) — one row per installed
+package, same shape as `trex_plugin_install`.
 
 ```sql
 SELECT * FROM trex_plugin_install_with_deps('@trex/notebook@1.4.2', './plugins');
 ```
 
-This is the function the admin UI and GraphQL `installPlugin` mutation
-ultimately call.
-
 ### `trex_plugin_list(install_dir)`
 
-Enumerate the installed plugins in a directory. Reads each
-`package.json/version` field and reports.
+Enumerate the installed plugins in a directory by reading each package's
+`package.json`. Returns no rows if the directory does not exist.
+
+**Returns:** TABLE(`list_info` VARCHAR) — one row per package:
+`{"package", "version", "install_path"}`.
 
 ```sql
 SELECT * FROM trex_plugin_list('./plugins');
@@ -154,11 +173,15 @@ SELECT * FROM trex_plugin_list('./plugins');
 ### `trex_plugin_seed(install_dir)`
 
 Bulk-install the plugins listed in the `PLUGINS_SEED` environment variable (a
-JSON array of package specs). Used in build pipelines to bake a known set of
-plugins into the runtime image. The function also honors `PLUGINS_SEED_UPDATE`
-(re-fetch/update already-installed seed packages) and `PLUGINS_API_VERSION`
-(the dist-tag to resolve, default `latest`). If `PLUGINS_SEED` is empty or
-unset, this is a no-op.
+JSON array of package names or specs). Used in build pipelines and at boot
+to bake a known set of plugins into the runtime image. Names without a
+version are resolved at the dist-tag in `PLUGINS_API_VERSION` (default
+`latest`). Packages that already have a `package.json` on disk are skipped
+unless `PLUGINS_SEED_UPDATE=true`. If `PLUGINS_SEED` is empty or unset, this
+returns no rows.
+
+**Returns:** TABLE(`seed_results` VARCHAR) — one row per seed entry:
+`{"package", "version", "success", "skipped", "error"}`.
 
 ```sql
 SELECT * FROM trex_plugin_seed('./plugins');
@@ -166,8 +189,12 @@ SELECT * FROM trex_plugin_seed('./plugins');
 
 ### `trex_plugin_delete(package_name, install_dir)`
 
-Remove an installed plugin's directory. Does **not** remove dependencies
-even if they're now orphaned — current `tpm` does not refcount.
+Remove an installed plugin's directory (and its scope directory if that is
+now empty). Does **not** remove dependencies even if they're now orphaned —
+current `tpm` does not refcount.
+
+**Returns:** TABLE(`delete_results` VARCHAR) — one row:
+`{"package", "deleted", "error"}`.
 
 ```sql
 SELECT * FROM trex_plugin_delete('@trex/notebook', './plugins');

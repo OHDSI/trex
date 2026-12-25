@@ -6,15 +6,15 @@ sidebar_position: 4
 
 Two "infrastructure" extensions are loaded transparently every time Trex
 starts: `pool` and `runtime` (which loads under the core name `as`). Neither
-exposes user-facing SQL functions. They're worth understanding because they
-shape what you observe when running heavy workloads, debugging session-local
-state, or tuning concurrency.
+is something you call directly in day-to-day SQL. They're worth understanding
+because they shape what you observe when running heavy workloads, debugging
+session-local state, or tuning concurrency.
 
 ## The two layers
 
 | Extension | What it is |
 |-----------|------------|
-| **pool** | A loadable DuckDB/C-API extension exposing a shared connection pool — a fixed set of cloned engine connections fronted by a serialized write queue. Other extensions (`pgwire`, `runtime`/`as`, `db`, `etl`) lease connections from the pool instead of opening direct engine connections. The consumer-side bindings live in a separate `pool-client` (`trex-pool-client`) Rust crate. |
+| **pool** | A loadable DuckDB/C-API extension exposing a shared connection pool — a fixed set of cloned engine connections handed out one per session. There is no SQL routing, classification or write queue: a session runs its statements directly on its leased connection. Other extensions (`pgwire`, `runtime`/`as`, `db`, `etl`, `migration`, `transform`, `fhir`, `cache`) lease connections from the pool instead of opening direct engine connections. The consumer-side bindings live in a separate `pool-client` (`trex-pool-client`) Rust crate. |
 | **runtime** (`as`) | A Deno-based runtime hosted inside the engine process. Powers the edge-function workers and acts as the bridge between Express HTTP handlers and engine queries. Sits on top of `pool`. |
 
 ```mermaid
@@ -40,9 +40,10 @@ flowchart TD
     FunctionWorkers --> Runtime
 ```
 
-The pool is initialized at startup with a fixed number of connections. The
-size defaults to 1024 but is configurable via the `TREX_POOL_SIZE` environment
-variable (`plugins/pool/src/lib.rs`). Every incoming pgwire connection, every
+The pool is initialized when `pool.trex` loads — the `trex` binary always
+loads it first — with a fixed number of connections cloned from the engine's
+base connection. The size defaults to 1024 but is configurable via the
+`TREX_POOL_SIZE` environment variable (`plugins/pool/src/lib.rs`). Every incoming pgwire connection, every
 transform query, and every CDC pipeline leases a connection from the pool,
 executes, and returns it. Leases that aren't returned within a timeout
 (`TREX_POOL_LEASE_TIMEOUT_MS`, default 30s) surface an error pointing you at
@@ -62,15 +63,39 @@ substring check (`sql_may_dirty_session` in `plugins/pool/src/lib.rs`) marks a
 session dirty whenever a statement *might* leave non-replayable state behind
 (`TEMP`, `PREPARE`, `DECLARE`, `ATTACH`, `SET `, `USE `, `INSTALL`, `LOAD`, …).
 Only dirty sessions pay for the expensive catalog-cleanup pass when they're
-returned to the pool; the common read/`BEGIN`/`INSERT`/`COMMIT` hot path skips
-it. Writes across the pool are funneled through a serialized write queue so
-that concurrent sessions don't corrupt shared catalog state.
+returned to the pool; a clean session only gets a `ROLLBACK`, so the common
+read/`BEGIN`/`INSERT`/`COMMIT` hot path skips the cleanup. Concurrency between
+sessions is whatever the engine itself provides for separate connections to
+one database — the pool adds no write serialization of its own.
 
 This is invisible to the client. `psql` and JDBC see a normal Postgres session
 with normal session semantics. The reason it's worth knowing: if you're
 benchmarking pool sizing or debugging "why does my temp table disappear?", the
 answer is in this session/dirty-cleanup model — and a session that is never
 released (a leaked lease) permanently removes one connection from the pool.
+
+### Data nodes and server nodes
+
+Which backend a session uses depends on the node's entry in `SWARM_CONFIG`
+(selected by `SWARM_NODE`). On a data node (`data_node: true`, the default,
+and also when `SWARM_CONFIG` is unset) sessions lease local connections as
+described above. On a node with `data_node: false` — the `trex-server` node of
+the default compose stack — the pool has no local connections to hand out:
+each session is opened on a data node through the `db` extension's remote
+sessions over Arrow Flight, and statements and parameters are shipped there.
+Opening a remote session retries for about five seconds while gossip
+converges; until a data node has advertised its `flight` service, sessions
+fail with an error saying so.
+
+### HANA pushdown
+
+The pool also offers each session statement to the `hana_scan` extension's
+rewriter. When every table a read touches lives in one attached HANA catalog,
+the statement runs on HANA as a single query instead of being scanned table by
+table. `TREX_HANA_PUSHDOWN` controls this: `on` (default; falls back to normal
+execution when the rewriter declines or the pushed query fails), `off`, or
+`strict` (tests only — surfaces the decline or error). The
+`trex_hana_pushdown_stats()` table function reports the counters.
 
 ### Default catalog
 
@@ -83,19 +108,23 @@ of that session.
 
 ## Why `runtime` exists
 
-The Trex Deno runtime is more than a stock Deno — it embeds a connection
-listener that lets edge functions invoke each other (and core server code)
-through an in-process bus, bypassing the HTTP loopback. When the core server
-calls a plugin function, it doesn't make an HTTP request to itself; it queues
-a message on the bus, which `runtime` dispatches to the right Deno worker.
+The Trex Deno runtime is more than a stock Deno — it hosts the core server
+itself plus the edge-function and plugin workers, and gives them engine access
+and an in-process request bus:
 
-This matters in two contexts:
-
-- **Edge functions accessing the engine**: a function calling `trex_query()`
-  leases from the same `pool`, so a function that runs an `ATTACH` keeps that
-  state for the lifetime of that worker invocation's session.
-- **Inter-plugin calls**: the MCP `plugin-function-invoke` tool and certain
-  GraphQL operations route through this bus.
+- **Engine access**: every `new Trex.TrexDB(database)` in worker or core-server
+  code opens its own pool session, and `execute()` runs on that session until
+  `close()` returns the connection. Session-local state (an `ATTACH`, a temp
+  table) therefore lives exactly as long as that `TrexDB` object's session — and
+  a `TrexDB` that is never closed keeps its connection leased.
+- **Inter-worker calls**: a worker can call another plugin function through
+  the runtime's request bus (the `Trex` global's `tokioChannel` / `req`),
+  addressed as `<plugin>/<function>` (e.g. `postgrest/functions`), without an
+  HTTP round-trip. The
+  core server listens on the bus (`Trex.createRequestListener`) and dispatches
+  the message to the registered function handler, which runs the target
+  worker. HTTP requests from clients take the ordinary Express route to the same
+  handlers.
 
 ## What you might tune
 
@@ -116,8 +145,8 @@ most realistic workloads.
 
 ## Next steps
 
-- [SQL Reference → pgwire](../sql-reference/pgwire) covers the pool/pinning
-  story from the client side, plus the supported wire types.
+- [SQL Reference → pgwire](../sql-reference/pgwire) covers the pool story
+  from the client side, plus the supported wire types.
 - [SQL Reference → etl](../sql-reference/etl) is a primary pool consumer for
   CDC pipelines.
 - [Concepts → Query Pipeline](query-pipeline) shows where the pool sits in the

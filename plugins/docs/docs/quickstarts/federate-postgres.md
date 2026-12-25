@@ -8,25 +8,27 @@ Trex can query a remote Postgres as if it were a local catalog. This walkthrough
 attaches a Postgres database, runs a federated query that joins remote and
 local data, and shows how to push filters down to the remote source.
 
-It assumes you've completed [Quickstart: Deploy](deploy) and have a `psql`
-session against the pgwire endpoint:
+It assumes you've completed [Quickstart: Deploy](deploy), including giving
+pgwire a password, and have a `psql` session against the pgwire endpoint:
 
 ```bash
-psql -h localhost -p 5433 -U trex -d main
+PGPASSWORD=change-me psql -h localhost -p 5433 -U trex -d main
 ```
 
 You also need a reachable Postgres database. The default Trex stack ships one
-on host port `65433` — we'll use it as the remote source.
+(the `postgres` service, published on host port `65433`) — we'll use it as the
+remote source.
 
 ## 1. Attach the remote Postgres
 
 ```sql
-ATTACH 'postgresql://postgres:mypass@host.docker.internal:65433/testdb'
+ATTACH 'postgresql://postgres:mypass@postgres:5432/testdb'
   AS pg (TYPE postgres);
 ```
 
-`host.docker.internal` resolves the host machine from inside the Trex
-container; substitute the actual hostname/IP for production setups.
+The `ATTACH` runs inside the Trex containers, so it uses the compose service
+name and container port (`postgres:5432`), not the host port `65433`;
+substitute the actual hostname/IP for production setups.
 
 The catalog `pg` now exists alongside Trex's local `memory` catalog. List
 schemas:
@@ -78,45 +80,39 @@ The plan should show a `POSTGRES_SCAN` node with `Filters: region_id = 1` and
 `Projections: email` — confirming the filter and projection were sent to
 Postgres rather than streamed in full.
 
-## 4. Hide credentials with the database registry
+## 4. Keep the password out of the connection string
 
-For production, you don't want connection strings in SQL. Register the
-database with the management API:
+`duckdb_databases()` shows every attached catalog's path to every SQL user, so
+a password inlined in the `ATTACH` string is visible to anyone who can run SQL.
+Put it in a DuckDB secret instead and name the secret in the `ATTACH` — the
+same pattern trex itself uses when it attaches its `_config` database
+(`src/main.rs`):
 
-```bash
-TOKEN=trex_…   # an admin API key
+```sql
+CREATE SECRET prod_pg (
+  TYPE postgres,
+  HOST 'prod-db.internal',
+  PORT 5432,
+  DATABASE 'app',
+  USER 'readonly',
+  PASSWORD '…'
+);
 
-curl -X POST http://localhost:8001/trex/mcp \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc":"2.0","id":1,
-    "method":"tools/call",
-    "params":{
-      "name":"database-create",
-      "arguments":{
-        "name":"prod-pg",
-        "type":"postgres",
-        "host":"prod-db.internal",
-        "port":5432,
-        "database":"app",
-        "user":"readonly"
-      }
-    }
-  }'
+ATTACH '' AS prod (TYPE postgres, SECRET prod_pg);
 
-# Then store credentials separately:
-curl -X POST http://localhost:8001/trex/mcp \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-    "name":"database-credential-save",
-    "arguments":{"databaseId":"prod-pg","password":"…"}
-  }}'
+-- the attached catalog keeps its connection; drop the secret so it cannot be
+-- reused to send the password to another host
+DROP SECRET prod_pg;
 ```
 
-`pgwire` reads credentials from this registry at attach time, so subsequent
-sessions can `ATTACH 'prod-pg' (TYPE postgres)` without inlining secrets.
+Trex also has a database registry (`trexdb.database` plus encrypted
+`trexdb.database_credential` rows), managed from the admin UI's **Databases**
+page or the MCP tools `database-create` (`id`, `host`, `port`,
+`databaseName`, `dialect`) and `database-credential-save` (`databaseId`,
+`username`, `password`). Registered databases are attached automatically
+(as `<id>__srcdb`) only in D2E compatibility mode (`D2E_COMPAT=true`); in a
+plain deployment the registry stores the connection details but does not
+attach anything.
 
 ## What just happened
 
@@ -133,7 +129,7 @@ For a deeper explanation of what gets pushed down vs. streamed, see
 ## Next steps
 
 - **Other sources**: the same `ATTACH ... TYPE <kind>` pattern works for
-  MySQL, SQLite, BigQuery, ClickHouse ([SQL Reference → chdb](../sql-reference/chdb)),
+  MySQL, SQLite, BigQuery, Snowflake, ClickHouse ([SQL Reference → chdb](../sql-reference/chdb)),
   SAP HANA ([SQL Reference → hana](../sql-reference/hana)), and S3/HTTP.
 - **CDC into Trex**: continuously replicate a Postgres into Trex with
   [SQL Reference → etl](../sql-reference/etl).

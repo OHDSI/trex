@@ -220,8 +220,8 @@ session's HANA connection, so session-local state survives between statements:
 |-----------|------|-------------|
 | query | VARCHAR | SAP HANA SQL. The remote side parses it, so use HANA syntax. |
 | url | VARCHAR | `hdbsqls://...` connection URL. |
-| session_id | VARCHAR | Optional named parameter identifying a pooled HANA session. |
-| cardinality | BIGINT | Optional named parameter: the row count the optimizer assumes for the result. An attached catalog sets it to the table's row count. Ignored when `TREX_HANA_CARDINALITY=off`. |
+| session_id | VARCHAR | Optional named parameter identifying a pooled HANA session: a positive integer as text (`'0'`, empty or non-numeric means no session). |
+| cardinality | integer | Optional named parameter: the row count the optimizer assumes for the result. An attached catalog sets it to the table's row count. Ignored when `TREX_HANA_CARDINALITY=off`. |
 
 **Returns:** TABLE (dynamic columns from the query schema).
 
@@ -232,7 +232,13 @@ SELECT * FROM trex_hana_scan(
 );
 ```
 
-`hana_scan` and `trex_hana_query` are aliases — same function, three names.
+`hana_scan` (deprecated) and `trex_hana_query` are aliases — same function,
+three names.
+
+A scan fails once it has read more than `HANA_MAX_ROWS` rows (default
+10,000,000); add a `LIMIT` or raise the variable. Rows are fetched in batches
+of `HANA_BATCH_SIZE` (default 1024, 1 to 10000) and a failed connection is
+retried `HANA_MAX_RETRIES` times (default 3).
 
 ### `trex_hana_create_secret(name, url = ...)`
 
@@ -246,6 +252,26 @@ same name (a database already attached keeps the URL it was attached with).
 |-----------|------|-------------|
 | name | VARCHAR | The secret's name. |
 | url | VARCHAR | Named parameter: the `hdbsql(s)://USER:PASSWORD@host:port/DB[?...]` URL. |
+
+### `trex_hana_catalog_query(catalog, query)`
+
+Run one HANA read statement verbatim on the HANA system an attached catalog
+points to, so filters, joins, sorting and limits run on HANA instead of over
+full table scans. Like `trex_hana_scan_attached`, the connection URL comes
+from the `ATTACH`, so no credentials appear in the SQL text. The catalog name
+matches case-insensitively.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| catalog | VARCHAR | The name of an attached HANA database. |
+| query | VARCHAR | One HANA `SELECT` or `WITH` query, in HANA syntax. Anything else (DML, several statements) fails with `... runs a single SELECT or WITH query`. |
+
+**Returns:** TABLE (dynamic columns from the query schema).
+
+```sql
+ATTACH 'hdbsqls://user:pass@hana:39015/HDB' AS hq (TYPE hana);
+SELECT * FROM trex_hana_catalog_query('hq', 'SELECT TOP 1 ID, NAME FROM "CDM"."T1" ORDER BY ID');
+```
 
 ### `trex_hana_scan_attached(alias, hana_sql [, session_id] [, params])`
 
@@ -277,6 +303,14 @@ Execute a HANA DDL/DML statement that doesn't return a result set —
 `CREATE`, `INSERT`, `UPDATE`, `DELETE`, `CALL`. For `SELECT`, use
 `trex_hana_scan` instead. `session_id` is the optional positional third
 argument and has the same pooling behavior as in `trex_hana_scan`.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| connection_string | VARCHAR | HANA connection URL. |
+| sql_statement | VARCHAR | HANA statement to run. |
+| session_id | VARCHAR | Optional. Pooled session id, as in `trex_hana_scan`. |
+
+**Returns:** VARCHAR — `<n> statement(s) executed`.
 
 ```sql
 SELECT trex_hana_execute(
@@ -315,6 +349,22 @@ client can issue it as an ordinary statement. Clear one with `UNSET '<VAR>'`.
 
 A pooled connection is closed when its session ends, and as a backstop once it
 has been idle longer than `HANA_SESSION_IDLE_TTL_SECS` (default 600).
+
+### `trex_hana_evict_session(session_id)`
+
+Close every pooled HANA connection of a session now, discarding its `#temp`
+tables and session variables. The pgwire layer calls it when a client
+disconnects; call it yourself when you drive sessions from SQL.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| session_id | VARCHAR | The session id passed to `trex_hana_scan` / `trex_hana_execute`. |
+
+**Returns:** VARCHAR — `evicted <n>` (the number of connections closed).
+
+```sql
+SELECT trex_hana_evict_session('42');
+```
 
 ### `trex_hana_materialize_cohort(connection_string, source_sql, source_params_json, results_schema, cohort_definition_id, session_vars_json)`
 
@@ -375,7 +425,8 @@ declined.
 
 Any other value turns pushdown off, with one warning.
 
-`SELECT * FROM trex_hana_pushdown_stats()` returns one row of process-wide
+`SELECT * FROM trex_hana_pushdown_stats()` (registered by the `pool`
+extension) returns one row of process-wide
 counters: `pushed`, `declined`, `fell_back`, `failed`, plus `mode` and
 `rewriter_loaded`.
 
@@ -405,6 +456,8 @@ Any other value turns the estimates off, with one warning.
   ```bash
   sudo sysctl -w vm.max_map_count=262144
   ```
+- **Logging**: `HANA_LOG_LEVEL` (`ERROR`, `WARN`, `INFO` (default), `DEBUG`,
+  `TRACE`) sets the extension's log verbosity.
 - **Credentials in URLs are visible** in `duckdb_databases()` (the ATTACH
   path) when attached without `SECRET`; attach with a secret (see
   [Attaching HANA](#attaching-hana)). A URL passed to `trex_hana_scan` is part

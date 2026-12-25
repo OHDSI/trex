@@ -6,10 +6,13 @@ sidebar_position: 10
 
 The `atlas` extension renders [OHDSI Atlas](https://www.ohdsi.org/atlas/)
 cohort definitions into executable SQL. It wraps the
-[Circe-BE](https://github.com/OHDSI/circe-be) Java library (compiled via
-GraalVM to a native image) and exposes the core operations as DuckDB
-functions: render JSON to SQL, translate dialects, and run the two as one
-step.
+[Circe-BE](https://github.com/OHDSI/circe-be) Java library and OHDSI
+SqlRender (compiled via GraalVM to a native image) and exposes the core
+operations as DuckDB functions: render cohort JSON to SQL, render and
+translate SqlRender templates, and run the cohort path as one step.
+
+The extension is built from `plugins/atlas` and ships as `circe.trex`
+(npm package `@trex/circe`).
 
 Use it when you have OMOP CDM data in Trex and want to evaluate cohort
 definitions exported from Atlas. Render the cohort once, translate to your
@@ -28,8 +31,8 @@ executed, populates the standard OMOP `cohort` results table.
 
 ### Render options
 
-The render-options JSON (second arg to `*_render*` functions) uses
-camelCase keys:
+The options JSON (second argument to `trex_atlas_json_to_sql` and
+`trex_atlas_generate_and_translate`) uses camelCase keys:
 
 ```json
 {
@@ -42,108 +45,32 @@ camelCase keys:
 }
 ```
 
-`targetTable` defaults to `cohort` — the standard OMOP results table.
-`cohortId` distinguishes multiple cohorts that share one results
-table. `generateStats` controls whether Circe emits the optional
+`targetTable` is the results table to insert into (the standard OMOP table
+is `cohort`). `cohortId` distinguishes multiple cohorts that share one
+results table. `generateStats` controls whether Circe emits the optional
 inclusion-rule statistics SQL alongside the cohort INSERT.
 
 ### Base64-encoded cohort JSON
 
-`trex_atlas_json_to_sql` and `trex_atlas_check_cohort` accept the cohort
-JSON only in **base64-encoded** form. Either encode client-side
-(`base64 -w0 cohort.json`) or wrap the value in
-`encode(<json>::bytea, 'base64')` at the SQL level. Passing raw JSON
-will fail.
+`trex_atlas_json_to_sql`, `trex_atlas_generate_and_translate` and
+`trex_atlas_check_cohort` accept the cohort JSON only in
+**base64-encoded** form. Either encode client-side (`base64 -w0
+cohort.json`) or encode in SQL with `to_base64(encode(<json>))`. Passing
+raw JSON fails with `base64 decode failed`.
+
+```sql
+SELECT to_base64(encode(content)) AS cohort_b64
+FROM read_text('/data/cohort.json');
+```
 
 ## Cohort rendering workflow
 
-The correct composition for turning a cohort JSON into executable
-dialect-specific SQL is `json_to_sql` → `sql_translate`:
+The one-step path renders the cohort and translates it to the DuckDB
+dialect that Trex's engine runs:
 
 ```sql
-SELECT trex_atlas_sql_translate(
-  trex_atlas_json_to_sql(
-    encode(cohort_def::bytea, 'base64'),
-    '{
-      "cdmSchema": "cdm",
-      "vocabularySchema": "cdm",
-      "resultSchema": "results",
-      "targetTable": "cohort",
-      "cohortId": 1,
-      "generateStats": false
-    }'
-  ),
-  'postgresql'
-) AS rendered_sql
-FROM (SELECT readfile('/data/cohort.json') AS cohort_def) t;
-```
-
-`trex_atlas_sql_render_translate` is **not** the cohort shortcut for
-this — it's a SqlRender helper for already-templated SQL strings (see
-its entry below).
-
-### SQL dialects
-
-Atlas / OHDSI tools generate SQL using SqlRender's annotation syntax.
-`atlas` translates this to a target dialect at the SQL level — supported
-dialects include `postgresql`, `sql server`, `oracle`, `redshift`,
-`bigquery`, `spark`, `impala`, `netezza`, `snowflake`. For Trex's
-analytical engine, use `postgresql` (it's the closest dialect Trex
-understands).
-
-## Typical workflow
-
-```sql
--- 1. Validate the cohort JSON (base64-encoded)
-SELECT trex_atlas_check_cohort('<base64-cohort-json>');
-
--- 2. Render the cohort JSON to annotated SqlRender SQL, then translate
---    to the target dialect.
-SELECT trex_atlas_sql_translate(
-  trex_atlas_json_to_sql(
-    '<base64-cohort-json>',
-    '{"cdmSchema":"cdm","resultSchema":"results","cohortId":1}'
-  ),
-  'postgresql'
-);
-
--- 3. Execute the returned SQL against your CDM
---    (typically copy/paste into a transform plugin or directly run via SQL)
-```
-
-## Functions
-
-### `trex_atlas_check_cohort(base64_cohort_json)`
-
-Validate a cohort JSON definition without rendering. The cohort JSON
-must be **base64-encoded** (the same encoding `trex_atlas_json_to_sql`
-expects). Returns a JSON result with `valid: true/false` and an error
-message if invalid. Run this before render to surface bad inputs early.
-
-```sql
--- Encode at the SQL level
-SELECT trex_atlas_check_cohort(
-  encode(readfile('/data/cohort.json')::bytea, 'base64')
-);
-
--- Or pass an already-base64'd string
-SELECT trex_atlas_check_cohort('<base64-cohort-json>');
-```
-
-`circe_check_cohort` is a deprecated alias.
-
-### `trex_atlas_json_to_sql(base64_definition, options)`
-
-Render a cohort JSON to SQL using OHDSI SqlRender annotation syntax. The
-first argument must be **base64-encoded** cohort JSON. The output is
-*not* yet dialect-specific — feed it to `trex_atlas_sql_translate`.
-
-The `options` JSON uses camelCase keys: `cdmSchema`, `vocabularySchema`,
-`resultSchema`, `targetTable`, `cohortId`, `generateStats`.
-
-```sql
-SELECT trex_atlas_json_to_sql(
-  '<base64-cohort-json>',
+SELECT trex_atlas_generate_and_translate(
+  to_base64(encode(content)),
   '{
     "cdmSchema": "cdm",
     "vocabularySchema": "cdm",
@@ -152,123 +79,154 @@ SELECT trex_atlas_json_to_sql(
     "cohortId": 1,
     "generateStats": false
   }'
+) AS rendered_sql
+FROM read_text('/data/cohort.json');
+```
+
+For another dialect, compose `json_to_sql` → `sql_translate` yourself:
+
+```sql
+SELECT trex_atlas_sql_translate(
+  trex_atlas_json_to_sql('<base64-cohort-json>', '{"cdmSchema":"cdm","resultSchema":"results","targetTable":"cohort","cohortId":1}'),
+  'postgresql'
+);
+```
+
+`trex_atlas_sql_render` and `trex_atlas_sql_render_translate` are **not**
+cohort functions — they are SqlRender helpers for already-templated SQL
+strings (see their entries below).
+
+### SQL dialects
+
+Atlas / OHDSI tools generate SQL in SqlRender's annotated SQL Server
+dialect. `trex_atlas_sql_translate` converts it to a target dialect using
+SqlRender's dialect names, e.g. `postgresql`, `sql server`, `oracle`,
+`redshift`, `bigquery`, `spark`, `snowflake`. `trex_atlas_generate_and_translate`
+always targets `duckdb`, which is what Trex's engine understands.
+
+## Functions
+
+All functions take and return VARCHAR. A `NULL` argument gives `NULL`, and
+so does a failure inside the native library (including when the native
+library cannot be loaded), so check for `NULL` results.
+
+### `trex_atlas_check_cohort(base64_cohort_json)`
+
+Run Circe's checks over a cohort definition without rendering it. The
+cohort JSON must be **base64-encoded**. Returns the check results (the
+warnings Circe reports) as a JSON string. Run this before rendering to
+surface problems early.
+
+```sql
+SELECT trex_atlas_check_cohort('<base64-cohort-json>');
+```
+
+`circe_check_cohort` is a deprecated alias.
+
+### `trex_atlas_json_to_sql(base64_definition, options)`
+
+Render a cohort JSON to SQL in SqlRender's annotated SQL Server dialect.
+The first argument must be **base64-encoded** cohort JSON; `options` is the
+[render options](#render-options) JSON. The output is *not* yet translated —
+feed it to `trex_atlas_sql_translate`, or use
+`trex_atlas_generate_and_translate` instead.
+
+```sql
+SELECT trex_atlas_json_to_sql(
+  '<base64-cohort-json>',
+  '{"cdmSchema":"cdm","resultSchema":"results","targetTable":"cohort","cohortId":42,"generateStats":false}'
 );
 ```
 
 `circe_json_to_sql` is a deprecated alias.
 
-### `trex_atlas_sql_render(cohort_definition, render_options)`
+### `trex_atlas_generate_and_translate(base64_definition, options)`
 
-Same as `json_to_sql` but accepts the structured render-options block.
-Prefer this when you have non-default schemas/tables. The cohort JSON
-must be base64-encoded; the render-options JSON uses the camelCase keys
-documented in [Render options](#render-options): `cdmSchema`,
-`vocabularySchema`, `resultSchema`, `targetTable`, `cohortId`,
-`generateStats`.
+`trex_atlas_json_to_sql` followed by translation to the `duckdb` dialect, in
+one call. Takes the same arguments as `trex_atlas_json_to_sql` and returns
+SQL ready to run on Trex.
+
+```sql
+SELECT trex_atlas_generate_and_translate(
+  '<base64-cohort-json>',
+  '{"cdmSchema":"cdm","resultSchema":"results","targetTable":"cohort","cohortId":42,"generateStats":false}'
+);
+```
+
+### `trex_atlas_sql_render(sql_template, parameters_json)`
+
+SqlRender `render`: substitute the `@name` parameters in an annotated SQL
+template with the values in `parameters_json`. No dialect translation.
 
 ```sql
 SELECT trex_atlas_sql_render(
-  '<base64-cohort-json>',
-  '{
-    "cdmSchema": "cdm",
-    "vocabularySchema": "cdm",
-    "resultSchema": "results",
-    "targetTable": "cohort",
-    "cohortId": 1
-  }'
+  'SELECT * FROM @schema.patients WHERE age = @age;',
+  '{"schema": "cdm", "age": "25"}'
 );
+-- SELECT * FROM cdm.patients WHERE age = 25;
 ```
 
 ### `trex_atlas_sql_translate(sql, dialect)`
 
-Translate annotated SQL into a specific database dialect. Use after
-`json_to_sql` / `sql_render`, or directly on hand-written annotated SQL.
-
-| Dialect | Notes |
-|---------|-------|
-| `postgresql` | Closest match for Trex's engine. |
-| `sql server` | T-SQL. |
-| `oracle` | Oracle-specific syntax. |
-| `bigquery` | Google BigQuery. |
-| `spark` | Spark SQL. |
-| Others | `redshift`, `impala`, `netezza`, `snowflake`. |
+Translate SqlRender-dialect (SQL Server) SQL into a target dialect. Use
+after `trex_atlas_json_to_sql` / `trex_atlas_sql_render`, or directly on
+hand-written SQL.
 
 ```sql
-SELECT trex_atlas_sql_translate(
-  'SELECT @cdm_schema.person.* FROM @cdm_schema.person',
-  'postgresql'
-);
+SELECT trex_atlas_sql_translate('SELECT TOP 10 * FROM patients;', 'postgresql');
+-- TOP 10 becomes LIMIT 10
 ```
 
 ### `trex_atlas_sql_render_translate(sql_template, target_dialect, parameters_json)`
 
-A **SqlRender helper** — renders an annotated SQL template by
-substituting the parameters in `parameters_json`, then translates the
-result to `target_dialect`. This is the OHDSI SqlRender
-`render(...)` + `translate(...)` two-step exposed as a single function.
+SqlRender `render(...)` + `translate(...)` as a single function: substitute
+the parameters, then translate to `target_dialect`.
 
-It does **not** take a cohort JSON. For cohort rendering, use
-`trex_atlas_json_to_sql` followed by `trex_atlas_sql_translate` — see
+It does **not** take a cohort JSON. For cohorts, use
+`trex_atlas_generate_and_translate` — see
 [Cohort rendering workflow](#cohort-rendering-workflow).
 
 ```sql
 SELECT trex_atlas_sql_render_translate(
-  'SELECT * FROM @cdm_schema.person WHERE person_id = @person_id',
+  'SELECT TOP @limit * FROM @schema.patients;',
   'postgresql',
-  '{"cdm_schema":"cdm","person_id":42}'
+  '{"limit": "5", "schema": "cdm"}'
 );
 ```
-
-:::tip
-Don't reach for this function to render a cohort. The cohort path is
-`trex_atlas_sql_translate(trex_atlas_json_to_sql(<base64-cohort>, <opts>), <dialect>)`.
-:::
 
 `circe_sql_render_translate` is a deprecated alias.
 
-### `trex_atlas_generate_and_translate(specification, target_dialect)`
+### `trex_atlas_hello(name)` and `trex_atlas_openssl_version(name)`
 
-Variant accepting a wrapping "specification" object (used by some Atlas
-exports that bundle cohorts with descriptive metadata). Returns translated
-SQL ready to execute.
-
-```sql
-SELECT trex_atlas_generate_and_translate(
-  '<atlas-specification-json>',
-  'postgresql'
-);
-```
-
-### `trex_atlas_hello(name)` and `trex_atlas_openssl_version(version_type)`
-
-Diagnostic functions: `hello` confirms the extension loaded; `openssl_version`
-reports the linked OpenSSL build (relevant for FIPS / OpenSSL 3.x compliance
-tracking).
+Diagnostic functions: `trex_atlas_hello('Sam')` returns `Circe Sam` and
+confirms the extension loaded; `trex_atlas_openssl_version(name)` returns
+`Circe <name>, my linked OpenSSL version is ...`, reporting the linked
+OpenSSL build.
 
 ```sql
 SELECT trex_atlas_hello('world');
-SELECT trex_atlas_openssl_version('full');
+SELECT trex_atlas_openssl_version('check');
 ```
 
 ## Operational notes
 
-- **Native image, not JVM.** The Circe library is compiled to a GraalVM
-  native image — there is no JVM startup cost on extension load, but you
-  also can't drop in alternative Atlas tools without recompiling.
+- **Native image, not JVM.** Circe and SqlRender are compiled to a GraalVM
+  native image, loaded on the first call to a rendering function — there is
+  no JVM, but you also can't drop in alternative Atlas tools without
+  recompiling.
 - **The output is SQL, not a result.** These functions don't run the
-  rendered SQL against your CDM — that's your job. Pipe the output through
-  `trex_etl_*`, a transform plugin, or run it directly via the engine.
-- **Schema substitution is naive.** Render-options keys (`cdmSchema`,
-  `resultSchema`, `vocabularySchema`) are token-replaced into the rendered
-  SQL. Make sure your schema names are valid SQL identifiers.
-- **Pair with `cql2elm`** for measure evaluation: Atlas defines populations
-  in cohort JSON; CQL defines clinical logic over those populations.
+  rendered SQL against your CDM — that's your job. Run it directly via the
+  engine or from a [transform](transform) model.
+- **Schema names are substituted verbatim.** Render-options keys
+  (`cdmSchema`, `resultSchema`, `vocabularySchema`) are inserted into the
+  rendered SQL as-is. Make sure your schema names are valid SQL identifiers.
 
 ## Next steps
 
 - [SQL Reference → cql2elm](cql2elm) — Clinical Quality Language → ELM,
   paired with FHIR for measure evaluation.
-- [SQL Reference → fhir](fhir) — the FHIR server. Cohorts identified in
-  Atlas can be pulled out via FHIR `$everything` operations.
+- [SQL Reference → fhir](fhir) — the FHIR server.
+- [SQL Reference → webapi](webapi) — the OHDSI WebAPI, which serves Atlas
+  itself.
 - The OHDSI [Atlas docs](https://www.ohdsi.org/atlas/) for the cohort
   definition format.

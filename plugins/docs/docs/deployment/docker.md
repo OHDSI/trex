@@ -15,9 +15,9 @@ services. The repository ships several compose files for different scenarios.
 | File | Purpose |
 |------|---------|
 | `docker-compose.yml` | Default stack: a two-node Trex cluster (`trex-data` + `trex-server`) on Postgres 16, plus a Studio sidecar. The REST API and Realtime are served in-process on `trex-server` (`@trex/postgrest` plugin / native Realtime). Uses the published image. |
-| `docker-compose.dev.yml` | Development overlay. Collapses to a single-node `trex` service and live-mounts `core/server`, `core/event`, `functions`, and the prebuilt `plugins/web/dist`, `plugins/notebook/dist`, `plugins/storage`, and `plugins/postgrest` directories so changes take effect without rebuilding. |
-| `docker-compose.dx.yml` | Standalone devx stack: a single-node trex with the devx plugin and `devx_ext` extension activated via `TREX_DX_ENABLED=true`. The devx payload is baked into the standard image (`ghcr.io/ohdsi/trexsql:latest`) in gated folders and ignored unless that variable is set. Runs alongside the default stack (ports offset +1000 on HTTP / +20 on pg). |
-| `docker-compose.pg-trex.yml` | Replaces vanilla Postgres with the `pg-trex` image (Postgres + the Trex extensions co-located in one process). Uses gossip port `7946`. |
+| `docker-compose.dev.yml` | Standalone development stack (its own `trex-init`, `postgres` and a single-node `trex` service), built from the local `Dockerfile` as `ghcr.io/ohdsi/trexsql:dev`. Runs `core/server` and `core/event` from source rather than the bundled eszips, and live-mounts `core/server`, `core/event`, `functions`, the prebuilt `plugins/web/dist`, `plugins/notebook/dist` and `plugins/aithon/dist`, plus `plugins/storage`, `plugins/postgrest` and `plugins-dev/toy-agent`, so changes take effect without rebuilding. |
+| `docker-compose.dx.yml` | Standalone devx stack: a single-node trex (data node running Flight, `trexas` and `pgwire`) with the devx plugin and `devx_ext` extension activated via `TREX_DX_ENABLED=true`. The devx payload is baked into the standard image (`ghcr.io/ohdsi/trexsql:latest`) in gated folders and ignored unless that variable is set. Runs alongside the default stack under the project name `trex-dx`, on host ports `9000`/`9001` (HTTPS/HTTP), `5453` (pgwire) and `65443` (Postgres). |
+| `docker-compose.pg-trex.yml` | Standalone single-container stack built from `plugins/pg_trex/Dockerfile`: Postgres with the `pg_trex` extension loading the Trex extensions in-process (`shared_preload_libraries=pg_trex`). Uses gossip port `7946`. |
 
 ## Secrets
 
@@ -50,7 +50,8 @@ This starts:
   Flight SQL on `50051` (internal only). Runs the schema migrations.
 - **trex-server** — the non-data node. Serves the web/MCP/REST/GraphQL/Realtime
   HTTP surface on `8001`, the TLS variant on `8000`, and the pgwire endpoint on
-  `5433`. Opens remote sessions to `trex-data`. Realtime runs **in-process**
+  `5433` (see the [pgwire password note](#pgwire-needs-a-password)). It skips
+  the schema migrations; the data node runs them. Opens remote sessions to `trex-data`. Realtime runs **in-process**
   here (Phoenix-channels at `/trex/realtime/v1/*`) — there is no separate
   Realtime container.
 - **studio** — the Supabase Studio sidecar (internal only; Trex proxies
@@ -64,11 +65,29 @@ The two nodes auto-converge: gossip seeds are derived from the `nodes` map in
 `SWARM_CONFIG`. `trex-data` advertises Flight under its gossip host so the server
 gets a routable endpoint.
 
+`trex-server` sets `TREX_IDP_ENABLED: "true"`, which turns on the native
+email/password login (off in the engine by default) so the seeded
+`admin@trex.local` account can sign in. See
+[Environment → Authentication](environment#authentication).
+
+### pgwire needs a password
+
+pgwire refuses to start without a password, and the `pgwire` entry in the
+shipped compose files has none, so out of the box nothing listens on `5433`
+(the refusal is reported as the start function's result, so the node still
+comes up healthy). Add a `password` to that entry in `SWARM_CONFIG`:
+
+```json
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
+```
+
+Clients then authenticate with that password; the user name is not checked.
+
 ## Published Ports
 
 | Host | Container | Service |
 |------|-----------|---------|
-| `8001` | `8001` | HTTP — Web UI, GraphQL, REST proxy, MCP, edge functions, auth (on `trex-server`). |
+| `8001` | `8001` | HTTP — Web UI, GraphQL, REST, MCP, edge functions, auth (on `trex-server`). |
 | `8000` | `8000` | HTTPS — TLS-terminated variant of the same surface. |
 | `5433` | `5432` | pgwire — Postgres-compatible wire protocol into the analytical engine. |
 | `65433` | `5432` | Postgres metadata DB. |
@@ -146,25 +165,32 @@ There is **no** standalone `trex` service in the base file — that exists only 
 [`docker-compose.yml`](https://github.com/OHDSI/trex/blob/develop/docker-compose.yml)
 for the full definition.
 
-## Development Overlay
+## Development Stack
 
-For live source mounts during plugin / server development:
+For live source mounts during plugin / server development, use the dev file
+on its own — it is a complete stack, not an overlay (combining it with
+`docker-compose.yml` would bind ports `8000`/`8001`/`5433` twice):
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+docker compose -f docker-compose.dev.yml build trex
+docker compose -f docker-compose.dev.yml up -d
 ```
 
-The overlay defines a single-node `trex` service and bind-mounts `./core/server`,
-`./core/event`, `./functions`, and the prebuilt `./plugins/web/dist`,
-`./plugins/notebook/dist`, `./plugins/storage`, and `./plugins/postgrest` into
-the container so edits on the host take effect without rebuilding.
+It defines a single-node `trex` service built from the local `Dockerfile` and
+bind-mounts `./core/server`, `./core/event`, `./functions`, the prebuilt
+`./plugins/web/dist`, `./plugins/notebook/dist` and `./plugins/aithon/dist`,
+plus `./plugins/storage`, `./plugins/postgrest` and `./plugins-dev/toy-agent`
+into the container so edits on the host take effect without rebuilding. Build
+the frontends (`npm run build` in each plugin) first so their `dist/`
+directories exist.
 
 ## Services Started by Default
 
-The Rust `trex` binary boots the engine, loads every `*.trex` /
-`*.duckdb_extension` in `EXTENSION_DIR` (default `/usr/lib/trexsql/extensions`),
-then iterates the `extensions` array for its `SWARM_NODE` in `SWARM_CONFIG` to
-start service extensions:
+The Rust `trex` binary boots the engine and loads every `*.trex` /
+`*.duckdb_extension` in `EXTENSION_DIR` (default `/usr/lib/trexsql/extensions`,
+`pool.trex` first). While the `db` extension loads, it reads `SWARM_CONFIG`,
+starts gossip, and starts each entry in the `extensions` array for its
+`SWARM_NODE` (loading the service's own `.trex` first):
 
 - **flight** (on `trex-data`) — the Arrow Flight SQL service on `:50051`. The
   data node holds the analytical pool.
@@ -180,34 +206,53 @@ The image is built in multiple stages:
 
 1. **builder** (`debian:trixie-slim`) — Installs Rust 1.95, downloads the pinned
    `libtrexsql.so` from `github.com/p-hoffmann/trexsql-rs` (and `libchdb.so`),
-   then builds the `trex` binary with cached dependency layers.
-2. **web-builder** (`node:22-trixie-slim`) — Builds the admin web UI (`plugins/web`).
-3. **notebook-builder** (`node:22-trixie-slim`) — Builds the React notebook bundle
-   (`plugins/notebook`).
-4. **docs-builder** (`node:22-trixie-slim`) — Builds the Docusaurus docs site.
-5. **pg-meta-builder** (`node:22-trixie-slim`) — Builds `postgres-meta` (TypeScript → `dist/`).
-6. **studio-builder** (`node:22-trixie-slim`) — Builds the Studio Next.js static export.
-7. **runtime** (`node:22-trixie-slim`) — Installs Deno and the runtime
-   dependencies, copies the artefacts from the previous stages, fetches the
-   npm-distributed and official DuckDB extensions into the extensions dir,
-   pre-bundles the core Deno workers into eszips, and sets `trex` as the entry
-   point.
+   then builds the `trex` binary and `libtrexsql_engine` with cached dependency
+   layers.
+2. **web-builder**, **notebook-builder**, **docs-builder**, **aithon-builder**,
+   **pg-meta-builder**, **storage-builder**, **studio-builder**
+   (`node:22-trixie-slim`) — Build the admin web UI, the notebook bundle, this
+   Docusaurus site, the aithon UI, `postgres-meta`, Supabase Storage, and the
+   Studio static export.
+3. **assembler** (`node:22-trixie-slim`) — Assembles the runtime file tree:
+   installs the npm-published `@trex/*` extensions and copies every `.trex`
+   into `/usr/lib/trexsql/extensions`, fetches the official DuckDB extensions,
+   writes the workspace-free runtime `deno.json`, and pre-bundles the core Deno
+   workers into eszips with `trex bundle`.
+4. **prod** (`node:22-trixie-slim`) — Lean runtime: Deno, the `trex` binary and
+   native libraries (ONNX Runtime, the ADBC Snowflake driver), the assembled
+   tree, `/usr/local/bin/trex-init`, and `/usr/src/entrypoint.sh` as the entry
+   point. Not published by CI; build it with `docker build --target prod .`.
+5. **devx-ext-builder** (`rust:1.95-bookworm`) and **devx-builder** — Build the
+   `devx_ext` extension and the devx plugin.
+6. **full** (the default, last stage, and the only image CI publishes) — `prod`
+   plus dev tooling (Playwright + Chromium, the Claude Code CLI, `gh`, bun,
+   Python/uv/Prefect), the `chdb` extension, the claw, d2esupport, studio,
+   pg-meta and aithon plugins under `plugins-dev`, and the devx payload in gated
+   folders that only `TREX_DX_ENABLED=true` exposes. Shinylive is opt-in with
+   `--build-arg INSTALL_SHINYLIVE=true`.
 
-The `TREXSQL_VERSION` (`v2.0.0-trex.1`) and `CHDB_VERSION` (`v3.6.0`) build args
-pin the upstream native libraries.
+The entry point (`docker/entrypoint.sh`) generates a self-signed TLS certificate
+at `/usr/src/server.crt` / `.key` unless both are mounted (mount real ones in
+production), refuses to start without `TREX_ROOT_KEY`, applies the
+`TREX_DX_ENABLED` gate, and then `exec`s `trex`.
+
+Build args pin the upstream pieces: `TREXSQL_VERSION` (`v2.0.0-trex.7`),
+`CHDB_VERSION` (`v3.6.0`), `DENO_VERSION` (`v2.7.14`), `DUCKDB_VERSION`
+(`2.0.0`), and the DuckDB extension lists `DUCKDB_CORE_EXTENSIONS` /
+`DUCKDB_COMMUNITY_EXTENSIONS` (`snowflake bigquery`).
 
 ## Accessing Services
 
 | Service | URL |
 |---------|-----|
-| Web UI | http://localhost:8001/trex/ |
+| Web UI | http://localhost:8001/plugins/trex/web/ (`/` redirects here) |
 | GraphiQL | http://localhost:8001/trex/graphiql (set `ENABLE_GRAPHIQL=true`) |
-| Documentation | http://localhost:8001/trex/docs/ |
+| Documentation | http://localhost:8001/plugins/trex/docs/ |
 | MCP | http://localhost:8001/trex/mcp |
 | REST (PostgREST-compatible, served by `@trex/postgrest`) | http://localhost:8001/trex/rest/v1 |
 | Postgres metadata | `postgresql://postgres:mypass@localhost:65433/testdb` |
-| pgwire (analytical engine) | `postgresql://localhost:5433/main` |
-| HTTPS (self-signed) | https://localhost:8000/trex/ |
+| pgwire (analytical engine) | `postgresql://trex:<password>@localhost:5433/main` (after [adding a password](#pgwire-needs-a-password)) |
+| HTTPS (self-signed) | https://localhost:8000/plugins/trex/web/ |
 
 For cloud-managed deployments, see [`deploy/`](https://github.com/OHDSI/trex/tree/develop/deploy)
 which uses Pulumi to provision Trex on AWS ECS Fargate or Azure Container Apps.

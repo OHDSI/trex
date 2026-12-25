@@ -152,6 +152,11 @@ SELECT trex_etl_start(
 | retry_delay | INTEGER | 10000 | Delay (ms) between retry attempts on connection failure. |
 | retry_max | INTEGER | 5 | Maximum retry attempts before the pipeline goes to `error` state. |
 
+**Returns:** VARCHAR — `Pipeline '<name>' started` (`... started (copy_only)`
+for `copy_only`). An unknown mode, a non-positive `batch_size` /
+`batch_timeout`, a negative retry value, or a name already in use raises an
+error.
+
 Tuning: bigger `batch_size` improves throughput but increases peak memory and
 end-to-end latency. `batch_timeout` is the *maximum* a row sits in the buffer
 before being applied — set it to your latency target.
@@ -159,6 +164,9 @@ before being applied — set it to your latency target.
 ### `trex_etl_stop(name)`
 
 Stop a running pipeline, identified by its registry `name`.
+
+**Returns:** VARCHAR — `Pipeline '<name>' stopped`; an unknown name raises
+`Pipeline '<name>' not found`.
 
 ```sql
 SELECT trex_etl_stop('my_pipeline');
@@ -168,7 +176,7 @@ SELECT trex_etl_stop('my_pipeline');
 
 Show every pipeline known to this node.
 
-**Returns:** TABLE
+**Returns:** TABLE (all columns VARCHAR)
 
 | Column | Description |
 |--------|-------------|
