@@ -4,9 +4,11 @@ Verifies that the ai extension can load, report status/GPU info, and
 (with network access) download a small model, generate text, chat, and unload.
 """
 
+import json
 import os
 import queue
 import shutil
+import time
 import pytest
 from conftest import AI_EXT, REPO_ROOT, Node, alloc_ports
 
@@ -89,6 +91,75 @@ def test_ai_generate_no_model_error(node_factory):
     assert len(result) == 1
     text = result[0][0].lower()
     assert "not found" in text or "not loaded" in text or "error" in text
+
+
+def _submit_batch(node, model, prompt, max_tokens=4):
+    req = json.dumps({"model": model, "prompt": prompt, "max_tokens": max_tokens})
+    result = node.execute(f"SELECT trex_ai_batch_process('{req}')", timeout=AI_TIMEOUT)
+    submitted = json.loads(result[0][0])
+    assert "request_id" in submitted, submitted
+    return submitted
+
+
+def _wait_batch_result(node, request_id, timeout=30):
+    """Poll trex_ai_batch_result until the request reaches a terminal state."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        result = node.execute(f"SELECT trex_ai_batch_result('{request_id}')")
+        last = json.loads(result[0][0])
+        if last.get("status") in ("done", "error"):
+            return last
+        time.sleep(0.1)
+    pytest.fail(f"batch request {request_id} never finished; last result: {last}")
+
+
+def test_ai_batch_unknown_model_produces_error_result(node_factory):
+    """A queued batch request for an unknown alias is consumed and ends in an
+    error result instead of staying "Request not found" forever."""
+    node = node_factory(load_ai=True, load_db=False)
+    submitted = _submit_batch(node, "nonexistent-batch-model", "hi")
+    assert submitted["status"] == "queued"
+
+    final = _wait_batch_result(node, submitted["request_id"])
+    assert final["request_id"] == submitted["request_id"]
+    assert final["status"] == "error"
+    assert final["success"] is False
+    assert "nonexistent-batch-model" in final["error_message"]
+    assert "Request not found" not in final["error_message"]
+
+
+def test_ai_batch_ids_are_unique_and_all_consumed(node_factory):
+    """Several requests submitted back-to-back each get their own id and all
+    reach a terminal state."""
+    node = node_factory(load_ai=True, load_db=False)
+    ids = [_submit_batch(node, "nonexistent-batch-model", f"p{i}")["request_id"] for i in range(5)]
+    assert len(set(ids)) == len(ids)
+    for rid in ids:
+        assert _wait_batch_result(node, rid)["status"] == "error"
+
+
+def test_ai_batch_result_unknown_id(node_factory):
+    """Looking up an id that was never submitted reports not_found."""
+    node = node_factory(load_ai=True, load_db=False)
+    result = node.execute("SELECT trex_ai_batch_result('batch_does_not_exist')")
+    payload = json.loads(result[0][0])
+    assert payload["status"] == "not_found"
+    assert payload["success"] is False
+
+
+def test_ai_batch_survives_cleanup_contexts(node_factory):
+    """trex_ai_cleanup_contexts() stops the batch worker cleanly, and later
+    submissions start it again."""
+    node = node_factory(load_ai=True, load_db=False)
+    first = _submit_batch(node, "nonexistent-batch-model", "a")["request_id"]
+    _wait_batch_result(node, first)
+
+    result = node.execute("SELECT trex_ai_cleanup_contexts()", timeout=AI_TIMEOUT)
+    assert "success" in result[0][0]
+
+    second = _submit_batch(node, "nonexistent-batch-model", "b")["request_id"]
+    assert _wait_batch_result(node, second)["status"] == "error"
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +284,18 @@ class TestAiWithModel:
         text = result[0][0]
         assert text is not None, "chat returned NULL"
         assert not text.lower().startswith("error"), f"chat returned error: {text!r}"
+
+    @_skip_inference
+    def test_ai_batch_generate(self, ai_node):
+        """trex_ai_batch_process() runs the queued request through the same
+        inference path as trex_ai_generate() and stores a done result."""
+        if not TestAiWithModel._model_loaded:
+            pytest.skip("model not loaded (download/load was skipped)")
+        submitted = _submit_batch(ai_node, MODEL_NAME, "Once", max_tokens=8)
+        final = _wait_batch_result(ai_node, submitted["request_id"], timeout=AI_TIMEOUT)
+        assert final["status"] == "done", final
+        assert final["success"] is True
+        assert final["error_message"] == ""
 
     def test_ai_unload(self, ai_node):
         """trex_ai_unload_model() succeeds."""
