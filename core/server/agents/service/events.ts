@@ -85,7 +85,24 @@ export type AgentEvent =
   | { type: "input.requested"; data: { turnId: string; requests: InputRequestItem[]; reminder?: boolean } }
   // usage/finishReason are additive here (eve puts them on step.completed,
   // which we don't implement — see COMPAT.md) rather than turn.completed.
-  | { type: "turn.completed"; data: { turnId: string; usage?: { inputTokens?: number; outputTokens?: number }; finishReason?: string } }
+  // The cache/reasoning fields are set by runner.ts where the provider reports
+  // them (totals over the turn's steps); lastStepInputTokens is the final
+  // request's prefill, which compaction reads as the context size.
+  | {
+    type: "turn.completed";
+    data: {
+      turnId: string;
+      usage?: {
+        inputTokens?: number;
+        outputTokens?: number;
+        lastStepInputTokens?: number;
+        cacheReadInputTokens?: number;
+        cacheWriteInputTokens?: number;
+        reasoningTokens?: number;
+      };
+      finishReason?: string;
+    };
+  }
   // `cancelled` marks a turn the user interrupted (POST .../cancel). Kept on
   // turn.failed rather than a new terminal type so every existing reader of
   // turn ends (channel delivery, claw's code-session cursor) still sees one;

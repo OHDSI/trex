@@ -1,6 +1,8 @@
 // Decides what happens when a needsApproval tool is called. Pure by contract so
 // the precedence below is exhaustively testable without Postgres — see
 // approval-policy.test.ts, which pins rule 2 above rules 3 and 4.
+import { runsLikeBash } from "./scope-key.ts";
+
 export type ApprovalOutcome = "allow" | "gate" | "deny";
 
 export interface ApprovalVerdict {
@@ -133,12 +135,25 @@ export function matchEscalate(
   const parts = scope.split("+");
   let soft: EscalateTier | null = null;
   for (const e of list) {
-    if (e.tool !== toolName) continue;
+    // A `Bash` entry also covers the tools that run a shell command like it.
+    if (e.tool !== toolName && !(e.tool === "Bash" && runsLikeBash(toolName))) continue;
     if (e.scopes.length !== 0 && !e.scopes.some((s) => parts.includes(s))) continue;
     if (e.tier === "hard") return "hard"; // hard wins outright
     soft = "soft";
   }
   return soft;
+}
+
+// Tools a sticky "always" does not answer. BashInput's scope key is the text
+// typed (`y`, `yes`, a password), not what it answers: the gate sees only
+// {id, text}, never the process behind the id, so a grant for one prompt would
+// answer every later prompt of every process. A "never" still refuses.
+// Refused at write time by approvals.ts and ignored here at read time, so a
+// grant stored before the refusal existed never answers either.
+const NO_STICKY_GRANT = new Set(["BashInput"]);
+
+export function refusesStickyGrant(tool: string): boolean {
+  return NO_STICKY_GRANT.has(tool);
 }
 
 export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
@@ -169,7 +184,7 @@ export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
     // Yields to a bot so a coder can run rm/curl, still gates a human.
     return input.unattended ? { outcome: "allow" } : { outcome: "gate" };
   }
-  if (input.consent === "always") return { outcome: "allow" };
+  if (input.consent === "always" && !NO_STICKY_GRANT.has(input.toolName)) return { outcome: "allow" };
   if (input.unattended) return { outcome: "allow" };
   return { outcome: "gate" };
 }

@@ -334,6 +334,25 @@ export interface ToolDef {
   modifiesState?: boolean;
 }
 
+// An image a tool hands the model (base64, no data: prefix).
+export interface ToolMediaImage {
+  type: "image";
+  data: string;
+  mediaType: string;
+  // Shown in the text note that replaces the image in stored/replayed results.
+  label?: string;
+}
+
+// What a tool's execute() may return to show the model images alongside its
+// text. Resolved by toolset.ts (service/tool-media.ts): the model gets the
+// images within the turn when it accepts image input; the stored result, the
+// event stream and later turns get `text` plus a short note, never the base64.
+export interface ToolMediaResult {
+  type: "tool-media";
+  text: string;
+  media: ToolMediaImage[];
+}
+
 // zod v3/v4 schemas expose safeParse; JSON Schema objects don't.
 export function isZodSchema(s: unknown): boolean {
   return !!s && typeof (s as { safeParse?: unknown }).safeParse === "function";

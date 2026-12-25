@@ -45,7 +45,7 @@ const COMMIT_HYGIENE_RULE = `<commit-pr-hygiene>\nCommits, branch names, and pul
 // other branch and left it checked out at turn end. The guard then refused the
 // next turn — before the coder starts, so nothing in-session could repair it.
 // Defence in depth only: chat_worktree.ts must (and does) recover regardless.
-const WORKTREE_HYGIENE_BODY = `If you must check out a different branch (to inspect or iterate on an existing PR), switch BACK to the branch you started on before you finish the turn, and commit or stash anything you changed first. A turn that ends on someone else's branch with uncommitted files leaves the workspace unusable for the next message.\nNever end a turn with a rebase, merge, cherry-pick or revert half-finished — complete it or abort it.\nNever rename or delete the branch you were given.`;
+const WORKTREE_HYGIENE_BODY = `If you must check out a different branch (to inspect or iterate on an existing PR), switch BACK to the branch you started on before you finish the turn, and commit or stash anything you changed first. A turn that ends on someone else's branch with uncommitted files leaves the workspace unusable for the next message.\nNever end a turn with a rebase, merge, cherry-pick or revert half-finished — complete it or abort it.\nNever rename or delete the branch you were given.\nBefore committing, fetch and look at what changed upstream (your branch's remote and its base); if the repo has no remote (\`git remote\` prints nothing), skip this. Use non-interactive git (no pager, editor or \`-i\`).`;
 
 // Deliberately claims no isolation: a caller that passes no TaskWorkspace may
 // well be running the coder in the shared app workspace, and telling it "you
@@ -91,7 +91,7 @@ export function buildWorktreeRule(ws?: TaskWorkspace | null): string {
   const branch = ws.branch ? ` on branch ${ws.branch}` : "";
   const report = "State this base (commit and date) when you report build or test results, so a pass is tied to the code it ran against.";
   if (!ws.isolated) {
-    return `<worktree-hygiene>\nNo isolated worktree could be set up for this task, so you are working directly in the shared app workspace at ${ws.path}${branch}. ${describeBase(ws.base)} ${report} Other tasks use this tree too: do not switch its branch, and do not discard changes you did not make.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
+    return `<worktree-hygiene>\nNo isolated worktree could be set up for this task, so you are working directly in the shared app workspace at ${ws.path}${branch}. ${describeBase(ws.base)} ${report} Other tasks use this tree too: do not switch its branch.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;
   }
   const submodules = ws.submodules ? ` ${ws.submodules}` : "";
   return `<worktree-hygiene>\nYou are already in the isolated git worktree created for this task, at ${ws.path}${branch}. It was set up for you automatically and stays the same across turns — do your work on it. ${describeBase(ws.base)}${submodules} ${report}\nDo NOT create another worktree: no EnterWorktree, no \`git worktree add\`. If a skill (e.g. using-git-worktrees) says to create one, its "already in a linked worktree" case applies — skip that step. You rarely need another branch; do not create one just to have a nicer name.\n${WORKTREE_HYGIENE_BODY}\n</worktree-hygiene>`;

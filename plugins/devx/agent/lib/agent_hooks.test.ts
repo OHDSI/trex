@@ -291,7 +291,11 @@ Deno.test("buildUserMessage appends materialized attachment paths, never content
       metadata: {
         chatId: "c1",
         appId: "a1",
-        attachments: [{ url: "https://example.invalid/a.png", name: "a.png" }],
+        attachments: [
+          { url: "https://example.invalid/a.png", name: "a.png" },
+          // claw names who posted a file in a multi-person thread.
+          { url: "https://example.invalid/b.png", name: "b.png", contentType: "image/png", author: "alice" },
+        ],
       },
       env: () => undefined,
       sql: () => Promise.resolve({ rows: [] }),
@@ -300,6 +304,7 @@ Deno.test("buildUserMessage appends materialized attachment paths, never content
     assert(out.startsWith("fix the header"));
     assert(out.includes("<user_attachments>"));
     assert(out.includes("a.png"));
+    assert(out.includes("attachments/1-b.png (image/png, posted by alice)"), out);
     assert(!out.includes("\x01\x02\x03"), "only the path may enter the prompt, never file bytes/content");
   } finally {
     globalThis.fetch = originalFetch;

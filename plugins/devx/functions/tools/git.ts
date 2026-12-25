@@ -81,7 +81,7 @@ export const gitDiffTool: ToolDefinition<Record<string, never>> = {
   defaultConsent: "always",
   modifiesState: false,
   async execute(_args, ctx) {
-    return await gitOps.diff(ctx.workspacePath);
+    return (await gitOps.diff(ctx.workspacePath)) || "No changes";
   },
 };
 

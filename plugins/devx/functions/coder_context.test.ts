@@ -187,3 +187,20 @@ Deno.test("buildCoderContext renders the scratch rule after the worktree rule", 
   assertEquals(wt >= 0 && scratch > wt, true);
   assertStringIncludes(systemPrompt, "/ws/u/app/.worktrees/claw-s1/.devx-tmp/");
 });
+
+// Teammates push to the same task branch: every worktree rule variant tells
+// the coder to look upstream before committing, with git that never waits on
+// a pager or editor.
+Deno.test("every worktree rule variant asks for an upstream look before committing, non-interactively", () => {
+  for (
+    const rule of [
+      buildWorktreeRule(undefined),
+      buildWorktreeRule(worktree),
+      buildWorktreeRule({ ...worktree, isolated: false }),
+    ]
+  ) {
+    assertStringIncludes(rule, "Before committing, fetch and look at what changed upstream");
+    assertStringIncludes(rule, "no remote");
+    assertStringIncludes(rule, "non-interactive git");
+  }
+});

@@ -29,6 +29,7 @@ import { capHookOutput } from "./hook-output.ts";
 import { MID_TURN_SUMMARY_PREFIX, SUMMARY_PREFIX } from "./prompts.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./truncate.ts";
 import type { ModelMessage } from "./history.ts";
+import { IMAGE_TOKEN_ESTIMATE, mediaAwareJson } from "../tool-media.ts";
 import type { AgentEvent } from "../events.ts";
 import type { AgentConfig, HookCtx } from "../../eve-shim/types.ts";
 
@@ -61,7 +62,11 @@ export interface MidTurnCheckpoint {
   tokensAfter: number;
 }
 
-const tokensOf = (v: unknown) => estimateTokens(JSON.stringify(v) ?? "");
+// Inline images (tool-media.ts) count as a fixed estimate, not by base64 length.
+const tokensOf = (v: unknown) => {
+  const { json, images } = mediaAwareJson(v);
+  return estimateTokens(json) + images * IMAGE_TOKEN_ESTIMATE;
+};
 
 /** A message a compaction produced (pre-turn or mid-turn), as opposed to something the user said. */
 export function isSummaryMessage(m: any): boolean {
@@ -187,6 +192,11 @@ export function makeMidTurnCompactor(deps: {
   emit?: (e: AgentEvent) => void;
   onCompact?: AgentConfig["onCompact"];
   hookCtx?: HookCtx;
+  // Applied to the effective list before anything is estimated or kept, so
+  // the size this sees is the size the model gets: runner.ts passes the
+  // per-request image cap (tool-media.ts limitRequestImages), without which
+  // every image of the turn would count although only the newest are sent.
+  shapeMessages?: (messages: any[]) => any[];
 }) {
   let state: {
     prefix: any[];
@@ -205,8 +215,9 @@ export function makeMidTurnCompactor(deps: {
 
   const prepare = async (args: { messages: any[]; steps?: any[] }): Promise<any[] | undefined> => {
     const raw = args.messages;
-    const effective = state ? [...state.prefix, ...raw.slice(state.coveredLen)] : raw;
-    const unchanged = state ? effective : undefined;
+    const joined = state ? [...state.prefix, ...raw.slice(state.coveredLen)] : raw;
+    const effective = deps.shapeMessages ? deps.shapeMessages(joined) : joined;
+    const unchanged = state || effective !== raw ? effective : undefined;
     const sinceLast = lastRawLen === undefined ? undefined : raw.slice(lastRawLen);
     lastRawLen = raw.length;
     if (disabled) return unchanged;

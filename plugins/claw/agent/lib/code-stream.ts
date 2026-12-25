@@ -287,7 +287,7 @@ export interface CodeTurnArgs {
   appId: string | null;
   // Channel attachments relayed verbatim (metadata only); the devx stream
   // handler downloads them into the coder's workspace before the turn.
-  attachments?: Array<{ name: string; url: string; contentType?: string }>;
+  attachments?: Array<{ name: string; url: string; contentType?: string; author?: string }>;
   // Eve transport only (see code-session.ts's RunArgs): the coder's approval
   // mode and the team messages its reviewer takes authorization from.
   approvalMode?: "ask" | "auto";

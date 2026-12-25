@@ -18,7 +18,7 @@
 import { generateText } from "ai";
 import { reasoningEffortProviderOptions, resolveModel } from "./model.ts";
 import type { EscalateTier } from "./approval-policy.ts";
-import { splitSegments, SUBCOMMAND_TOOLS, tokenize } from "./scope-key.ts";
+import { shellCommandOf, splitSegments, SUBCOMMAND_TOOLS, tokenize } from "./scope-key.ts";
 import { isReadOnlyCommand } from "./read-only-command.ts";
 // From @std/path, not node:path: a node: import makes `deno check` load
 // @types/node from the workspace root, which has no node_modules in CI.
@@ -340,8 +340,10 @@ export function isDefaultBranchPush(toolName: string, input: unknown): boolean {
   // the tool pushes exactly the branch it names; then a non-default `branch`
   // can be let through here.
   if (toolName === "GitPush") return true;
-  if (toolName !== "Bash" || typeof args.command !== "string") return false;
-  return commandPushesDefault(args.command, 0);
+  // Bash, and the tools that run a command like it (BashStart, BashInput).
+  const command = shellCommandOf(toolName, args);
+  if (command === undefined) return false;
+  return commandPushesDefault(command, 0);
 }
 
 function cap(text: string, max: number): string {

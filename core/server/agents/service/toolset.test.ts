@@ -1441,3 +1441,124 @@ Deno.test("createSkillLoadTracker: same content dedupes, changed content and com
   assertEquals(t.previous("a", "v1"), undefined, "a load summarized away is sent again");
   assertEquals(t.previous("b", "x"), { toolCallId: "c-2" }, "loads still in context stay deduped");
 });
+
+// --- Image results (tool-media.ts) ------------------------------------------
+// An authored tool returning a ToolMediaResult: the SDK/step store/client see
+// text only, the model sees the image via toModelOutput within the turn.
+
+const PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+// deno-lint-ignore no-explicit-any
+function fakeMediaAgent(onToolResult?: any): any {
+  return {
+    dir: "fake-media-agent",
+    tools: {
+      look: {
+        description: "look",
+        inputSchema: { type: "object", properties: {} },
+        execute: () =>
+          Promise.resolve({
+            type: "tool-media",
+            text: "Screenshot captured: http://x (X)",
+            media: [{ type: "image", data: PNG_B64, mediaType: "image/png", label: ".devx-tmp/screenshots/a.png" }],
+          }),
+      },
+    },
+    skills: [],
+    subagents: {},
+    connections: {},
+    config: { context: DEFAULT_CONTEXT_CONFIG, maxSteps: 25, ...(onToolResult ? { onToolResult } : {}) },
+  };
+}
+
+type MediaTool = {
+  execute: (i: unknown, o?: unknown) => Promise<unknown>;
+  toModelOutput: (o: { toolCallId: string; input: unknown; output: unknown }) => Promise<unknown> | unknown;
+};
+
+Deno.test("buildSdkTools: an image result reaches the model as image-data, but the tool's output stays text", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert(typeof out === "string");
+  assert(!(out as string).includes(PNG_B64), "base64 must not be in the persisted/streamed output");
+  assert((out as string).includes("Screenshot captured"));
+  const model = await t.toModelOutput({ toolCallId: "c1", input: {}, output: out });
+  assertEquals(model, {
+    type: "content",
+    value: [{ type: "text", text: out }, { type: "image-data", data: PNG_B64, mediaType: "image/png" }],
+  });
+  // assembleHistory replays the stored string: a later turn gets the note, never the image.
+  const replay = assembleHistory(
+    [{
+      seq: 1,
+      message: "hi",
+      metadata: null,
+      steps: [
+        { kind: "tool-call", name: "look", payload: { toolCallId: "c1", input: {} } },
+        { kind: "tool-result", name: "look", payload: { toolCallId: "c1", output: out } },
+      ],
+    }],
+    DEFAULT_CONTEXT_CONFIG,
+  );
+  const result = replay.find((m) => m.role === "tool");
+  assertEquals((result as { content: Array<{ output: unknown }> }).content[0].output, { type: "text", value: out });
+});
+
+Deno.test("buildSdkTools: a text-only model gets the tool's text plus a not-shown note, no image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "openai.responses", modelId: "qwen2.5-coder" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert((out as string).includes("Image not shown"));
+  assertEquals(await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }), { type: "text", value: out });
+});
+
+Deno.test("buildSdkTools: an onToolResult hook that rewrites an image result also drops the image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(() => Promise.resolve("redacted")),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assertEquals(out, "redacted");
+  assertEquals(await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }), { type: "text", value: "redacted" });
+});
+
+Deno.test("buildSdkTools: a plain authored tool's toModelOutput keeps the SDK's default mapping", async () => {
+  const tools = await buildSdkTools({ agent: await loadAgent(TOY), sessionId: "s", depth: 0, hookCtx: fakeHookCtx() });
+  const t = tools.echo as MediaTool;
+  assertEquals(await t.toModelOutput({ toolCallId: "c", input: {}, output: { echoed: "x" } }), {
+    type: "json",
+    value: { echoed: "x" },
+  });
+});
+
+Deno.test("buildSdkTools: an onToolResult hook that only appends to an image result keeps the image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent((call: { result: unknown }) => Promise.resolve(`${call.result}\n[hook] lint ok`)),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert((out as string).endsWith("[hook] lint ok"));
+  const model = await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }) as { type: string };
+  assertEquals(model.type, "content");
+});

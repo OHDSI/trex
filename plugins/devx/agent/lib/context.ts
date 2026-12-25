@@ -34,6 +34,7 @@ import type { QueryFn, ToolContext, ToolDef } from "eve/core/eve-shim/types.ts";
 import { ensureAppWorkspace, ensureWorkspace } from "../../functions/tools/workspace.ts";
 import { acceptDeclaredWorkspace, peekSessionScope } from "./session_scope.ts";
 import { taskWorkspacePath } from "./task_worktree.ts";
+import { watchTurnAbort } from "../../functions/tools/bg_process.ts";
 import type { AgentContext as DevxAgentContext, ConsentLevel } from "../../functions/tools/types.ts";
 
 export type { DevxAgentContext };
@@ -59,8 +60,10 @@ export interface DevxMetadata {
   // same defensive shape filter + cap-of-10 the legacy path applies at
   // functions/index.ts:405-408 before ever fetching anything. Reachable from
   // the browser UI, not just a chat channel (ChatInput.tsx), so it must be
-  // handled on this loop too. Never used for authorization.
-  attachments?: Array<{ url: string; name: string; contentType?: string }>;
+  // handled on this loop too. Never used for authorization. `author` (who
+  // posted the file in a channel thread, relayed by claw) is optional and
+  // only ever rendered as text (attachments.ts renderAttachmentBlock).
+  attachments?: Array<{ url: string; name: string; contentType?: string; author?: string }>;
 }
 
 // Exported for agent.ts's buildInstructions hook (V3), which needs the same
@@ -187,6 +190,7 @@ export async function toDevxCtx(evectx: ToolContext & { sql: QueryFn }): Promise
     },
     sql: evectx.sql,
     requireConsent: () => Promise.resolve(true),
+    signal: evectx.signal,
   };
 }
 
@@ -200,6 +204,12 @@ export interface LegacyToolDef<T = unknown> {
   description: string;
   schema: unknown; // JSON Schema or zod — forwarded to defineTool's inputSchema verbatim
   execute: (args: T, ctx: DevxAgentContext) => Promise<string>;
+  // The agents-loop variant, run instead of execute when present: may return
+  // core's ToolMediaResult ({type:"tool-media", text, media}) to show the
+  // model an image (Read on an image file, BrowserScreenshot). execute stays
+  // string-only for the legacy loop. Core (toolset.ts / tool-media.ts) decides
+  // whether the model gets the image and keeps the base64 out of stored results.
+  executeRich?: (args: T, ctx: DevxAgentContext) => Promise<unknown>;
   modifiesState?: boolean;
   defaultConsent?: ConsentLevel;
 }
@@ -218,7 +228,11 @@ export function wrap<T = unknown>(def: LegacyToolDef<T>): ToolDef & { modifiesSt
     modifiesState: def.modifiesState,
     execute: async (input: unknown, ctx?: ToolContext) => {
       const devxCtx = await toDevxCtx((ctx ?? { sessionId: "" }) as ToolContext & { sql: QueryFn });
-      return await def.execute(input as T, devxCtx);
+      // Any tool call arms the kill of this session's background processes
+      // (functions/tools/bg_process.ts) for when the turn is aborted, so a
+      // cancelled turn stops them even if it never touched a Bash* tool.
+      watchTurnAbort(devxCtx.signal, devxCtx);
+      return await (def.executeRich ?? def.execute)(input as T, devxCtx);
     },
   };
   return defineTool(toolDef) as ToolDef & { modifiesState?: boolean };

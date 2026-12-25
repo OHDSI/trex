@@ -21,6 +21,13 @@ import { resolveReviewerModel, reviewerGenerate, scratchDirFor, skillScriptRoots
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
+import {
+  createMediaStash,
+  type MediaStash,
+  mediaToModelOutput,
+  modelAcceptsImages,
+  resolveMediaResult,
+} from "./tool-media.ts";
 import { type SpawnCapabilities, WAIT_DEFAULT_MS, WAIT_MAX_MS } from "./spawn.ts";
 
 // Re-exported: the gate itself now lives in approval-gate.ts (shared with the
@@ -164,6 +171,7 @@ function authoredTool(
   isAuthored: boolean,
   workspace: string | undefined,
   lock: ToolLock,
+  media: MediaStash,
 ): any {
   const schema = isZodSchema(def.inputSchema) ? def.inputSchema : jsonSchema(def.inputSchema);
   if (def.clientOnly) {
@@ -171,13 +179,18 @@ function authoredTool(
     // finishReason "tool-calls" — the frontend renders it (proposal cards).
     return tool({ description: def.description, inputSchema: schema });
   }
+  // Image results (tool-media.ts): images wait in the turn's shared `media`
+  // stash, keyed by toolCallId, for toModelOutput; the tool's own result
+  // becomes text before anything else (hooks, the step store, clients, the
+  // cap) sees it.
   return tool({
     description: def.description,
     inputSchema: schema,
+    toModelOutput: mediaToModelOutput(media),
     // ai hands every execute the turn's abortSignal; the gate below honours it
     // so a cancelled turn stops waiting for a decision that can no longer
     // drive anything (the cancel route also denies the request outright).
-    execute: async (input: unknown, options?: { abortSignal?: AbortSignal }) => {
+    execute: async (input: unknown, options?: { abortSignal?: AbortSignal; toolCallId?: string }) => {
       if (def.needsApproval) {
         // `workspace` (resolved once per buildSdkTools call, below) keys the
         // STORED consent row — a grant for one app must not silently cover
@@ -257,7 +270,7 @@ function authoredTool(
       // frees: the turn is over, and a state-changing tool would otherwise
       // run after the user stopped it.
       const signal = options?.abortSignal;
-      const result = await lock.run(def.modifiesState === true, () => {
+      const rawResult = await lock.run(def.modifiesState === true, () => {
         if (signal?.aborted) {
           throw new Error(`agents: ${name} not run — the turn was aborted (${String(signal.reason ?? "aborted")})`);
         }
@@ -289,6 +302,12 @@ function authoredTool(
         });
       });
 
+      const result = resolveMediaResult(rawResult, {
+        acceptsImages: modelAcceptsImages(ctx.model),
+        toolCallId: options?.toolCallId,
+        stash: media,
+      });
+
       // Task 10: record which paths this call actually touched — AFTER
       // def.execute returned and only on success, never for a call the gate
       // above denied (those never reach here). A result shaped {error} means
@@ -312,8 +331,16 @@ function authoredTool(
           throw new Error("agents: onToolResult hook configured but no request context (hookCtx) available");
         }
         try {
-          return await cfg.onToolResult({ name, input: effectiveInput, result }, ctx.hookCtx);
+          const rewritten = await cfg.onToolResult({ name, input: effectiveInput, result }, ctx.hookCtx);
+          // A hook that replaced the result decided what the model sees; an
+          // image it never saw must not ride along. One that only added to
+          // the text (a PostToolUse note) keeps it.
+          const kept = rewritten === result ||
+            (typeof rewritten === "string" && typeof result === "string" && rewritten.includes(result));
+          if (!kept && options?.toolCallId) media.delete(options.toolCallId);
+          return rewritten;
         } catch (err) {
+          if (options?.toolCallId) media.delete(options.toolCallId);
           // Fail closed for the same reason as onToolCall: a result rewriter
           // that failed must not pass the raw result through as if it had
           // been inspected.
@@ -904,8 +931,11 @@ export async function buildSdkTools(ctx: ToolBuildCtx): Promise<Record<string, a
   // it: they change no workspace state, and a long agent/agent_wait call
   // holding even a shared slot would stall every edit of the turn.
   const lock = createToolLock();
+  // One image stash per turn, shared by every tool, so its byte budget covers
+  // the whole step (tool-media.ts createMediaStash).
+  const media = createMediaStash();
   for (const [name, def] of Object.entries(defs)) {
-    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock);
+    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock, media);
   }
 
   // Step 3: built-ins at top level only; authored/dynamic tools of the same

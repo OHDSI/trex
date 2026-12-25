@@ -123,6 +123,14 @@ export async function readCappedBody(res, maxBytes) {
   return bytes;
 }
 
+const IMAGE_EXT_BY_TYPE = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
 export async function materializeAttachments(
   workspacePath,
   attachments,
@@ -132,7 +140,11 @@ export async function materializeAttachments(
   for (const a of attachments) {
     // Basename only, conservative charset — the name is remote input.
     const base = String(a.name).split(/[\\/]/).pop() || "file";
-    const safe = base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+    let safe = base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+    // Chat clients often name a pasted screenshot just "image": give it the
+    // extension its content type implies, so the listing reads as an image.
+    const ext = IMAGE_EXT_BY_TYPE[String(a.contentType ?? "").toLowerCase()];
+    if (ext && !/\.[a-z0-9]{2,5}$/i.test(safe)) safe = `${safe}.${ext}`;
     try {
       // a.url is remote input (relayed from a chat channel) — validate it
       // before ever fetching, so it cannot be pointed at internal services
@@ -155,7 +167,8 @@ export async function materializeAttachments(
       // Prefix with an index to keep same-named files from clobbering.
       const rel = `attachments/${saved.length}-${safe}`;
       await Deno.writeFile(`${workspacePath}/${rel}`, bytes);
-      saved.push({ path: rel, contentType: a.contentType });
+      // Who posted it (claw relays the Discord username) — optional.
+      saved.push({ path: rel, contentType: a.contentType, ...(a.author ? { author: a.author } : {}) });
     } catch (err) {
       console.warn(`[attachments] attachment '${safe}' skipped:`, err?.message || err);
     }
@@ -163,13 +176,37 @@ export async function materializeAttachments(
   return saved;
 }
 
+const AUTHOR_MAX_CHARS = 64;
+
+// The poster's name is remote input headed for a prompt: one line, no markup
+// that could close the block, bounded. "" when nothing usable is left.
+function safeAuthor(author) {
+  if (typeof author !== "string") return "";
+  return author
+    .replace(/[\u0000-\u001f\u007f<>`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, AUTHOR_MAX_CHARS)
+    .trim();
+}
+
 // The prompt half of the same feature. It lived inline in the sidecar
 // engine; both engines need identical wording, so it moves here rather than
-// being retyped — only paths ever enter a prompt, never file content.
+// being retyped — only paths ever enter a prompt, never file content. In a
+// channel task several people post files into one thread, so each entry
+// names its poster when claw relayed one ("posted by alice").
 export function renderAttachmentBlock(saved) {
   if (!saved?.length) return "";
   const listing = saved
-    .map((s) => `- ${s.path}${s.contentType ? ` (${s.contentType})` : ""}`)
+    .map((s) => {
+      const author = safeAuthor(s.author);
+      const meta = [s.contentType, author ? `posted by ${author}` : ""].filter(Boolean).join(", ");
+      return `- ${s.path}${meta ? ` (${meta})` : ""}`;
+    })
     .join("\n");
-  return `\n\n<user_attachments>\nThe user attached files with this request; they are saved in the workspace:\n${listing}\nView them with the Read tool (images render visually) when they are relevant to the task.\n</user_attachments>`;
+  const firstImage = saved.find((s) => /^image\//i.test(s.contentType ?? "") || /\.(png|jpe?g|gif|webp)$/i.test(s.path));
+  const imageHint = firstImage
+    ? ` Screenshots and mockups usually matter: look at each one before acting on it — e.g. Read ${firstImage.path} shows it to you as an image (or tells you if the model cannot take images).`
+    : "";
+  return `\n\n<user_attachments>\nThe user attached files with this request; they are saved in the workspace:\n${listing}\nView them with the Read tool when they are relevant to the task.${imageHint}\n</user_attachments>`;
 }

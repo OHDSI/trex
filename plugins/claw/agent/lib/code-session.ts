@@ -30,7 +30,7 @@ export interface RunArgs {
   // — same shape as code-stream.ts's CodeTurnArgs.attachments. devx's
   // readMetadata/materializeAttachments on the receiving end expect exactly
   // this shape; the devx side downloads them into the coder's workspace.
-  attachments?: Array<{ name: string; url: string; contentType?: string }>;
+  attachments?: Array<{ name: string; url: string; contentType?: string; author?: string }>;
   // "auto": the coder's gates go to its reviewer first (core's auto-review.ts).
   // Sent on every request so a switch takes effect on the next turn.
   approvalMode?: "ask" | "auto";

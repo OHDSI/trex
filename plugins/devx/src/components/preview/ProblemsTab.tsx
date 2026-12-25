@@ -122,6 +122,12 @@ interface ReviewFinding {
   // (added/updated/skipped). All badge/order helpers already take any string.
   level: string;
   description: string;
+  // Code review (Codex-style rubric); absent on older results and other kinds.
+  priority?: string;
+  confidence?: number;
+  file?: string;
+  lines?: { start: number; end: number };
+  inDiff?: boolean;
 }
 
 interface ReviewData {
@@ -129,6 +135,14 @@ interface ReviewData {
   findings: ReviewFinding[];
   created_at: string;
   denials?: ToolDenial[];
+  /** Code review's overall verdict; null/absent for older results. */
+  overall?: { correctness: "correct" | "incorrect"; confidence?: number; explanation: string } | null;
+}
+
+function findingLocation(f: ReviewFinding): string | null {
+  if (!f.file) return null;
+  if (!f.lines) return f.file;
+  return f.lines.start === f.lines.end ? `${f.file}:${f.lines.start}` : `${f.file}:${f.lines.start}-${f.lines.end}`;
 }
 
 function ReviewSection({
@@ -197,6 +211,28 @@ function ReviewSection({
         </div>
       )}
 
+      {/* Overall verdict (code review) */}
+      {review && !isRunning && review.overall && (
+        <div
+          className={`flex items-start gap-2 px-3 py-2.5 border-b ${
+            review.overall.correctness === "correct"
+              ? "bg-green-50 text-green-800 dark:bg-green-900/20 dark:text-green-300"
+              : "bg-red-50 text-red-800 dark:bg-red-900/20 dark:text-red-300"
+          }`}
+        >
+          {review.overall.correctness === "correct"
+            ? <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            : <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />}
+          <div className="min-w-0">
+            <p className="text-xs font-medium">
+              {review.overall.correctness === "correct" ? "Change looks correct" : "Change looks incorrect"}
+              {typeof review.overall.confidence === "number" && ` · confidence ${review.overall.confidence.toFixed(2)}`}
+            </p>
+            {review.overall.explanation && <p className="text-xs mt-0.5">{review.overall.explanation}</p>}
+          </div>
+        </div>
+      )}
+
       {/* No issues found */}
       {review && review.findings.length === 0 && !isRunning && (
         <div className="flex items-center gap-2 px-4 py-4 justify-center">
@@ -227,6 +263,15 @@ function ReviewSection({
                   <SeverityBadge level={finding.level} />
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-medium">{finding.title}</p>
+                    {(findingLocation(finding) || typeof finding.confidence === "number") && (
+                      <p className="text-[10px] text-muted-foreground mt-0.5 font-mono">
+                        {[
+                          findingLocation(finding),
+                          typeof finding.confidence === "number" ? `confidence ${finding.confidence.toFixed(2)}` : null,
+                          finding.inDiff === false ? "outside the change" : null,
+                        ].filter(Boolean).join(" · ")}
+                      </p>
+                    )}
                     {!isExpanded && (
                       <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{preview}</p>
                     )}

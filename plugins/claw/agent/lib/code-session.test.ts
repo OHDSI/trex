@@ -142,7 +142,11 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
 });
 
 Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's expected shape, on create AND continue", async () => {
-  const attachments = [{ name: "shot.png", url: "https://cdn.example/shot.png", contentType: "image/png" }];
+  // `author` (who posted it in the thread) is optional and rides along as is.
+  const attachments = [
+    { name: "shot.png", url: "https://cdn.example/shot.png", contentType: "image/png", author: "alice" },
+    { name: "old.png", url: "https://cdn.example/old.png" },
+  ];
 
   const create = new Response(JSON.stringify({ sessionId: "code-1" }), {
     headers: { "content-type": "application/json" },

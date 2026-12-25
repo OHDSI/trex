@@ -898,3 +898,27 @@ Deno.test("a failure that carries no stream position leaves the stored row alone
   assertEquals(sql.store.get("s1"), { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null, code_turn_id: "turn-0" });
   assertEquals(codeProgressOf(new Error("x")), undefined);
 });
+
+// --- attachment author ------------------------------------------------------
+// Several people post screenshots/mockups into one task thread; the coder is
+// told whose file is whose, so each relayed entry carries its poster.
+
+Deno.test("askCore relays attachments verbatim, including who posted each one", async () => {
+  const sql = fakeSql();
+  const turn = stubTurn();
+  const attachments = [
+    { name: "mock.png", url: "https://cdn.example/mock.png", contentType: "image/png", author: "alice" },
+    { name: "bug.png", url: "https://cdn.example/bug.png", author: "bob" },
+    { name: "old.png", url: "https://cdn.example/old.png" },
+  ];
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "build X", app: "app-7", attachments }, turn.fn);
+  assertEquals(turn.seen[0].attachments, attachments);
+});
+
+Deno.test("askCodeAgent's attachments schema takes an optional author", () => {
+  const schema = askCodeAgentTool.inputSchema as any;
+  const items = schema.properties.attachments.items;
+  assertEquals(items.properties.author.type, "string");
+  assertEquals(items.required, ["name", "url"]);
+  assertStringIncludes(schema.properties.attachments.description, "author");
+});

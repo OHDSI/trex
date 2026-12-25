@@ -10,6 +10,10 @@ export interface DiscordMessageAttachment {
   url: string;
   contentType?: string;
   size?: number;
+  // Discord username of whoever posted the file. Optional: a task thread has
+  // several people in it, and the coder is told whose screenshot/mockup a
+  // file is; older callers simply leave it out.
+  author?: string;
 }
 
 export interface DiscordMessageEvent {
@@ -64,19 +68,31 @@ export function parseDiscordMessageEvent(value: unknown): DiscordMessageEvent | 
   };
 }
 
-/**
- * Renders message attachments as a structured block for the agent turn. The
- * block carries METADATA ONLY (name/url/type) — never file content — so the
- * orchestrator can relay the files (e.g. via askCodeAgent's `attachments`)
- * without describing or embedding them. Empty string when there are none.
- */
-export function formatAttachmentsBlock(attachments: readonly DiscordMessageAttachment[] | undefined): string {
-  if (!attachments || attachments.length === 0) return "";
-  const entries = attachments.map((a) => ({
+// The relayable metadata of one attachment: name/url/contentType/author.
+function attachmentEntry(a: DiscordMessageAttachment, author?: string) {
+  const by = a.author ?? author;
+  return {
     name: a.name,
     url: a.url,
     ...(a.contentType ? { contentType: a.contentType } : {}),
-  }));
+    ...(by ? { author: by } : {}),
+  };
+}
+
+/**
+ * Renders message attachments as a structured block for the agent turn. The
+ * block carries METADATA ONLY (name/url/type and who posted it) — never file
+ * content — so the orchestrator can relay the files (e.g. via askCodeAgent's
+ * `attachments`) without describing or embedding them. `author` (the
+ * poster's username) applies to entries that do not name one themselves.
+ * Empty string when there are none.
+ */
+export function formatAttachmentsBlock(
+  attachments: readonly DiscordMessageAttachment[] | undefined,
+  author?: string,
+): string {
+  if (!attachments || attachments.length === 0) return "";
+  const entries = attachments.map((a) => attachmentEntry(a, author));
   return `<attachments>\n${JSON.stringify(entries)}\n</attachments>`;
 }
 
@@ -280,7 +296,7 @@ export function formatMessagesBlock(
     // Attachment metadata (name/url) after the text, NOT truncated with it —
     // the url must survive intact for the agent to relay it (askCodeAgent).
     const att = (m.attachments ?? [])
-      .map((a) => ` [attachment: ${JSON.stringify({ name: a.name, url: a.url, ...(a.contentType ? { contentType: a.contentType } : {}) })}]`)
+      .map((a) => ` [attachment: ${JSON.stringify(attachmentEntry(a, m.author))}]`)
       .join("");
     return `${label} ${content.replace(/\n/g, " ")}${att}`;
   });

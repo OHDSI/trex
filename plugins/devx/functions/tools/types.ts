@@ -15,6 +15,13 @@ export interface ToolDefinition<T = any> {
   readonly modifiesState?: boolean;
   /** Execute the tool with validated args */
   execute: (args: T, ctx: AgentContext) => Promise<string>;
+  /**
+   * Agents-loop variant (agent/lib/context.ts wrap() prefers it): may return
+   * core's ToolMediaResult `{type:"tool-media", text, media:[{type:"image",
+   * data, mediaType, label}]}` so the model can see an image. The legacy loop
+   * keeps calling the string-only execute.
+   */
+  executeRich?: (args: T, ctx: AgentContext) => Promise<unknown>;
   /** Human-readable preview for consent prompt */
   getConsentPreview?: (args: T) => string;
 }
@@ -39,6 +46,8 @@ export interface AgentContext {
     toolDescription?: string;
     inputPreview?: string;
   }) => Promise<boolean>;
+  /** The turn's abort signal (cancel, agent_stop, a reaped turn); absent on the legacy route */
+  signal?: AbortSignal;
 }
 
 export interface AgentTodo {

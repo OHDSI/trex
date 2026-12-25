@@ -434,6 +434,62 @@ export function withSystemCachePoint(model: any, system: string): SystemPrompt {
   return system;
 }
 
+// Conversation-tail prompt caching. withSystemCachePoint/withToolCachePoint
+// cache the stable TOOLS+SYSTEM prefix, but every step of a tool loop
+// re-sends the whole conversation too, and without a marker in `messages`
+// anthropic/bedrock bill all of it at the full input price on every step. A
+// marker on the last message of each step's request writes the conversation
+// so far to the cache; the next step marks the message the previous step
+// ended on as well (`previousLength`, that step's message count), so the
+// request carries a breakpoint exactly where the previous write ended and
+// reads that prefix back regardless of how many blocks the step appended
+// (anthropic's automatic lookback only spans ~20 blocks, which a step with
+// several parallel tool calls exceeds).
+//
+// At most two message markers: anthropic allows four cache breakpoints per
+// request and the system block plus the last core tool use two. A
+// `previousLength` that is not strictly inside the list (step 0, or a
+// compaction shrank it) adds no second marker. Same narrow gates as
+// withSystemCachePoint: bedrockSupportsPromptCaching (a non-Anthropic
+// Bedrock model rejects any request carrying a cachePoint), isAnthropicModel
+// for anthropic.messages and vertex-anthropic; openai caches automatically
+// and every other provider gets nothing. Both providers honour a
+// MESSAGE-level marker (verified in the installed packages: @ai-sdk/anthropic
+// applies message providerOptions.anthropic.cacheControl to the message's
+// last content part; @ai-sdk/amazon-bedrock appends a `cachePoint` block
+// after a user/tool/assistant message whose providerOptions.bedrock.cachePoint
+// is set).
+//
+// Returns undefined when nothing is marked, otherwise a NEW array in which
+// only the marked messages are copies — the caller's messages (and the
+// stored history they come from) are never mutated.
+export const MAX_MESSAGE_CACHE_POINTS = 2;
+// deno-lint-ignore no-explicit-any
+export function withMessageCachePoints<M extends Record<string, any>>(
+  // deno-lint-ignore no-explicit-any
+  model: any,
+  messages: M[],
+  previousLength?: number,
+): Array<M & { providerOptions?: Record<string, any> }> | undefined {
+  const marker = isAnthropicModel(model)
+    ? { anthropic: { cacheControl: { type: "ephemeral" } } }
+    : bedrockSupportsPromptCaching(model)
+    ? { bedrock: { cachePoint: { type: "default" } } }
+    : undefined;
+  if (!marker || messages.length === 0) return undefined;
+  const last = messages.length - 1;
+  const targets = [last];
+  if (previousLength !== undefined && previousLength > 0 && previousLength - 1 < last) {
+    targets.unshift(previousLength - 1);
+  }
+  const out: Array<M & { providerOptions?: Record<string, any> }> = [...messages];
+  for (const i of targets.slice(-MAX_MESSAGE_CACHE_POINTS)) {
+    const m = messages[i];
+    out[i] = { ...m, providerOptions: mergeProviderOptions(m.providerOptions ?? {}, marker) };
+  }
+  return out;
+}
+
 // Task 13/14: the deferred-tool-loading cache breakpoint. `core` tools
 // (never deferred, or deferred-but-not-yet-activated is impossible by
 // construction — see partitionTools in context/toolsplit.ts) come first and

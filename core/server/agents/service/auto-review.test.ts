@@ -69,6 +69,13 @@ Deno.test("a deny tells the coder not to route around the block", () => {
   assertStringIncludes(d.message, "workaround");
 });
 
+Deno.test("isDefaultBranchPush reads the command of BashStart and the text of BashInput", () => {
+  assert(isDefaultBranchPush("BashStart", { command: "git push origin main" }));
+  assert(isDefaultBranchPush("BashInput", { id: "bg-1", text: "git push origin main" }));
+  assert(!isDefaultBranchPush("BashStart", { command: "git push origin feature-x" }));
+  assert(!isDefaultBranchPush("BashOutput", { id: "bg-1" }));
+});
+
 Deno.test("isDefaultBranchPush catches pushes to a default branch and pushes it cannot verify", () => {
   const bash = (command: string) => isDefaultBranchPush("Bash", { command });
   assert(bash("git push origin main"));

@@ -36,6 +36,14 @@ Deno.test("sticky always allows", () => {
   assertEquals(outcome({ consent: "always" }), "allow");
 });
 
+Deno.test("a sticky always never answers a BashInput: a grant for `y` must not answer every later prompt", () => {
+  assertEquals(outcome({ toolName: "BashInput", scopeKey: "/ws+y", consent: "always" }), "gate");
+  // A standing refusal still refuses.
+  assertEquals(outcome({ toolName: "BashInput", scopeKey: "/ws+y", consent: "never" }), "deny");
+  // Other tools keep their grants.
+  assertEquals(outcome({ toolName: "BashStart", scopeKey: "/ws+npm", consent: "always" }), "allow");
+});
+
 Deno.test("an unattended session allows an ordinary gated tool", () => {
   assertEquals(outcome({ unattended: true }), "allow");
 });

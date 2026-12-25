@@ -7,6 +7,28 @@ const PAIR_TOOLS = new Set(["CopyFile", "RenameFile"]);
 // functions/tools/apply_patch.ts, Codex's apply_patch format).
 const PATCH_TOOLS = new Set(["ApplyPatch"]);
 
+// Tools that run a shell command, and the input field holding it: devx's
+// background-process tools (functions/tools/bg_process.ts) start a command
+// (BashStart) or write a line to a running one (BashInput). They key, escalate
+// and get reviewed exactly like Bash. A BashInput is keyed on its text alone
+// (the gate never sees the process behind the id), which is why BashStart
+// refuses bare shells and REPLs, and why approval-policy.ts lets no sticky
+// "always" answer a BashInput.
+const SHELL_COMMAND_FIELD: Record<string, string> = { Bash: "command", BashStart: "command", BashInput: "text" };
+
+/** The shell command a call runs, for Bash and the tools that run like it. */
+export function shellCommandOf(toolName: string, input: unknown): string | undefined {
+  const field = Object.hasOwn(SHELL_COMMAND_FIELD, toolName) ? SHELL_COMMAND_FIELD[toolName] : undefined;
+  if (!field) return undefined;
+  const value = input && typeof input === "object" ? (input as Record<string, unknown>)[field] : undefined;
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Whether a `Bash` escalate entry applies to this tool. */
+export function runsLikeBash(toolName: string): boolean {
+  return Object.hasOwn(SHELL_COMMAND_FIELD, toolName);
+}
+
 // Leading ".." segments are PRESERVED on a relative path: collapsing "../a.ts"
 // to "a.ts" would let a grant for one cover the other.
 export function normalizePath(p: string): string {
@@ -247,8 +269,9 @@ export function touchedPaths(toolName: string, input: unknown): string[] {
 
 function scopeAction(toolName: string, input: unknown): string {
   const obj = input && typeof input === "object" ? input as Record<string, unknown> : {};
-  if (toolName === "Bash") {
-    return typeof obj.command === "string" ? bashScopeKey(obj.command) : "";
+  if (runsLikeBash(toolName)) {
+    const command = shellCommandOf(toolName, input);
+    return command !== undefined ? bashScopeKey(command) : "";
   }
   if (PATH_TOOLS.has(toolName)) {
     return typeof obj.path === "string" ? normalizePath(obj.path) : "";

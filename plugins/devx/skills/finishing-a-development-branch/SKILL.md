@@ -1,6 +1,6 @@
 ---
 name: finishing-a-development-branch
-description: Use when implementation is complete, all tests pass, and you need to decide how to integrate the work
+description: Use when implementation is complete, the tests for this change pass (pre-existing failures are reported, not fixed), and you need to decide how to integrate the work
 ---
 
 # Finishing a Development Branch
@@ -15,15 +15,23 @@ description: Use when implementation is complete, all tests pass, and you need t
 
 Run the project's full test suite (`npm test` / `cargo test` / `pytest` / `go test ./...`).
 
-**If tests fail**, report the failures and stop — the menu comes after a green suite:
+**If tests fail**, sort each failure before going on:
+
+- **Caused by this change** (the test covers code you changed, or it passes
+  on the base): fix it before completing — the menu comes after these are
+  green.
+- **Pre-existing or unrelated** (it also fails on the base — check by running
+  it there, e.g. in a scratch checkout of the base commit): do not fix it as
+  part of this work. Report it with that evidence and continue; it does not
+  block completing.
 
 ```
-Tests failing (<N> failures). Must fix before completing:
-
-[Show failures]
+Tests failing (<N> failures):
+- caused by this change: [list] -> fixing before completing
+- pre-existing (also fail on the base <commit>): [list + how you checked]
 ```
 
-**If tests pass:** continue to Step 2.
+**If tests pass, or only pre-existing failures remain:** continue to Step 2.
 
 ## Step 2: Detect Environment
 
@@ -225,6 +233,7 @@ place. If your platform provides a workspace-exit tool, use it.
 | Excuse | Reality |
 |--------|---------|
 | "Tests passed earlier this session" | Run the suite on the tree you are about to integrate. A green run only proves the tree it ran on. |
+| "That failure is unrelated" | Only with evidence: show it also fails on the base. A failure you cannot show is pre-existing is treated as caused by this change. |
 | "They obviously want it merged" | Integration is your human partner's decision. Present the menu and wait. |
 | "They seem done with this feature — I'll offer to discard it" | The menu is complete as written. Discard happens only when your human partner asks for it in so many words. |
 | "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |

@@ -96,6 +96,18 @@ Deno.test("formatAttachmentsBlock: metadata block for the agent; empty for none"
   assertEquals(formatAttachmentsBlock(undefined), "");
 });
 
+// Several people share a task thread: the coder needs to know whose
+// screenshot/mockup a file is.
+Deno.test("formatAttachmentsBlock: carries the poster's username as `author` when given", () => {
+  const block = formatAttachmentsBlock([{ name: "mock.png", url: "https://cdn.example/m.png", contentType: "image/png" }], "alice");
+  assertEquals(
+    JSON.parse(block.slice("<attachments>\n".length, -"\n</attachments>".length)),
+    [{ name: "mock.png", url: "https://cdn.example/m.png", contentType: "image/png", author: "alice" }],
+  );
+  // Without an author the entry is unchanged (backwards compatible).
+  assert(!formatAttachmentsBlock([{ name: "a.png", url: "https://x/a.png" }]).includes("author"));
+});
+
 Deno.test("parseDiscordMessageEvent: empty content tolerated (no MESSAGE_CONTENT intent yields '')", () => {
   const e = parseDiscordMessageEvent({ ...RAW_MESSAGE, content: undefined });
   assert(e !== null);
@@ -351,6 +363,8 @@ Deno.test("formatMessagesBlock: attachment metadata rides after the content, url
   assert(line.startsWith("[alice] here is the header mock [attachment: "));
   assert(line.includes('"url":"https://cdn.example/a/navbar.png?sig=x"'));
   assert(line.includes('"name":"navbar.png"'));
+  // Who posted it rides along, so a later relay still knows.
+  assert(line.includes('"author":"alice"'), line);
 });
 
 Deno.test("formatDiscordMessageContextBlock carries message identity, no interaction fields", () => {

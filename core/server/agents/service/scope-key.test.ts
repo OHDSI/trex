@@ -260,3 +260,22 @@ Deno.test("escalate floor: `git subtree push` is a push and does not slip throug
   // The deliberate over-gate: the other subtree verbs escalate too.
   assertEquals(tier("git subtree add --prefix=d https://x main"), "hard");
 });
+
+// The background-process tools (devx functions/tools/bg_process.ts) run shell
+// commands too: BashStart's command and BashInput's text key like a Bash command.
+Deno.test("BashStart and BashInput derive Bash's scope key from what they run", () => {
+  assertEquals(deriveScopeKey("BashStart", { command: "npm run dev" }, "/ws"), deriveScopeKey("Bash", { command: "npm run dev" }, "/ws"));
+  assertEquals(deriveScopeKey("BashStart", { command: "cd x && rm -rf ." }, "/ws"), "/ws+cd+rm");
+  assertEquals(deriveScopeKey("BashInput", { id: "bg-1", text: "git push origin main" }, "/ws"), "/ws+git:push");
+  assertEquals(deriveScopeKey("BashOutput", { id: "bg-1" }, "/ws"), "/ws+");
+  assertEquals(deriveScopeKey("BashKill", { id: "bg-1" }, "/ws"), "/ws+");
+});
+
+Deno.test("the Bash escalate floor also covers BashStart and BashInput", () => {
+  const list = parseEscalateList(undefined);
+  assertEquals(matchEscalate(list, "BashStart", deriveScopeKey("BashStart", { command: "sudo make install" }, "/ws")), "hard");
+  assertEquals(matchEscalate(list, "BashInput", deriveScopeKey("BashInput", { text: "rm -rf build" }, "/ws")), "soft");
+  assertEquals(matchEscalate(list, "BashStart", deriveScopeKey("BashStart", { command: "npm run dev" }, "/ws")), null);
+  // A tool-wide entry for another tool must not start gating these by name prefix.
+  assertEquals(matchEscalate(parseEscalateList("BashFoo"), "BashStart", "/ws+npm"), null);
+});
