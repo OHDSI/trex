@@ -462,9 +462,11 @@ char* cpp_llama_get_batch_result(const char* request_id) {
         yyjson_mut_doc_set_root(res_doc, res_root);
 
         yyjson_mut_obj_add_str(res_doc, res_root, "request_id", result.request_id.c_str());
+        yyjson_mut_obj_add_str(res_doc, res_root, "status", result.status.c_str());
         yyjson_mut_obj_add_bool(res_doc, res_root, "success", result.success);
         yyjson_mut_obj_add_str(res_doc, res_root, "response", result.response.c_str());
         yyjson_mut_obj_add_str(res_doc, res_root, "error_message", result.error_message.c_str());
+        yyjson_mut_obj_add_uint(res_doc, res_root, "processing_time_ms", result.processing_time_ms);
 
         char *res_json = yyjson_mut_write(res_doc, 0, nullptr);
         std::string json(res_json);
