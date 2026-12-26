@@ -16,6 +16,13 @@ query IIII
 SELECT * FROM trex_pgwire_status();
 ----
 
+# Starting without a password (and no TREX_PGWIRE_PASSWORD) is a SQL error,
+# not an "Error: ..." result row
+statement error
+SELECT trex_pgwire_start('127.0.0.1', 5434, '', '');
+----
+without a password
+
 # Test starting a server with credentials
 query I
 SELECT trex_pgwire_start('127.0.0.1', 5433, 'test_password', 'host=localhost;user=test;password=secret');

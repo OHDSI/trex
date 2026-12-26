@@ -1607,6 +1607,20 @@ impl PgWireServerHandlers for TrexPgWireServerWithAuth {
     }
 }
 
+/// Env var supplying the pgwire password when the caller passes none (e.g. a
+/// SWARM_CONFIG `pgwire` entry without a `password` key). The compose stacks get
+/// it from `./secrets/derived.env`, written by trex-init (scripts/derive-secrets.ts),
+/// so no secret has to be hardcoded into SWARM_CONFIG.
+pub const PGWIRE_PASSWORD_ENV: &str = "TREX_PGWIRE_PASSWORD";
+
+/// The explicit password if non-empty, else the env value if non-empty.
+pub(crate) fn resolve_password(explicit: Option<&str>, env_value: Option<String>) -> Option<String> {
+    match explicit {
+        Some(p) if !p.is_empty() => Some(p.to_string()),
+        _ => env_value.filter(|v| !v.is_empty()),
+    }
+}
+
 pub fn start_pgwire_server_capi(
     host: String,
     port: u16,
@@ -1622,13 +1636,13 @@ pub fn start_pgwire_server_capi(
     // critical auth bypass, especially since the server is routinely bound to
     // a non-loopback address (e.g. 0.0.0.0 in the d2e compose config). Refuse
     // to start rather than silently exposing an open SQL endpoint.
-    let required_password = match password {
-        Some(p) if !p.is_empty() => p.to_string(),
-        _ => {
-            return Err(
-                "pgwire refuses to start without a password: authentication is mandatory"
-                    .to_string(),
-            )
+    let required_password = match resolve_password(password, std::env::var(PGWIRE_PASSWORD_ENV).ok()) {
+        Some(p) => p,
+        None => {
+            return Err(format!(
+                "pgwire refuses to start without a password: authentication is mandatory \
+                 (pass a password or set {PGWIRE_PASSWORD_ENV})"
+            ))
         }
     };
 
