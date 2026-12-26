@@ -18,6 +18,7 @@ import { verifyAccessToken } from "./auth/jwt.ts";
 import { initDek } from "./auth/dek.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
+import { canonicalRequest, isStudioApiPath, requireAdmin } from "./middleware/canonical-url.ts";
 import { authContext } from "./middleware/auth-context.ts";
 import { vouchExchange } from "./middleware/vouch-exchange.ts";
 import { Plugins } from "./plugin/plugin.ts";
@@ -72,6 +73,8 @@ function parseTrustProxy(raw: string | undefined): boolean | number | string {
 
 const app = express();
 app.set("trust proxy", parseTrustProxy(Deno.env.get("TREX_TRUST_PROXY")));
+// First of all: every route and gate below sees the same path the proxies forward.
+app.use(canonicalRequest);
 // D2E_COMPAT: strip the /d2e base prefix before ANY route is registered.
 applyD2eCompatEarly(app);
 const server = createServer(app);
@@ -557,14 +560,9 @@ app.use(authContext);
 
 // Admin-only gate: the sidecar forwarder uses its own service key, so without
 // this any unauthenticated caller would get admin data. Static assets pass through.
-app.use("/plugins/trex/studio/api", (req, res, next) => {
-  const role = (req as any).pgSettings?.["app.user_role"];
-  if (role === "admin") return next();
-  res.status(role ? 403 : 401).json({
-    error: role ? "forbidden" : "not_authenticated",
-    error_description: "Studio API is admin-only",
-  });
-});
+const studioApiAdmin = requireAdmin("Studio API is admin-only");
+app.use("/plugins/trex/studio", (req, res, next) =>
+  isStudioApiPath(req.originalUrl.split("?")[0]) ? studioApiAdmin(req, res, next) : next());
 
 // Run every plugin-declared `trex.provision` module before plugins load —
 // plugin init functions and plugin migrations both connect using the roles these

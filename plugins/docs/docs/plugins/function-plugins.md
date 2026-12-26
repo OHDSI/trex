@@ -70,6 +70,7 @@ sub-path (`{source}` and `{source}/*`). For trusted-scope plugins the path is
 | `imports` | string | Path to a Deno import map / `deno.json`. Values containing `:` (URLs, specifiers) are passed through; anything else is resolved against the plugin directory. |
 | `eszip` | string | Path to a prebuilt ESZIP bundle, relative to the plugin directory. When set and the file exists, the worker loads from the bundle instead of source; a missing bundle falls back to source. |
 | `allowHostFsAccess` | bool | Host filesystem access for the worker. **Default `true`** — set `false` to opt out. |
+| `adminOnly` | bool | Only admins and the service role may call this route. Applies to `@trex` and `@ohdsi` plugins. Default `false`. |
 | `permissions` | object | Deno permissions object passed straight to the worker (e.g. `{ net: [...], read: [...] }`). |
 | `memoryLimitMb` | number | Per-worker memory cap. Default `4096`. |
 | `workerTimeoutMs` | number | Worker wall-clock lifetime. Default `1800000` (30 minutes). |

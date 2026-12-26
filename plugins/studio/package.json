@@ -25,6 +25,7 @@
       "api": [
         {
           "source": "/studio-proxy",
+          "adminOnly": true,
           "function": "/functions",
           "allowHostFsAccess": true
         }
