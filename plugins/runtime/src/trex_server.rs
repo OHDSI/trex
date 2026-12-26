@@ -406,7 +406,7 @@ impl TrexServerManagerWrapper {
           "[TREX-EXT] Server already running on {} (id={}); skipping duplicate start",
           config.addr, existing_id
         );
-        return Ok(format!("Trex server already running: {}", existing_id));
+        return Ok(existing_id.clone());
       }
     }
 
@@ -538,7 +538,7 @@ impl TrexServerManagerWrapper {
     }
 
     match result_rx.recv_timeout(std::time::Duration::from_secs(180)) {
-      Ok(Ok(_)) => Ok(format!("Started Trex server: {}", server_id)),
+      Ok(Ok(_)) => Ok(server_id),
       Ok(Err(e)) => Err(e),
       Err(_) => Err(anyhow::anyhow!("Server start timeout")),
     }
@@ -938,8 +938,9 @@ mod tests {
     config.main_service_path = normalize_path(main.to_str().unwrap());
 
     let wrapper = TrexServerManagerWrapper::new();
-    let started = wrapper.start_server_sync(config).expect("server must boot");
-    let server_id = started.rsplit(' ').next().unwrap().to_string();
+    let server_id = wrapper.start_server_sync(config.clone()).expect("server must boot");
+    assert!(server_id.starts_with("trex_18099_"));
+    assert_eq!(wrapper.start_server_sync(config).unwrap(), server_id);
 
     let mut body = String::new();
     for _ in 0..300 {

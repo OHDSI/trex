@@ -656,9 +656,11 @@ pub(crate) fn arrow_type_to_pg_type(arrow_type: &duckdb::arrow::datatypes::DataT
         DataType::Int8 | DataType::Int16 => Type::INT2,
         DataType::Int32 => Type::INT4,
         DataType::Int64 => Type::INT8,
-        DataType::UInt8 | DataType::UInt16 => Type::INT2,
-        DataType::UInt32 => Type::INT4,
-        DataType::UInt64 => Type::INT8,
+        // Match arrow-pg's widened values, including u64 above i64::MAX.
+        DataType::UInt8 => Type::INT2,
+        DataType::UInt16 => Type::INT4,
+        DataType::UInt32 => Type::INT8,
+        DataType::UInt64 => Type::NUMERIC,
         DataType::Float16 | DataType::Float32 => Type::FLOAT4,
         DataType::Float64 => Type::FLOAT8,
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Type::NUMERIC,
@@ -1175,11 +1177,19 @@ pub(crate) fn encode_batches_safely(
     batches: Vec<RecordBatch>,
 ) -> Vec<PgWireResult<pgwire::messages::data::DataRow>> {
     match panic::catch_unwind(AssertUnwindSafe(|| {
-        batches
-            .into_iter()
-            .map(rebuild_record_batch_for_pg)
-            .flat_map(|rb| encode_recordbatch(header.clone(), rb))
-            .collect::<Vec<_>>()
+        let mut rows = Vec::new();
+        for batch in batches {
+            let batch = rebuild_record_batch_for_pg(batch);
+            for row in encode_recordbatch(header.clone(), batch) {
+                // arrow-pg advances only on success. Polling again after an
+                // error would collect the same failing row indefinitely.
+                if row.is_err() {
+                    return vec![row];
+                }
+                rows.push(row);
+            }
+        }
+        rows
     })) {
         Ok(rows) => rows,
         Err(p) => {
@@ -1651,6 +1661,7 @@ pub fn start_pgwire_server_capi(
     let server_host = host.clone();
     let server_port = port;
     let success_host = host.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
     let thread_handle = thread::Builder::new()
         .name(format!("pgwire-server-{}:{}", host, port))
@@ -1661,6 +1672,7 @@ pub fn start_pgwire_server_capi(
 
             let result = rt.block_on(async move {
                 let listener = TcpListener::bind(format!("{}:{}", server_host, server_port)).await?;
+                ready_tx.send(())?;
                 log_debug(&format!("Bound to {}:{}", server_host, server_port));
 
                 let worker_counter = std::sync::atomic::AtomicUsize::new(0);
@@ -1720,6 +1732,15 @@ pub fn start_pgwire_server_capi(
             result
         })
         .map_err(|e| format!("Failed to spawn server thread: {}", e))?;
+
+    // A successful start allows the caller to connect immediately. If the
+    // worker exits before binding, surface its error and leave no registry entry.
+    if ready_rx.recv().is_err() {
+        return Err(match thread_handle.join() {
+            Ok(Err(err)) => format!("Failed to start pgwire on {host}:{port}: {err}"),
+            _ => format!("pgwire worker exited before binding {host}:{port}"),
+        });
+    }
 
     let start_time = SystemTime::now();
     let server_handle = ServerHandle {

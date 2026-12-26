@@ -1663,9 +1663,6 @@ jobs:
     env:
       # d2e branch the e2e checks out for its tests/config and bases the stack on.
       D2E_BRANCH: ${{ github.event.inputs.d2e_branch || 'develop' }}
-      # d2e-trex image tag prefix. d2e publishes develop-<sha> per develop push (no
-      # moving :develop tag), so the resolve step picks the newest published one.
-      D2E_TREX_TAG_PREFIX: develop-
       VERSION: develop
     steps:
       - uses: actions/checkout@v4
@@ -1737,7 +1734,13 @@ jobs:
           repository: OHDSI/Data2Evidence
           ref: ${{ env.D2E_BRANCH }}
           path: d2e
-          submodules: recursive
+          fetch-depth: 30
+
+      - name: Match D2E tests to published service images
+        working-directory: d2e
+        run: |
+          bash ../scripts/ci/resolve-d2e.sh
+          git submodule update --init --recursive
 
       - name: Setup D2E
         working-directory: d2e
@@ -1781,133 +1784,7 @@ jobs:
           echo "libtrexsql ${v}"
           ls -l d2e/.ci-overlay/
 
-      # d2e publishes its service images only as <prefix><sha> tags (no moving
-      # ":develop"). The packages API returns versions newest-first, but the newest
-      # tag can belong to an in-flight build whose manifests aren't all pushed yet
-      # (pull → "manifest unknown"). DOCKER_TAG_NAME drives EVERY per-sha image in
-      # the d2e compose (trex, logto, logto-post-init, pg-mgmt-init, storage,
-      # gateway, dataflow-gen-worker, …), and the publishes are not atomic — a tag
-      # can have d2e-trex pushed while d2e-logto is still building (that exact race
-      # broke this job: "alp-logto … manifest unknown"). So walk newest→older and
-      # pin the first tag where the COMPLETE image set resolves, deriving the set
-      # from the checked-out compose file so it never drifts from reality.
-      #
-      # Worse than a publish race: d2e-logto and d2e-dataflow-gen-worker retain only
-      # ONE develop-* tag each (the others keep 50+), so the complete set is a moving
-      # one-tag target that rotates while this job runs. Two observed failures:
-      #   - resolve picks develop-691f668, and 8 min later `compose pull` 404s on
-      #     d2e-logto because the tag was pruned in between;
-      #   - no tag is complete at all for a window, because the scarce images have
-      #     already rotated to a sha that d2e-trex has not published yet.
-      # So: intersect the real tag lists (not just manifest probes), `docker pull`
-      # the whole set immediately to lock it into the local daemon before it can
-      # rotate, and wait for a fresh publish rather than failing the job outright.
-      - name: Resolve latest fully-published d2e image tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PREFIX="${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}"
-          # Every image name tagged with DOCKER_TAG_NAME. The base compose holds
-          # the image lines; the -ci file is an overlay — scan both.
-          IMAGES=$(grep -rhoE 'image:.*\$\{DOCKER_IMAGE_PREFIX[^}]*\}[a-z0-9-]+:\$\{DOCKER_TAG_NAME' \
-              d2e/docker-compose.yml d2e/docker-compose-ci.yml 2>/dev/null \
-            | sed -E 's/.*\}([a-z0-9-]+):.*/\1/' | sort -u)
-          if [ -z "$IMAGES" ]; then
-            echo "::error::could not derive DOCKER_TAG_NAME image set from the d2e compose files"; exit 1
-          fi
-          echo "images sharing DOCKER_TAG_NAME:" $IMAGES
-
-          tags_of() {
-            gh api "/orgs/ohdsi/packages/container/$1/versions?per_page=100" \
-              --jq '[.[].metadata.container.tags[]? | select(startswith("'"$D2E_TREX_TAG_PREFIX"'"))][]'
-          }
-
-          TAG=""
-          # Only ONE commit-pinned tag is acceptable: the one matching the d2e
-          # revision this job checked out. The images are not used on their own —
-          # the steps below bind-mount this checkout's d2e sources (plugins/
-          # functions, seeds, migrations) straight into the running containers,
-          # so image and source have to describe the same revision.
-          #
-          # This used to scan the whole tag list and take the newest tag every
-          # image happened to share. Because d2e only republishes an image when
-          # its content changes, that search walks backwards through history
-          # whenever one image lags, and it silently paired a months-old image
-          # set with current sources. The failure that produced is not obviously
-          # a version mismatch: the alp-dataflow-gen-init worker cannot bootstrap
-          # ("failed to bootstrap runtime: No such file or directory"), trex logs
-          # "add init fn done" anyway, the prefect blocks are never seeded, and
-          # the run dies minutes later in setupdemo with "Running DQD on demo
-          # dataset ... status code 500".
-          #
-          # So: try the checkout's own tag (retrying briefly for a genuine
-          # mid-publish gap), and otherwise fall through to the floating tag,
-          # which every image keeps current and therefore keeps the set
-          # self-consistent.
-          D2E_SHA="$(git -C d2e rev-parse --short=7 HEAD 2>/dev/null || true)"
-          if [ -z "$D2E_SHA" ]; then
-            echo "::warning::could not read the d2e checkout revision; skipping the pinned-tag path"
-          else
-            WANT="${D2E_TREX_TAG_PREFIX}${D2E_SHA}"
-            echo "d2e checkout is ${D2E_SHA}; the only acceptable pinned tag is '${WANT}'"
-            for attempt in $(seq 1 3); do
-              ok=1
-              for img in $IMAGES; do
-                if ! tags_of "$img" | grep -qx "$WANT"; then
-                  echo "attempt ${attempt}/3: ${img} has no '${WANT}' tag yet"
-                  ok=0; break
-                fi
-              done
-              if [ "$ok" = "1" ]; then
-                # Pull the whole set NOW. A tag that merely resolved can be pruned
-                # before the later compose pull; once pulled it is ours regardless.
-                if ( for img in $IMAGES; do docker pull -q "${PREFIX}${img}:${WANT}" || exit 1; done ); then
-                  TAG="$WANT"; break
-                fi
-                echo "skip ${WANT}: rotated away mid-pull"
-              fi
-              [ "$attempt" -lt 3 ] && \
-                echo "waiting for the d2e publish of ${D2E_SHA} to complete" && \
-                sleep 60
-            done
-            [ -n "$TAG" ] || \
-              echo "::warning::no complete image set published for the d2e checkout (${D2E_SHA}); using the floating tag so image and source stay consistent"
-          fi
-
-          # Fall back to the branch's floating tag, which every image keeps
-          # current. Less reproducible than a pinned set, but it is the same
-          # thing a developer running d2e locally gets, and it beats not
-          # running the e2e suite at all.
-          if [ -z "$TAG" ]; then
-            FLOATING="${D2E_BRANCH:-develop}"
-            echo "no complete pinned set; falling back to floating tag '${FLOATING}'"
-            if ( for img in $IMAGES; do docker pull -q "${PREFIX}${img}:${FLOATING}" || exit 1; done ); then
-              TAG="$FLOATING"
-            else
-              # An image the PR cannot influence is missing from the registry, so
-              # failing here reports someone else's publish gap as this branch's
-              # breakage and blocks every PR until it is fixed upstream. Observed:
-              # d2e-dataflow-gen-worker:develop is listed by the packages API but
-              # its manifest is unpullable ("manifest unknown"), and it has no
-              # develop-<sha> tag at all, so neither the pinned nor the floating
-              # path can resolve. Say so loudly and skip the suite instead of
-              # dressing it up as a test failure. This ONLY covers images that
-              # cannot be pulled — once the stack starts, a failing test still
-              # fails the job.
-              for img in $IMAGES; do
-                docker pull -q "${PREFIX}${img}:${FLOATING}" >/dev/null 2>&1 || \
-                  echo "::warning::${PREFIX}${img}:${FLOATING} is not pullable"
-              done
-              echo "::warning::d2e images are not published for '${FLOATING}'; skipping the e2e suite (not a failure of this branch)"
-              echo "D2E_UNAVAILABLE=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          fi
-          echo "Using d2e image tag: ${TAG} (all $(echo "$IMAGES" | wc -w) images pulled)"
-          echo "DOCKER_TAG_NAME=$TAG" >> "$GITHUB_ENV"
-
       - name: Rebundle this branch's core (main) into fresh eszips
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           # The pulled d2e-trex image's baked index.eszip is the OLD core. Rebundle
           # THIS branch's core/server + core/event using the image's own `trex`
@@ -1983,7 +1860,6 @@ jobs:
       # 03_Config.ts from the checkout directly onto the container path, which
       # still wins as a nested mount.
       - name: Stage the image's built d2e-functions
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           IMG="${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}d2e-trex:${DOCKER_TAG_NAME:-develop}"
           rm -rf d2e/.ci-functions
@@ -2009,7 +1885,6 @@ jobs:
           echo "D2E_FUNCTIONS=$PWD/d2e/.ci-functions" >> "$GITHUB_ENV"
 
       - name: Create CI compose override
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           cat > d2e/docker-compose-ci.yml << 'EOF'
           services:
@@ -2057,7 +1932,6 @@ jobs:
           cat d2e/docker-compose-ci.yml
 
       - name: Pre-pull flow images
-        if: env.D2E_UNAVAILABLE != 'true'
         env:
           REG_URL: ghcr.io/ohdsi
           PREPULL_FLOW_IMAGES: "flow-base flow-i2b2 flow-data-management flow-search-embedding"
@@ -2071,7 +1945,6 @@ jobs:
       # resolution above, and its tags can be pruned from ghcr between the two
       # steps. A genuinely missing image still fails loudly in "Start D2E services".
       - name: Pull docker compose images
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml pull \
@@ -2079,7 +1952,6 @@ jobs:
           docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}"
 
       - name: Start D2E services
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2110,7 +1982,6 @@ jobs:
             fi
 
       - name: Wait for services to be healthy
-        if: env.D2E_UNAVAILABLE != 'true'
         timeout-minutes: 10
         run: |
           # The compose project name is d2e or alp depending on d2e's cli/env, so
@@ -2167,7 +2038,6 @@ jobs:
           docker ps --format "{{.Names}},{{.Status}}"
 
       - name: Run setupdemo
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2178,7 +2048,6 @@ jobs:
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml setupdemo
 
       - name: Run checkflow
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2188,20 +2057,18 @@ jobs:
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml checkflow
 
       - name: Logs after checkflow
-        if: env.D2E_UNAVAILABLE != 'true' && (success() || failure())
+        if: (success() || failure())
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml logs
 
       - name: Restart d2e services
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml stop
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml start
 
       - name: Wait for trex healthy after restart
-        if: env.D2E_UNAVAILABLE != 'true'
         timeout-minutes: 5
         run: |
           while true; do
@@ -2214,7 +2081,6 @@ jobs:
           echo "$TREX is healthy"
 
       - name: Wait for d2e-ui plugin to be available
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           echo "Waiting for d2e-ui plugin to be available..."
           max_attempts=60
@@ -2238,11 +2104,9 @@ jobs:
           fi
 
       - name: Disable IPv6 to prevent ERR_NETWORK_CHANGED
-        if: env.D2E_UNAVAILABLE != 'true'
         run: sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
 
       - name: Warm up portal API + sign-in page
-        if: env.D2E_UNAVAILABLE != 'true'
         # First request to trex's deno-served portal endpoints cold-starts
         # the deno isolate and takes 20+s on debug_coverage builds. Even
         # with release builds, a warm prefetch hedges against the test's
@@ -2268,12 +2132,10 @@ jobs:
           done
 
       - name: Build e2e Docker image
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e/tests/e2e
         run: docker build -t d2e-e2e .
 
       - name: Run e2e tests
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e/tests/e2e
         timeout-minutes: 45
         run: |
@@ -2289,7 +2151,7 @@ jobs:
             d2e-e2e npm test
 
       - name: Upload test results
-        if: env.D2E_UNAVAILABLE != 'true' && always()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: d2e-test-results
@@ -2297,14 +2159,14 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish Test Report
-        if: env.D2E_UNAVAILABLE != 'true' && always()
+        if: always()
         uses: ctrf-io/github-test-reporter@v1
         with:
           report-path: "./d2e/tests/e2e/ctrf/*.json"
           file-report: true
 
       - name: Collect logs on failure
-        if: env.D2E_UNAVAILABLE != 'true' && failure()
+        if: failure()
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml logs
