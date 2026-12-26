@@ -5,6 +5,7 @@
   "main": "index.ts",
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test secrets.test.cjs",
     "typecheck": "NODE_OPTIONS='--max-old-space-size=4096' tsc --noEmit --skipLibCheck",
     "preview": "NODE_OPTIONS='--max-old-space-size=4096' pulumi preview",
     "up": "NODE_OPTIONS='--max-old-space-size=4096' pulumi up",

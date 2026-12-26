@@ -20,6 +20,7 @@ export function createContainerApps(opts: {
   subnetId: pulumi.Input<string>;
   databaseUrl: pulumi.Input<string>;
   authSecret: pulumi.Input<string>;
+  rootKey: pulumi.Input<string>;
   s3Endpoint: pulumi.Input<string>;
   s3AccessKey: pulumi.Input<string>;
   s3BucketName: string;
@@ -82,7 +83,7 @@ export function createContainerApps(opts: {
         allowInsecure: false,
       },
       secrets: [
-        { name: "root-key", value: new pulumi.Config("deploy").requireSecret("rootKey") },
+        { name: "root-key", value: opts.rootKey },
         {
           name: "db-url",
           value: opts.databaseUrl,

@@ -21,6 +21,10 @@ pulumi login
 # Initialize a stack (one-time per cloud+environment)
 pulumi stack init aws-dev    # or azure-dev, aws-prod, azure-prod
 
+# Enter the database password and application secret at the hidden prompts.
+pulumi config set --secret deploy:dbPassword
+pulumi config set --secret deploy:authSecret
+
 # Set once per stack. Reuse the existing root when migrating a deployment.
 # Enter the base64 encoding of 32 random bytes at the hidden prompt.
 pulumi config set --secret deploy:rootKey
@@ -88,19 +92,18 @@ Stack config files (`Pulumi.<stack>.yaml`) contain:
 
 ### Secrets
 
-**Required pre-deploy step.** The AWS stack will refuse to deploy if these
-secrets are not set — there are no placeholder fallbacks. Generate strong
-random values and store them encrypted in Pulumi config:
+Both AWS and Azure require all three values before creating resources.
+For an existing stack, preserve the current values unless you are coordinating
+a rotation. For a new stack, generate independent random values and enter them
+at the hidden prompts.
 
 ```bash
 pulumi config set --secret deploy:rootKey  # persistent 32-byte key, base64 encoded
-pulumi config set --secret deploy:authSecret $(openssl rand -base64 48)
-pulumi config set --secret deploy:dbPassword $(openssl rand -base64 32)
+pulumi config set --secret deploy:authSecret
+pulumi config set --secret deploy:dbPassword
 ```
 
-If you run `pulumi up` without setting these, Pulumi will fail with a
-`Missing required configuration variable 'deploy:authSecret'` (or
-`deploy:dbPassword`) error naming the exact key that needs to be set.
+Pulumi names any missing configuration key during preview or deployment.
 
 ### Secret recovery window
 
