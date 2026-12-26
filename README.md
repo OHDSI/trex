@@ -4,9 +4,11 @@ A self-hosted backend platform that combines a Supabase-compatible API surface w
 
 Trex preserves the Supabase wire contracts for Auth, REST, and Functions, so existing clients and tooling work unchanged. On top of that it embeds an analytical engine you can point at Parquet on S3, BigQuery, ClickHouse, another Postgres, and other sources — queried in the same SQL as your application data.
 
+See the [release guide](scripts/release/README.md) for version tags, images and packages.
+
 ## Running Trex
 
-The published image is `ghcr.io/p-hoffmann/trexsql:latest`. The easiest way to run a full stack (Trex + Postgres, with built-in realtime and a PostgREST-compatible REST API) is via the provided compose file:
+The published image is `ghcr.io/ohdsi/trexsql:latest`. The easiest way to run a full stack (Trex + Postgres, with built-in realtime and a PostgREST-compatible REST API) is via the provided compose file:
 
 ```bash
 git clone https://github.com/OHDSI/trex.git
