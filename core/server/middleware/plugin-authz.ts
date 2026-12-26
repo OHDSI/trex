@@ -23,7 +23,8 @@ export function pluginAuthz(
     return;
   }
 
-  const requestPath = req.originalUrl || req.path;
+  // Scope patterns describe paths; the query string must not take part.
+  const requestPath = (req.originalUrl || req.path).split("?")[0];
   const requiredScopes: string[] = [];
   for (const entry of REQUIRED_URL_SCOPES) {
     if (new RegExp(entry.path).test(requestPath)) {

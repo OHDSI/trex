@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import type { Express, NextFunction, Request, Response } from "express";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
+import { requireAdmin } from "../middleware/canonical-url.ts";
 import { scopeUrlPrefix, waitfor } from "./utils.ts";
 import { buildWorkerHeaders } from "./worker-headers.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
@@ -639,11 +640,14 @@ export function _addFunction(
   // info — keeps full proxy auth, unchanged. Non-agent plugins never set this,
   // so their auth behavior is byte-for-byte identical to before.
   const authExemptPattern = fncfg.authExemptPattern as RegExp | undefined;
+  // adminOnly: for workers that act with the server's own database or service
+  // credentials and leave checking the caller to the proxy (pg-meta, studio).
+  const authz = fncfg.adminOnly ? requireAdmin(`${url} is admin-only`) : pluginAuthz;
   const trexAuth = (req: Request, res: Response, next: NextFunction) => {
-    if (authExemptPattern && authExemptPattern.test(req.path)) return next();
+    if (!fncfg.adminOnly && authExemptPattern && authExemptPattern.test(req.path)) return next();
     authContext(req, res, (err?: unknown) => {
       if (err) return next(err as Error);
-      pluginAuthz(req, res, next);
+      authz(req, res, next);
     });
   };
   const authMw = isTrustedPlugin ? [trexAuth] : [d2eAuthn];

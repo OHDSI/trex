@@ -18,6 +18,7 @@
       "api": [
         {
           "source": "/pg-meta-api",
+          "adminOnly": true,
           "function": "/postgres-meta/functions",
           "imports": "/postgres-meta/deno.json",
           "allowHostFsAccess": true
