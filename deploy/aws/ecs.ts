@@ -23,6 +23,7 @@ export function createEcs(opts: {
   targetGroupArn: pulumi.Input<string>;
   databaseUrl: pulumi.Input<string>;
   authSecret: pulumi.Input<string>;
+  rootKey: pulumi.Input<string>;
   endpointUrl: pulumi.Input<string>;
   s3BucketName: pulumi.Input<string>;
   pluginsInformationUrl?: string;
@@ -54,7 +55,7 @@ export function createEcs(opts: {
   const root = new aws.secretsmanager.Secret(`trex-${opts.env}-root`, {});
   const version = new aws.secretsmanager.SecretVersion(`trex-${opts.env}-root-version`, {
     secretId: root.id,
-    secretString: new pulumi.Config("deploy").requireSecret("rootKey"),
+    secretString: opts.rootKey,
   });
   const grant = new aws.iam.RolePolicy(`trex-${opts.env}-root-access`, {
     role: executionRole.name,
