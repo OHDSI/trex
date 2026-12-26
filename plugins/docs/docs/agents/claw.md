@@ -288,3 +288,73 @@ claw keeps its state in the `claw` schema of `_config`:
   app, decision ledger, devx chat id, auto mode (default on), auto-review
   cursor.
 - `claw.support_tasks` for support review threads.
+
+## Discord releases
+
+Claw can start the tag-based release workflows for Trex, Sibyl and Pythia.
+Releases start disabled and nobody has publishing permission by default.
+A Trex administrator manages access in **DevX → Settings → Claw releases**.
+All release settings live in the UI. The existing Discord user and channel
+restrictions also apply, including the parent channel of a thread.
+
+### Set up publishing
+
+1. Deploy the updated Trex server, Claw (including migration V9) and DevX.
+   Check that the bot can post messages in the intended Discord channels and threads.
+2. Install a dedicated GitHub App on OHDSI/trex, OHDSI/Sibyl and OHDSI/Pythia
+   in the same installation. Grant repository Contents read and write, and
+   read access to Actions, Checks and Commit statuses. Keep the App separate
+   from coding agents, developer accounts and CI credentials.
+3. Leave publishing disabled. Enter the App ID and installation ID in **GitHub App**,
+   upload the PEM key and save. The server verifies repository access and
+   stores the encrypted key. The connection test reads each project's main
+   branch. It never creates a tag.
+4. Download both JSON files under **GitHub tag protection**. In each repository,
+   review existing rules and import both files under **Settings → Rules →
+   Rulesets → New ruleset → Import a ruleset**. Verify the creation bypass
+   names the release App. The second ruleset prevents anyone from moving or
+   deleting a matching tag. These rules affect all `v*` tags, including manual
+   releases. Protect main and workflow changes through the usual review process.
+   Repeat this step if the App ID changes.
+5. Enable each desired project. Keep **Require passing CI** checked to block
+   releases on missing, pending or unsuccessful checks. Add a Discord user
+   by ID or mapped name. Select **Prerelease**, **Stable**, or both separately
+   for each project. Verify the numeric ID before saving. Enable **Allow
+   Discord releases** and save.
+
+Saving changes invalidates open previews and queued requests. To revoke a
+manager, remove the user and save. To pause publishing, turn off **Allow
+Discord releases**. Existing tags and running GitHub workflows are unaffected.
+Keep the App connected while workflows are running so Claw can report results.
+
+### Use the Discord commands
+
+In a server channel, enter one of these messages in the `/trex` command.
+An explicit bot mention also works when Discord gateway messages are enabled.
+The bot posts previews and results in that channel.
+
+| Message | Result |
+| --- | --- |
+| `latest releases` | Latest releases for all three projects |
+| `release status sibyl` | Most recent confirmed Claw request and available links |
+| `what changed since the last release for pythia` | Commit count, sample titles and comparison link |
+| `suggest next version for trex` | Estimate based on commit titles since the last stable release |
+| `release trex 0.5.0-beta.2` | Preview a prerelease |
+| `release sibyl 1.2.3` | Preview a stable release |
+
+Any allowed Claw user can ask for release information. Publishing requires an
+explicit grant for the project and release type. Versions use `X.Y.Z` with
+optional `-alpha.N`, `-beta.N` or `-rc.N`. Claw adds the leading `v`.
+
+Check the repository, version, distribution channel, main commit and CI in the
+preview. Only the requester can click **Confirm release** or **Cancel** in
+that channel within ten minutes. Text replies and ordinary task approvals
+cannot confirm. If main changes, start again with a new preview.
+
+Claw creates one tag on the reviewed commit. GitHub Actions publishes the
+artifacts. Only one release per project can run at a time. Claw reports
+completion once the matching workflow succeeds and the expected GitHub
+release is visible. If a workflow fails or times out, inspect the existing
+tag and workflow before retrying. Claw never moves or deletes a tag.
+Administrators can refresh **Recent releases** and expand **Audit log** to
+review requests, outcomes and settings changes.

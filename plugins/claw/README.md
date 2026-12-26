@@ -181,3 +181,16 @@ enforces this automatically today. `agent/tools/askCodeAgent.test.ts` adds a
 plain `deno test` guard on the prompt TEXT only (catches a description edited
 back toward "relay the participants") — it cannot verify claw's actual
 behaviour, only that the words asking for it are still there.
+
+## Releases
+
+See [Discord releases](../docs/docs/agents/claw.md#discord-releases) for GitHub App
+setup, repository rules, DevX permissions and command examples. Release commands
+run in the host before the agent receives the message. The agent has no publishing
+tool or access to the release App key.
+
+From `core/server`, run `deno test --no-check --allow-all releases/` with
+`DATABASE_URL` set for the server. To include the HTTP and database integration
+test, set `CLAW_TEST_DATABASE_URL` to a fresh, disposable PostgreSQL database.
+The test creates the Claw schema and test authentication tables and stubs
+outbound Discord and GitHub requests. Use a new database for each run.
