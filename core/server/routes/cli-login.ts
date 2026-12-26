@@ -14,7 +14,15 @@ const router = Router();
 // and body-parser's strict mode rejects any top-level value that is not an object
 // or array — failing the request here with `Unexpected token '2', "2" is not valid
 // JSON` before it ever reaches WebAPI, so tag assignment never persisted.
-router.use(express.json({ limit: "50mb", strict: false }));
+//
+// Edge functions are the exception: they get the body as it was sent (a webhook
+// signature covers the exact bytes), so the stream is left for their invoker.
+const parseJson = express.json({ limit: "50mb", strict: false });
+const EDGE_FUNCTIONS_PREFIX = `${BASE_PATH}/functions/v1/`.toLowerCase();
+router.use((req, res, next) => {
+  if (req.path.toLowerCase().startsWith(EDGE_FUNCTIONS_PREFIX)) return next();
+  parseJson(req, res, next);
+});
 
 // ── In-memory session store with 5-minute TTL ───────────────────────────────
 

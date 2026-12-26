@@ -32,6 +32,7 @@ import { seedOAuthClientFromEnv, seedServiceClientsFromEnv } from "./auth/oidc/s
 import { registerFederationRoutes } from "./auth/federation/router.ts";
 import { fnmap } from "./plugin/function.ts";
 import { apiLimiter, vouchLimiter } from "./middleware/rate-limit.ts";
+import { functionEnv, readFunctionBody, sendFunctionResponse } from "./edge-functions.ts";
 import { workerMemoryLimitMb, workerWallClockTimeoutMs } from "./worker-limits.ts";
 import { applyD2eCompat, applyD2eCompatEarly, assertD2eProvisioned, D2E_COMPAT, runD2eAtlasDbInit, runD2eBoot, syncD2ePlugins } from "./d2e-compat/index.ts";
 import { parseReadyPort, startBootstrapReadySignal } from "./d2e-compat/bootstrap-ready.ts";
@@ -1133,27 +1134,14 @@ const EDGE_FUNCTIONS_MANAGEMENT_FOLDER = Deno.env.get("EDGE_FUNCTIONS_MANAGEMENT
 let supabaseEnvVars: [string, string][] = [];
 
 async function getSupabaseEnvVars(): Promise<[string, string][]> {
-  const envVarsObj = Deno.env.toObject();
-  const envVars: [string, string][] = Object.keys(envVarsObj).map((k) => [k, envVarsObj[k]]);
-  // Inject Supabase-compatible vars if not already in process env
-  for (const [key, value] of supabaseEnvVars) {
-    if (!envVarsObj[key]) {
-      envVars.push([key, value]);
-    }
-  }
-
   // Load user-defined secrets from DB
+  let secrets: [string, string][] = [];
   try {
     const { loadSecretsForEnv } = await import("./routes/functions.ts");
-    const secrets = await loadSecretsForEnv();
-    for (const [key, value] of secrets) {
-      if (!envVarsObj[key]) {
-        envVars.push([key, value]);
-      }
-    }
+    secrets = await loadSecretsForEnv();
   } catch { /* secrets table may not exist yet */ }
 
-  return envVars;
+  return functionEnv(Deno.env.toObject(), supabaseEnvVars, secrets);
 }
 
 async function invokeEdgeFunction(req: any, res: any) {
@@ -1331,52 +1319,21 @@ async function invokeEdgeFunction(req: any, res: any) {
   for (const [key, val] of Object.entries(req.headers)) {
     if (val) webHeaders.set(key, Array.isArray(val) ? val.join(", ") : val as string);
   }
-  let reqBody: Blob | undefined;
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    const chunks: Uint8Array[] = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
-    }
-    if (chunks.length > 0) reqBody = new Blob(chunks);
-  }
-  const webReq = new Request(webUrl, {
-    method: req.method,
-    headers: webHeaders,
-    body: reqBody,
-  });
+  const reqBody = await readFunctionBody(req);
 
   const MAX_RETRIES = 3;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
       const worker = await createWorker();
       const controller = new AbortController();
-      const workerResponse = await worker.fetch(webReq, { signal: controller.signal });
-
-      res.status(workerResponse.status);
-      workerResponse.headers.forEach((value: string, key: string) => {
-        res.setHeader(key, value);
+      // Built per attempt: a Request can only send its body once.
+      const webReq = new Request(webUrl, {
+        method: req.method,
+        headers: webHeaders,
+        body: reqBody,
       });
-
-      // Support streaming (SSE)
-      const contentType = workerResponse.headers.get("content-type") || "";
-      if (contentType.includes("text/event-stream")) {
-        const reader = workerResponse.body?.getReader();
-        if (reader) {
-          const pump = async () => {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) { res.end(); return; }
-              res.write(value);
-            }
-          };
-          pump().catch(() => res.end());
-        } else {
-          res.end();
-        }
-      } else {
-        const body = await workerResponse.text();
-        res.send(body);
-      }
+      const workerResponse = await worker.fetch(webReq, { signal: controller.signal });
+      await sendFunctionResponse(workerResponse, res);
       return;
     } catch (e) {
       if (e instanceof Deno.errors.WorkerAlreadyRetired && attempt < MAX_RETRIES - 1) {

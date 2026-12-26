@@ -134,6 +134,10 @@ Deno.serve(async (req: Request) => {
 
 Responses with `Content-Type: text/event-stream` are streamed through (SSE).
 
+`/functions/v1` passes request and response bodies through byte for byte, so a
+function can verify a webhook signature over `await req.text()` and return binary
+content.
+
 ### Auth Context
 
 Plugin-routed functions (via `PLUGINS_BASE_PATH`) receive the injected user headers;
@@ -153,7 +157,11 @@ truncated responses.
 
 `/functions/v1` workers receive:
 
-- The server's own environment.
+- From the server's own environment only `NODE_ENV`, `PATH`, `HOME`, `TMPDIR`, `TZ`,
+  `LANG`, `LC_ALL`, the `SUPABASE_*` variables listed below, and any variable named
+  in `TREX_FUNCTIONS_ENV` (comma-separated, e.g. `MY_API_URL,FEATURE_FLAGS`). Use it
+  for container variables your functions need; prefer
+  [secrets](#secrets) for confidential values.
 - `SUPABASE_URL` (`BETTER_AUTH_URL`, default `http://localhost:8001/trex`),
   `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_PUBLISHABLE_KEY`,
   `SUPABASE_SECRET_KEY` and `SUPABASE_DB_URL` (`DATABASE_URL`), unless already set.
