@@ -231,6 +231,20 @@ fn main() {
         }
     }
 
+    // Image checks only validate extension loading and run without a database.
+    if check_mode {
+        if failures > 0 {
+            println!("{failures} extension(s) failed to load");
+            process::exit(1);
+        }
+        if loaded == 0 {
+            println!("No extensions found in {ext_dir}");
+            process::exit(1);
+        }
+        println!("All {loaded} extension(s) loaded successfully");
+        return;
+    }
+
     // Attach PostgreSQL as _config so extensions can access the configuration database
     if let Ok(database_url) = env::var("DATABASE_URL") {
         let safe_url = database_url.replace('\'', "''");
@@ -316,24 +330,14 @@ fn main() {
             print!("Running core schema migrations ... ");
             match conn.execute(&migration_sql, []) {
                 Ok(_) => println!("ok"),
-                Err(e) => eprintln!("FAILED: {e}"),
+                Err(e) => {
+                    eprintln!("Required schema migration failed: {e}");
+                    process::exit(1);
+                }
             }
         } else {
             println!("Skipping schema migrations (this node is not a data node)");
         }
-    }
-
-    if check_mode {
-        if failures > 0 {
-            println!("{failures} extension(s) failed to load");
-            process::exit(1);
-        }
-        if loaded == 0 {
-            println!("No extensions found in {ext_dir}");
-            process::exit(1);
-        }
-        println!("All {loaded} extension(s) loaded successfully");
-        return;
     }
 
     eprintln!("TrexSQL ready. Waiting for shutdown signal...");

@@ -247,11 +247,11 @@ jobs:
           - name: distributed
             display: "distributed (tier1/2/3)"
             exts: pool db
-            tests: test_tier1_single_node.py test_tier2_two_node.py test_tier3_aggregation.py test_regr_db_final_pass_functions.py
+            tests: test_tier1_single_node.py test_tier2_two_node.py test_tier3_aggregation.py test_regr_db_final_pass_functions.py test_regr_db_partition_type_preservation.py
 
           - name: pgwire
             exts: pool db pgwire
-            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py
+            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py
 
           - name: atlas
             exts: pool atlas
@@ -270,7 +270,7 @@ jobs:
 
           - name: trexas
             exts: pool db trexas
-            tests: test_trexas_standalone.py test_trexas_swarm.py
+            tests: test_trexas_standalone.py test_trexas_swarm.py test_regr_runtime_server_lifecycle.py
             coverage-flags: integration-runtime
 
           - name: tpm
@@ -287,7 +287,7 @@ jobs:
 
           - name: fhir
             exts: pool fhir
-            tests: test_fhir_standalone.py
+            tests: test_fhir_standalone.py test_regr_fhir_failed_start_no_phantom.py
 
           - name: hana
             exts: pool hana pgwire

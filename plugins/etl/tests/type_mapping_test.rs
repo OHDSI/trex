@@ -11,7 +11,7 @@ fn pg_type_scalar_arms() {
     assert_eq!(pg_type_to_duckdb(&Type::INT8), "BIGINT");
     assert_eq!(pg_type_to_duckdb(&Type::FLOAT4), "FLOAT");
     assert_eq!(pg_type_to_duckdb(&Type::FLOAT8), "DOUBLE");
-    assert_eq!(pg_type_to_duckdb(&Type::NUMERIC), "DECIMAL");
+    assert_eq!(pg_type_to_duckdb(&Type::NUMERIC), "VARCHAR");
     assert_eq!(pg_type_to_duckdb(&Type::OID), "UINTEGER");
 }
 
@@ -99,9 +99,9 @@ fn cell_string_quotes_escaped() {
 #[test]
 fn cell_bytes_hex_encoded() {
     let lit = cell_to_sql_literal(&Cell::Bytes(vec![0x00, 0xff, 0xab]));
-    assert_eq!(lit, "'\\x00ffab'::BLOB");
+    assert_eq!(lit, "from_hex('00ffab')");
     let empty = cell_to_sql_literal(&Cell::Bytes(vec![]));
-    assert_eq!(empty, "'\\x'::BLOB");
+    assert_eq!(empty, "from_hex('')");
 }
 
 #[test]

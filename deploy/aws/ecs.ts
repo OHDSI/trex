@@ -51,6 +51,19 @@ export function createEcs(opts: {
     policyArn: "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
   });
 
+  const root = new aws.secretsmanager.Secret(`trex-${opts.env}-root`, {});
+  const version = new aws.secretsmanager.SecretVersion(`trex-${opts.env}-root-version`, {
+    secretId: root.id,
+    secretString: new pulumi.Config("deploy").requireSecret("rootKey"),
+  });
+  const grant = new aws.iam.RolePolicy(`trex-${opts.env}-root-access`, {
+    role: executionRole.name,
+    policy: root.arn.apply(arn => JSON.stringify({
+      Version: "2012-10-17",
+      Statement: [{ Effect: "Allow", Action: "secretsmanager:GetSecretValue", Resource: arn }],
+    })),
+  });
+
   const taskRole = new aws.iam.Role(`trex-${opts.env}-task-role`, {
     assumeRolePolicy: JSON.stringify({
       Version: "2012-10-17",
@@ -103,13 +116,14 @@ export function createEcs(opts: {
 
   const logGroupName = logGroup.name;
   const containerDefinitions = pulumi
-    .all([trexEnv, opts.s3BucketName, logGroupName, region])
-    .apply(([tEnv, bucketName, lgName, awsRegion]) =>
+    .all([trexEnv, opts.s3BucketName, logGroupName, region, root.arn, version.versionId])
+    .apply(([tEnv, bucketName, lgName, awsRegion, rootArn, versionId]) =>
       JSON.stringify([
         {
           name: "trex",
           image: opts.ghcrImage,
           essential: true,
+          secrets: [{ name: "TREX_ROOT_KEY", valueFrom: rootArn + ":::" + versionId }],
           portMappings: [
             { containerPort: 8001, protocol: "tcp" },
             { containerPort: TREX_PORT, protocol: "tcp" },
@@ -143,7 +157,7 @@ export function createEcs(opts: {
     executionRoleArn: executionRole.arn,
     taskRoleArn: taskRole.arn,
     containerDefinitions,
-  });
+  }, { dependsOn: [grant] });
 
   const service = new aws.ecs.Service(`trex-${opts.env}-service`, {
     cluster: cluster.arn,

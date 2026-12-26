@@ -56,6 +56,14 @@ export function createPostgres(opts: {
     },
   });
 
+  new azure.dbforpostgresql.Configuration(`trex-${opts.env}-wal`, {
+    resourceGroupName: opts.resourceGroupName,
+    serverName: server.name,
+    configurationName: "wal_level",
+    source: "user-override",
+    value: "logical",
+  });
+
   new azure.dbforpostgresql.Database(`trex-${opts.env}-db`, {
     resourceGroupName: opts.resourceGroupName,
     serverName: server.name,

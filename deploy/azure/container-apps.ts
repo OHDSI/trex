@@ -82,6 +82,7 @@ export function createContainerApps(opts: {
         allowInsecure: false,
       },
       secrets: [
+        { name: "root-key", value: new pulumi.Config("deploy").requireSecret("rootKey") },
         {
           name: "db-url",
           value: opts.databaseUrl,
@@ -107,6 +108,7 @@ export function createContainerApps(opts: {
           },
           env: trexEnvVars.apply((vars) => [
             ...vars,
+            { name: "TREX_ROOT_KEY", secretRef: "root-key" },
             { name: "AWS_ACCESS_KEY_ID", secretRef: "s3-access-key" },
           ]),
           probes: [

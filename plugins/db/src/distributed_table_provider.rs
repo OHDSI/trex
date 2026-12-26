@@ -14,13 +14,12 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion::prelude::Expr;
 use datafusion::sql::unparser::expr_to_sql;
-use futures::stream;
 use futures::StreamExt;
 
 use crate::catalog::ShardInfo;
@@ -79,7 +78,7 @@ impl DistributedTableProvider {
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> String {
+    ) -> DFResult<String> {
         let escaped = crate::catalog::escape_identifier(&self.table_name);
 
         let columns = match projection {
@@ -103,26 +102,19 @@ impl DistributedTableProvider {
         let mut sql = format!("SELECT {} FROM \"{}\"", columns, escaped);
 
         if !filters.is_empty() {
-            let where_parts: Vec<String> = filters
+            let predicates = filters
                 .iter()
-                .filter_map(|expr| {
-                    expr_to_sql(expr)
-                        .ok()
-                        .map(|ast| ast.to_string())
-                })
-                .collect();
-
-            if !where_parts.is_empty() {
-                sql.push_str(" WHERE ");
-                sql.push_str(&where_parts.join(" AND "));
-            }
+                .map(|expr| expr_to_sql(expr).map(|sql| format!("({sql})")))
+                .collect::<DFResult<Vec<_>>>()?;
+            sql.push_str(" WHERE ");
+            sql.push_str(&predicates.join(" AND "));
         }
 
         if let Some(limit) = limit {
             sql.push_str(&format!(" LIMIT {}", limit));
         }
 
-        sql
+        Ok(sql)
     }
 }
 
@@ -143,7 +135,7 @@ impl TableProvider for DistributedTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let shard_sql = self.build_shard_sql(projection, filters, limit);
+        let shard_sql = self.build_shard_sql(projection, filters, limit)?;
 
         SwarmLogger::debug(
             "distributed-table",
@@ -179,8 +171,13 @@ impl TableProvider for DistributedTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        // Exact: filters are pushed into the SQL sent to each shard.
-        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+        Ok(filters.iter().map(|expr| {
+            if expr_to_sql(expr).is_ok() {
+                TableProviderFilterPushDown::Exact
+            } else {
+                TableProviderFilterPushDown::Unsupported
+            }
+        }).collect())
     }
 }
 
@@ -277,77 +274,37 @@ impl ExecutionPlan for DistributedExec {
         let schema = self.schema.clone();
         let table_name = self.table_name.clone();
 
-        // Spawn the Flight query as a tokio task (non-blocking). Returning a
-        // lazy stream avoids blocking tokio worker threads — which would
-        // deadlock the runtime when multiple partitions execute concurrently.
-        let join_handle = self.runtime_handle.spawn(async move {
-            SwarmLogger::debug(
-                "distributed-exec",
-                &format!(
-                    "Querying shard {} ({}) for '{}' [partition {}]",
-                    shard.node_name, shard.flight_endpoint, table_name, partition
-                ),
-            );
-            let batches = flight_client::query_node(&shard.flight_endpoint, &sql)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Distributed scan for '{}' failed on shard {} ({}): {}",
-                        table_name, shard.node_name, shard.flight_endpoint, e
-                    )
-                })?;
-            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            SwarmLogger::debug(
-                "distributed-exec",
-                &format!(
-                    "Shard {} ({}) returned {} row(s) [partition {}]",
-                    shard.node_name, shard.flight_endpoint, rows, partition
-                ),
-            );
-            Ok::<Vec<RecordBatch>, String>(batches)
-        });
-
-        let empty_projection = schema.fields().is_empty();
-        let out_schema = schema.clone();
-
-        // Lazy stream: awaits the tokio task, then yields each batch.
-        let result_stream = futures::stream::once(async move {
-            let batches = join_handle
-                .await
-                .map_err(|e| DataFusionError::Internal(format!("Shard query task panicked: {e}")))?
-                .map_err(|e| DataFusionError::External(e.into()))?;
-
-            Ok::<Vec<RecordBatch>, DataFusionError>(batches)
-        })
-        .flat_map(move |result| match result {
-            Ok(batches) => {
-                // When schema has 0 fields (empty projection, e.g. COUNT(*)),
-                // convert shard batches to empty-column batches preserving row counts.
-                let projected: Vec<Result<RecordBatch, DataFusionError>> = if empty_projection {
-                    batches
-                        .into_iter()
-                        .map(|b| {
-                            RecordBatch::try_new_with_options(
-                                out_schema.clone(),
-                                vec![],
-                                &arrow::array::RecordBatchOptions::new()
-                                    .with_row_count(Some(b.num_rows())),
-                            )
-                            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-                        })
-                        .collect()
+        // Keep Flight on its Tokio runtime. The bounded receiver propagates
+        // backpressure and aborts the producer when the scan is dropped.
+        let mut builder = RecordBatchReceiverStreamBuilder::new(schema.clone(), 2);
+        let tx = builder.tx();
+        builder.spawn_on(async move {
+            let failed = |detail: String| DataFusionError::External(format!(
+                "Distributed scan for '{}' failed on shard {} ({}): {}",
+                table_name, shard.node_name, shard.flight_endpoint, detail
+            ).into());
+            let mut client = flight_client::FlightClient::connect(&shard.flight_endpoint)
+                .await.map_err(&failed)?;
+            let mut batches = client.query_stream(&sql, &[]).await.map_err(&failed)?;
+            while let Some(batch) = batches.next().await {
+                let batch = batch.map_err(|e| failed(e.to_string()))?;
+                let projected = if schema.fields().is_empty() {
+                    // COUNT(*) requests the row count with no visible columns.
+                    RecordBatch::try_new_with_options(
+                        schema.clone(), vec![],
+                        &arrow::array::RecordBatchOptions::new()
+                            .with_row_count(Some(batch.num_rows())),
+                    )?
                 } else {
-                    batches.into_iter().map(Ok).collect()
+                    batch
                 };
-                stream::iter(projected).boxed()
+                if tx.send(Ok(projected)).await.is_err() {
+                    break;
+                }
             }
-            Err(e) => stream::once(async move { Err(e) }).boxed(),
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            result_stream,
-        )))
+            Ok(())
+        }, &self.runtime_handle);
+        Ok(builder.build())
     }
 }
 
@@ -479,7 +436,7 @@ mod tests {
             shards: test_shards(),
             runtime_handle: rt.handle().clone(),
         };
-        let sql = provider.build_shard_sql(None, &[], None);
+        let sql = provider.build_shard_sql(None, &[], None).unwrap();
         assert_eq!(sql, "SELECT * FROM \"orders\"");
     }
 
@@ -492,7 +449,7 @@ mod tests {
             shards: test_shards(),
             runtime_handle: rt.handle().clone(),
         };
-        let sql = provider.build_shard_sql(Some(&vec![0, 2]), &[], None);
+        let sql = provider.build_shard_sql(Some(&vec![0, 2]), &[], None).unwrap();
         assert!(sql.contains("\"id\""));
         assert!(sql.contains("\"price\""));
         assert!(!sql.contains("\"name\""));
@@ -507,7 +464,7 @@ mod tests {
             shards: test_shards(),
             runtime_handle: rt.handle().clone(),
         };
-        let sql = provider.build_shard_sql(None, &[], Some(100));
+        let sql = provider.build_shard_sql(None, &[], Some(100)).unwrap();
         assert!(sql.contains("LIMIT 100"));
     }
 
@@ -535,8 +492,22 @@ mod tests {
             runtime_handle: rt.handle().clone(),
         };
         let expr = datafusion::prelude::col("id").gt(datafusion::prelude::lit(5));
-        let result = provider.supports_filters_pushdown(&[&expr]).unwrap();
-        assert_eq!(result, vec![TableProviderFilterPushDown::Exact]);
+        let unsupported = datafusion::prelude::col("duration").gt(datafusion::prelude::lit(
+            datafusion::common::ScalarValue::DurationSecond(Some(5)),
+        ));
+        let result = provider
+            .supports_filters_pushdown(&[&expr, &unsupported])
+            .unwrap();
+        assert_eq!(
+            result,
+            vec![
+                TableProviderFilterPushDown::Exact,
+                TableProviderFilterPushDown::Unsupported
+            ]
+        );
+        assert!(provider
+            .build_shard_sql(None, &[expr, unsupported], Some(5))
+            .is_err());
     }
 
     // ---------- Additional coverage ----------
@@ -551,12 +522,18 @@ mod tests {
             runtime_handle: rt.handle().clone(),
         };
         let expr = datafusion::prelude::col("id").gt(datafusion::prelude::lit(10));
-        let sql = provider.build_shard_sql(None, &[expr], None);
+        let sql = provider.build_shard_sql(None, &[expr], None).unwrap();
         assert!(sql.starts_with("SELECT * FROM \"orders\""));
         assert!(sql.contains("WHERE"));
         // Either `id > 10` or `"id" > 10` depending on unparser quoting.
         assert!(sql.contains(">"));
         assert!(sql.contains("10"));
+        let a = datafusion::prelude::col("id").gt(datafusion::prelude::lit(1));
+        let b = datafusion::prelude::col("id").lt(datafusion::prelude::lit(5));
+        let combined = provider
+            .build_shard_sql(None, &[a.clone().or(b.clone()), b], None)
+            .unwrap();
+        assert!(combined.contains(") AND ("), "{combined}");
     }
 
     #[test]
@@ -568,7 +545,7 @@ mod tests {
             shards: test_shards(),
             runtime_handle: rt.handle().clone(),
         };
-        let sql = provider.build_shard_sql(Some(&vec![]), &[], None);
+        let sql = provider.build_shard_sql(Some(&vec![]), &[], None).unwrap();
         // Empty projection -> "1 AS _row" for COUNT(*) style queries.
         assert!(sql.contains("1 AS _row"));
         assert!(sql.contains("FROM \"orders\""));
@@ -584,7 +561,9 @@ mod tests {
             runtime_handle: rt.handle().clone(),
         };
         let expr = datafusion::prelude::col("id").gt(datafusion::prelude::lit(0));
-        let sql = provider.build_shard_sql(Some(&vec![0]), &[expr], Some(50));
+        let sql = provider
+            .build_shard_sql(Some(&vec![0]), &[expr], Some(50))
+            .unwrap();
         assert!(sql.contains("\"id\""));
         assert!(sql.contains("FROM \"orders\""));
         assert!(sql.contains("WHERE"));

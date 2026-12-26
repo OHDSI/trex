@@ -9,7 +9,7 @@
 // It proves the whole chain end-to-end, including that the commit_timestamp is
 // the real WAL commit time (the epoch-decode fix) rather than a +30yr artifact.
 import { assertEquals } from "jsr:@std/assert";
-import { ReplicationPipeline } from "./replication.ts";
+import { replicaSlot, ReplicationPipeline } from "./replication.ts";
 import { fanOutTransaction } from "./walrus.ts";
 import { _insertSubscriptions, clearAllSubscriptions } from "./subscriptions.ts";
 
@@ -29,6 +29,7 @@ Deno.test({
     const { pool } = await import("../db.ts");
 
     async function dropSlot() {
+      if (replicaSlot) return;
       await pool
         .query(
           `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1`,

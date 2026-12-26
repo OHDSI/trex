@@ -99,7 +99,7 @@ unsafe fn read_batches(
     ))?;
     let schema = arrow_schema::Schema::try_from(&ffi_schema).map_err(|e| e.to_string())?;
 
-    let mut batches = Vec::new();
+    let mut result = TrexResult::from_pool_batches(&schema, &[])?;
     loop {
         let mut chunk = ffi::duckdb_fetch_chunk(*res);
         if chunk.is_null() {
@@ -118,10 +118,10 @@ unsafe fn read_batches(
         ffi::duckdb_destroy_data_chunk(&mut chunk);
         error_data(converted)?;
         let data = from_ffi(array, &ffi_schema).map_err(|e| e.to_string())?;
-        batches.push(RecordBatch::from(StructArray::from(data)));
+        result.append_batch(&RecordBatch::from(StructArray::from(data)))?;
     }
     if let Some(e) = result_error(res) {
         return Err(e);
     }
-    TrexResult::from_pool_batches(&schema, &batches)
+    Ok(result)
 }
