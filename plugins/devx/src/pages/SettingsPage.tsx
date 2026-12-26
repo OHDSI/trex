@@ -16,12 +16,14 @@ import {
   Plus,
   ExternalLink,
   LifeBuoy,
+  Tags,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { ReleaseSettings } from "@/components/settings/ReleaseSettings";
 import { SupportSection } from "@/components/settings/SupportSection";
 import { FigmaSection } from "@/components/settings/FigmaSection";
 import { AgentRoutingSection } from "@/components/settings/AgentRoutingSection";
@@ -43,13 +45,14 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { getLanguage, setLanguage, getAvailableLanguages } from "@/lib/i18n";
 
-type Section = "general" | "ai" | "agent" | "integrations" | "support";
+type Section = "general" | "ai" | "agent" | "integrations" | "support" | "releases";
 
 const SECTIONS: { id: Section; label: string; icon: React.ElementType }[] = [
   { id: "general", label: "General", icon: Settings },
   { id: "ai", label: "AI", icon: Cpu },
   { id: "agent", label: "Agent", icon: Sparkles },
   { id: "integrations", label: "Integrations", icon: Plug },
+  { id: "releases", label: "Claw releases", icon: Tags },
   { id: "support", label: "Support", icon: LifeBuoy },
 ];
 
@@ -213,9 +216,9 @@ export default function SettingsPage() {
         </Button>
         <h1 className="text-sm font-semibold">Settings</h1>
         <div className="flex-1" />
-        <Button size="sm" onClick={handleSave} disabled={saving}>
+        {activeSection !== "releases" && <Button size="sm" onClick={handleSave} disabled={saving}>
           {saving ? "Saving..." : "Save"}
-        </Button>
+        </Button>}
       </header>
 
       {/* Body: sidebar + content */}
@@ -1224,6 +1227,7 @@ export default function SettingsPage() {
             </div>
           )}
 
+          {activeSection === "releases" && <ReleaseSettings />}
           {activeSection === "support" && (
             <div className="space-y-6">
               <div>
