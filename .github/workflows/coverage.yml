@@ -6,6 +6,7 @@ on:
   pull_request:
     types: [opened, ready_for_review, reopened, synchronize]
     branches: [main, develop]
+  merge_group:
   workflow_dispatch:
 
 permissions: read-all

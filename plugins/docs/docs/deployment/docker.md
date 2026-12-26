@@ -162,7 +162,7 @@ services:
 There is **no** standalone `trex` service in the base file — that exists only in
 `docker-compose.dev.yml`. `PGRST_JWT_SECRET` is not a literal; it is sourced from
 `./secrets/derived.env`. See the real
-[`docker-compose.yml`](https://github.com/OHDSI/trex/blob/develop/docker-compose.yml)
+[`docker-compose.yml`](https://github.com/OHDSI/trex/blob/HEAD/docker-compose.yml)
 for the full definition.
 
 ## Development Stack
@@ -254,5 +254,5 @@ Build args pin the upstream pieces: `TREXSQL_VERSION` (`v2.0.0-trex.7`),
 | pgwire (analytical engine) | `postgresql://trex:<password>@localhost:5433/main` (after [adding a password](#pgwire-needs-a-password)) |
 | HTTPS (self-signed) | https://localhost:8000/plugins/trex/web/ |
 
-For cloud-managed deployments, see [`deploy/`](https://github.com/OHDSI/trex/tree/develop/deploy)
+For cloud-managed deployments, see [`deploy/`](https://github.com/OHDSI/trex/tree/HEAD/deploy)
 which uses Pulumi to provision Trex on AWS ECS Fargate or Azure Container Apps.
