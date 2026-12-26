@@ -882,7 +882,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "h2 0.3.27",
- "h2 0.4.13",
+ "h2 0.4.21",
  "http 0.2.12",
  "http 1.4.0",
  "http-body 0.4.6",
@@ -2770,7 +2770,7 @@ dependencies = [
  "deno_permissions",
  "deno_tls",
  "error_reporter",
- "h2 0.4.13",
+ "h2 0.4.21",
  "hickory-resolver",
  "http 1.4.0",
  "http-body-util",
@@ -3609,7 +3609,7 @@ dependencies = [
  "deno_permissions",
  "deno_tls",
  "fastwebsockets",
- "h2 0.4.13",
+ "h2 0.4.21",
  "http 1.4.0",
  "http-body-util",
  "hyper 1.9.0",
@@ -5087,9 +5087,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.13"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f44da3a8150a6703ed5d34e164b875fd14c2cdab9af1252a9a1020bde2bdc54"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -5501,7 +5501,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
- "h2 0.4.13",
+ "h2 0.4.21",
  "http 1.4.0",
  "http-body 1.0.1",
  "httparse",
@@ -8285,7 +8285,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "h2 0.4.13",
+ "h2 0.4.21",
  "http 1.4.0",
  "http-body 1.0.1",
  "http-body-util",
