@@ -1,20 +1,18 @@
 name: Build TrexSQL JAR
 
 on:
-  push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
+  workflow_call:
     inputs:
       version:
-        description: 'Version to release (e.g., 0.1.6)'
-        required: false
         type: string
+        required: true
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
+  JAR_VERSION: ${{ inputs.version || '0.0.0-SNAPSHOT' }}
   TREXSQL_VERSION: v2.0.0-trex.7
 
 jobs:
@@ -56,70 +54,42 @@ jobs:
           sudo chmod +x /usr/local/bin/lein
           lein version
 
-      - name: Determine version
-        id: version
-        run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-          else
-            echo "version=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Set up Node.js for extension download
-        uses: actions/setup-node@v4
+      - name: Embed the Circe extension from the same build
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@v4
         with:
-          node-version: '18.x'
-          registry-url: 'https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/trex/npm/registry/'
-          scope: '@trex'
+          name: ext-atlas-amd64
+          path: plugins/bao/java/resources/extensions
 
-      - name: Download and embed circe extension
-        run: |
-          mkdir -p resources/extensions
-          cd resources/extensions
-          npm pack @trex/circe 2>/dev/null || echo "Warning: Could not download @trex/circe"
-          if ls trex-circe-*.tgz 1>/dev/null 2>&1; then
-            tar -xzf trex-circe-*.tgz
-            if [ -f package/circe.trex ]; then
-              cp package/circe.trex .
-              echo "Embedded circe.trex ($(du -h circe.trex | cut -f1))"
-            fi
-            rm -rf package trex-circe-*.tgz
-          fi
-          ls -la
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_PROJECT_TOKEN }}
+      - name: Verify embedded extension
+        if: github.event_name == 'push'
+        run: test -s resources/extensions/circe.trex
 
       # Leiningen stamps project.clj's version into MANIFEST.MF, so without
       # this the released jar reports whatever the checked-in version happens
       # to be rather than the tag it was built from.
       - name: Stamp release version into project.clj
-        run: lein change version set '"${{ steps.version.outputs.version }}"'
+        run: lein change version set '"${{ env.JAR_VERSION }}"'
 
       - name: Build uberjar
         run: lein uberjar
 
+      # The focused Java tests in the plugin matrix are required. Keep the
+      # broader suite informational as in the standalone JAR workflow.
       - name: Run tests
         run: lein test
+        env:
+          LD_LIBRARY_PATH: /tmp/trexsql
         continue-on-error: true
 
       - name: Rename JAR with version
         run: |
           STANDALONE_JAR=$(ls target/trexsql-*-standalone.jar | head -1)
-          cp "$STANDALONE_JAR" target/trexsql-${{ steps.version.outputs.version }}.jar
+          cp "$STANDALONE_JAR" target/trexsql-${{ env.JAR_VERSION }}.jar
 
       - name: Upload JAR artifact
         uses: actions/upload-artifact@v4
         with:
-          name: trexsql
-          path: plugins/bao/java/target/trexsql-${{ steps.version.outputs.version }}.jar
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v1
-        with:
-          files: plugins/bao/java/target/trexsql-${{ steps.version.outputs.version }}.jar
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: release-jar
+          path: plugins/bao/java/target/trexsql-${{ env.JAR_VERSION }}.jar
+          if-no-files-found: error

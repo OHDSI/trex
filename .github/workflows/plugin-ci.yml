@@ -1,4 +1,4 @@
-name: d2e build plugin
+name: Trex CI and release
 
 on:
   workflow_dispatch:
@@ -10,26 +10,9 @@ on:
         options:
           - OHDSI/trex
       GIT_BRANCH_NAME:
-        default: develop
-        description: Enter BranchName / ReleaseTagName
-        required: true
+        description: Optional checkout override for a build-only run
+        required: false
         type: string
-      tag:
-        description: Enter tag for release
-        required: true
-        type: string
-      release:
-        description: Enter name for github release
-        required: true
-        type: string
-      prerelease:
-        type: boolean
-        default: true
-        required: true
-      overwrite:
-        type: boolean
-        default: true
-        required: true
       artifacttype:
         type: choice
         required: true
@@ -56,8 +39,8 @@ on:
 permissions: read-all
 
 concurrency:
-  group: plugin-ci-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: plugin-ci-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 # GitHub Actions cache budget (hard 10 GB per repository, LRU-evicted).
 # Measured entry sizes: runtime amd64 5.62 GB, runtime arm64 5.59 GB, every
@@ -71,13 +54,28 @@ concurrency:
 # the room from one of these two, not from thin air.
 
 env:
-  GIT_BRANCH_NAME: ${{ github.event.inputs.GIT_BRANCH_NAME || github.head_ref || github.ref_name }} # workflow_dispatch || pull_request || push
+  GIT_BRANCH_NAME: ${{ github.event.inputs.GIT_BRANCH_NAME || github.event.pull_request.head.sha || github.sha }} # workflow_dispatch || pull_request || push
   GIT_REPO_FULL_NAME: ${{ github.event.inputs.GIT_REPO_FULL_NAME || github.event.pull_request.head.repo.full_name || github.event.repository.full_name }} # workflow_dispatch || pull_request || push
   NPM_ARTIFACT_TYPE: ${{ github.event.inputs.artifacttype || 'OSS-develop'}}
 
 jobs:
 
+  release-config:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      channel: ${{ steps.tag.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts/release
+      - id: tag
+        if: github.repository == 'OHDSI/trex' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        run: python3 scripts/release/publish.py config >> "$GITHUB_OUTPUT"
+
   pick_runner:
+    needs: release-config
     runs-on: ubuntu-latest
     if: (github.ref_name == 'develop' || github.ref_name == 'main' || contains('release/', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) || ( github.event_name == 'pull_request' && !github.event.pull_request.draft ) # Should run if branch is develop/main/release/workflow_dispatch/tag and doesnt have a PR
     outputs:
@@ -535,7 +533,7 @@ jobs:
           done
 
   build:
-    needs: [pick_runner]
+    needs: [pick_runner, release-config]
     # PR builds run only for same-repo PRs. Fork PRs are excluded — they'd otherwise check out
     # untrusted code (via the `repository:` input below), which runs prepack/prepublish lifecycle
     # scripts during `npm pack` and compiles attacker-controlled Rust/TS during the build.
@@ -543,6 +541,8 @@ jobs:
       (github.ref_name == 'develop' || github.ref_name == 'main' || contains('release', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
       || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
 
+    outputs:
+      count: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
@@ -661,12 +661,9 @@ jobs:
       - name: Update version
         run: |
           cd ${{ matrix.PKGPATH }}
-          if [[ $GITHUB_EVENT_NAME == 'workflow_dispatch' ]]; then
-            RELEASE_VERSION=${{ github.event.inputs.tag }}
-            jq --arg v $RELEASE_VERSION '.version=$v' package.json > tmppkg; mv tmppkg package.json
-          elif [[ $GITHUB_REF == refs/tags/v* ]]; then
-            RELEASE_VERSION="${GITHUB_REF#refs/tags/v}"
-            jq --arg v "$RELEASE_VERSION" '.version=$v' package.json > tmppkg; mv tmppkg package.json
+          if [[ -n "${{ needs.release-config.outputs.version }}" ]]; then
+            jq --arg v "${{ needs.release-config.outputs.version }}" '.version = $v' package.json > tmppkg
+            mv tmppkg package.json
           else
             jq --arg v "-$(date +%s)-$GITHUB_SHA" '.version+=$v' package.json > tmppkg; mv tmppkg package.json
           fi
@@ -801,6 +798,18 @@ jobs:
           node-version: ${{ matrix.NODE_VERSION || '20.x' }}
           registry-url: "https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/ms/npm/registry/"
           scope: "@data2evidence"
+      # Install first. The sibling packages in this release are not in the registry yet.
+      - name: Pin launcher dependencies for distribution
+        if: needs.release-config.outputs.version != '' && matrix.PKGPATH == './plugins/bao'
+        working-directory: plugins/bao
+        env:
+          VERSION: ${{ needs.release-config.outputs.version }}
+        run: |
+          jq --arg v "$VERSION" '.dependencies |= with_entries(
+            if (.key | startswith("@trex/")) then .value = $v else . end
+          )' package.json > tmppkg
+          mv tmppkg package.json
+          (cd java && lein change version set "\"$VERSION\"")
       - name: Pack
         env:
           CI: true
@@ -848,30 +857,14 @@ jobs:
       # Rust unit tests run in coverage.yml (rust-unit-coverage matrix); sqllogic
       # tests run in integration-tests.yml. Running them here would force a debug
       # rebuild inside this release-flavor job for no added signal.
-      - name: Publish
-        # Publish only from the canonical OHDSI/trex repository on develop or main.
-        # Forks and feature branches build + verify but do not push to the registry.
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
-        env:
-          CI: true
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_PROJECT_TOKEN }}
-        run: |
-          cd ${{ matrix.PKGPATH }}
-          TARBALL=$(ls -t *.tgz | head -1)
-          # Builds that are not a tag or a workflow_dispatch release stamp a
-          # prerelease version (see "Update version"). npm 10 published those to
-          # `latest` by default, but npm >= 11.6 refuses a prerelease without an
-          # explicit dist-tag, so the studio leg — the only one pinned to 11.6 —
-          # failed on develop while every other plugin succeeded. Pass the tag
-          # explicitly so the result no longer depends on the npm in PATH.
-          VERSION=$(node -p "require('./package.json').version")
-          case "$VERSION" in
-            *-*) TAG_ARGS=(--tag latest) ;;
-            *)   TAG_ARGS=() ;;
-          esac
-          # Publish the already-built tarball — prepack already ran during npm pack.
-          # Use --ignore-scripts to avoid re-running prepack (and re-building) here.
-          npm publish "$TARBALL" --ignore-scripts "${TAG_ARGS[@]}"
+      - name: Stage the packed plugin
+        if: needs.release-config.outputs.version != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ strategy.job-index }}
+          path: ${{ matrix.PKGPATH }}/*.tgz
+          if-no-files-found: error
+          compression-level: 0
       - name: Extract extension name
         id: extname
         run: echo "name=$(basename ${{ matrix.PKGPATH }})" >> "$GITHUB_OUTPUT"
@@ -880,7 +873,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Plugins with EXCLUDE_FROM_IMAGE: true upload as dx-* so the
-          # build-docker / create-release jobs' `ext-*-amd64` download pattern
+          # build-docker job's `ext-*-amd64` download pattern
           # skips them (keeps devx-ext out of the default trex image). The
           # previous condition `matrix.BUNDLE_IN_IMAGE == false` matched
           # null (unset) too, which had silently dropped EVERY x64 artifact
@@ -893,6 +886,8 @@ jobs:
     needs: [pick_runner]
     if: github.ref_name == 'develop' || github.ref_name == 'main' || contains('release', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
 
+    outputs:
+      count: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
@@ -1075,7 +1070,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Mirror the amd64 job: EXCLUDE_FROM_IMAGE plugins upload as dx-* so
-          # the create-release / build-docker `ext-*-arm64` pattern skips them.
+          # the build-docker `ext-*-arm64` pattern skips them.
           name: ${{ matrix.EXCLUDE_FROM_IMAGE && format('dx-{0}-arm64', steps.extname.outputs.name) || format('ext-{0}-arm64', steps.extname.outputs.name) }}
           path: ${{ matrix.PKGPATH }}/*.trex
           retention-days: 7
@@ -1265,107 +1260,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  create-release:
-    # build-webapi-native is a need for ordering (so its .so artifact exists), but
-    # the release is best-effort on it: a flaky heavy GraalVM build must not block
-    # publishing the other ~20 plugins. always() + explicit build/build-arm success
-    # gates preserve the original "release only if the plugin builds passed" rule.
-    needs: [build, build-arm, build-webapi-native]
-    # Releases only from canonical repo: workflow_dispatch on develop/main, or any pushed v* tag.
-    if: |
-      always()
-      && needs.build.result == 'success'
-      && needs.build-arm.result == 'success'
-      && github.repository == 'OHDSI/trex'
-      && (
-        (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' && (github.ref_name == 'develop' || github.ref_name == 'main'))
-        || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-      )
-    runs-on: ubuntu-latest
+  release-cli:
+    needs: release-config
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/cli-release.yml
     permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout_3
-        continue-on-error: true
-        with:
-          ref: ${{ env.GIT_BRANCH_NAME }}
-          # The dispatch ref is attacker-choosable, so this checkout must not leave
-          # the job's credential on disk for the code it just fetched.
-          persist-credentials: false
-          repository: ${{ env.GIT_REPO_FULL_NAME }}
-      - if: steps.checkout_3.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.GIT_BRANCH_NAME }}
-          # The dispatch ref is attacker-choosable, so this checkout must not leave
-          # the job's credential on disk for the code it just fetched.
-          persist-credentials: false
-          repository: ${{ env.GIT_REPO_FULL_NAME }}
-      - name: Download amd64 extension artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ext-*-amd64
-          path: release-assets/amd64/
-          merge-multiple: true
-      - name: Download arm64 extension artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ext-*-arm64
-          path: release-assets/arm64/
-          merge-multiple: true
-        continue-on-error: true
-      - name: Download webapi native lib artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: webapi-native-*
-          path: release-assets/native/
-          merge-multiple: true
-        continue-on-error: true
-      - name: Prepare release assets
-        run: |
-          mkdir -p release-assets/final
-          for f in release-assets/amd64/*.trex; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "${f%.trex}")-linux-amd64.trex"
-          done
-          for f in release-assets/arm64/*.trex; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "${f%.trex}")-linux-arm64.trex"
-          done
-          # libwebapi-native-<arch>.so — companion lib the webapi.trex shim dlopens.
-          for f in release-assets/native/libwebapi-native-*.so; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "$f")"
-          done
-          ls -la release-assets/final/
-      - name: Resolve release metadata
-        id: relmeta
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-            echo "name=${{ github.event.inputs.release }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=${{ github.event.inputs.prerelease }}" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "name=$TAG" >> "$GITHUB_OUTPUT"
-            # Tags containing a hyphen (e.g. v1.0.0-beta.1) are treated as prereleases.
-            if [[ "$TAG" == *-* ]]; then
-              echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.relmeta.outputs.tag }}
-          name: ${{ steps.relmeta.outputs.name }}
-          prerelease: ${{ steps.relmeta.outputs.prerelease }}
-          files: |
-            release-assets/final/*.trex
-            release-assets/final/*.so
-          fail_on_unmatched_files: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      contents: read
+
+  release-jar:
+    needs: [release-config, build]
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/trexsql-jar.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ needs.release-config.outputs.version }}
+
+  release-docs:
+    needs: release-config
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/docs.yml
+    permissions:
+      contents: read
 
   # Decide the docker build matrix. Multi-arch (amd64 + arm64) only when build-arm
   # ran (develop/main/release/dispatch/tags) — an arm64 image needs the arm64
@@ -1376,20 +1292,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
-      multiarch: ${{ steps.set.outputs.multiarch }}
     steps:
       - id: set
         run: |
           if [ "${{ needs.build-arm.result }}" = "success" ]; then
             echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
-            echo "multiarch=true" >> "$GITHUB_OUTPUT"
           else
             echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
-            echo "multiarch=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-docker:
-    needs: [build, build-arm, build-webapi-native, docker-matrix]
+    needs: [release-config, build, build-arm, build-webapi-native, docker-matrix]
     if: always() && needs.build.result == 'success' && (needs.build-arm.result == 'success' || needs.build-arm.result == 'skipped')
     strategy:
       fail-fast: false
@@ -1592,10 +1505,10 @@ jobs:
       # GHCR rejects uppercase repo names. github.repository_owner preserves the
       # org's actual casing (OHDSI), so lowercase it once via shell into $IMAGE_NS.
       - name: Compute lowercase image namespace
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         run: echo "IMAGE_NS=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
 
-      # Each arch pushes an -<arch>-suffixed tag; merge-docker assembles these
+      # Each arch pushes an -<arch>-suffixed tag; create-release assembles these
       # into the multi-arch manifests (:latest, :sha-<sha>, :dev, :prod, ...).
       # Two published images off the same Dockerfile: the full (default) target,
       # with devx gated off by default, and the lean prod target. They differ by
@@ -1603,7 +1516,7 @@ jobs:
       # bun/uv/prefect and the devx payload — which a deployed stack never runs.
       # Consumers that want it (docker-compose-local.yml) take the full tag.
       - name: Build and push image (per-arch)
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -1612,13 +1525,13 @@ jobs:
           push: true
           build-args: |
             DEVX_EXT_VERSION=${{ github.sha }}
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:stage-${{ github.run_id }}-${{ matrix.arch }}
           # Identical to the "full" build above, so this resolves entirely from
           # the builder's cache instead of recompiling the image a second time.
           cache-from: ${{ steps.dcache.outputs.from }}
 
       - name: Build and push prod image (per-arch)
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -1626,7 +1539,7 @@ jobs:
           target: prod
           platforms: linux/${{ matrix.arch }}
           push: true
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:prod-sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:prod-stage-${{ github.run_id }}-${{ matrix.arch }}
           # Same target and inputs as the "prod image for testing" build above,
           # so this is a cache resolve, not a second compile. No
           # DEVX_EXT_VERSION: the devx payload is a full-only stage.
@@ -1640,7 +1553,7 @@ jobs:
         # retried before it takes the whole image publish down.
         id: studio_push
         continue-on-error: true
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: plugins/studio/supabase-studio
@@ -1652,7 +1565,7 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
       - name: Build and push studio sidecar image (per-arch, retry)
         id: studio_push_retry
@@ -1669,7 +1582,7 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
       - name: Build and push studio sidecar image (per-arch, last retry)
         if: steps.studio_push_retry.outcome == 'failure'
@@ -1684,55 +1597,57 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
-  # Assemble the per-arch images pushed by build-docker into multi-arch manifests
-  # under the final tags. Runs only when images were actually pushed.
-  merge-docker:
-    needs: [build, build-arm, docker-matrix, build-docker]
-    if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main') && needs.build-docker.result == 'success'
-    runs-on: ubuntu-latest
+  create-release:
+    needs: [release-config, runtime-lockfile-guard, aithon, core-server-tests,
+            core-server-auth-tests, build, build-arm, build-webapi-native,
+            build-docker, release-cli, release-jar, release-docs, e2e-d2e]
+    if: needs.release-config.outputs.version != ''
+    runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
-      - name: Compute lowercase image namespace
-        run: echo "IMAGE_NS=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-      - name: Login to GHCR
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{ext-*,dx-*,webapi-native-*,release-*,npm-*}'
+          path: staging
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/trex/npm/registry/
+          scope: '@trex'
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create multi-arch manifests
+      - name: Publish packages, multi-platform images and GitHub release
         env:
-          MULTIARCH: ${{ needs.docker-matrix.outputs.multiarch }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          NS="ghcr.io/${IMAGE_NS}"
-          if [ "$MULTIARCH" = "true" ]; then ARCHES="amd64 arm64"; else ARCHES="amd64"; fi
-          echo "Merging arches: $ARCHES"
-          srcs() { local ref=$1 a; for a in $ARCHES; do printf ' %s-%s' "$ref" "$a"; done; }
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:latest" -t "${NS}/trexsql:sha-${SHA}" \
-            $(srcs "${NS}/trexsql:sha-${SHA}")
-          # :dev tags are aliases of the same full image (kept for consumers
-          # of the old dev-image tags).
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:dev" -t "${NS}/trexsql:dev-sha-${SHA}" \
-            $(srcs "${NS}/trexsql:sha-${SHA}")
-          # The lean prod target, under its own tags. Deployed stacks pin
-          # :prod-sha-<sha>; :prod is the moving alias.
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:prod" -t "${NS}/trexsql:prod-sha-${SHA}" \
-            $(srcs "${NS}/trexsql:prod-sha-${SHA}")
-          docker buildx imagetools create \
-            -t "${NS}/trex-studio:latest" -t "${NS}/trex-studio:sha-${SHA}" \
-            $(srcs "${NS}/trex-studio:sha-${SHA}")
-          echo "=== resulting manifests ==="
-          docker buildx imagetools inspect "${NS}/trexsql:sha-${SHA}" | grep -A2 -i platform || true
-          docker buildx imagetools inspect "${NS}/trexsql:prod-sha-${SHA}" | grep -A2 -i platform || true
+          PACKAGE_COUNT: ${{ needs.build.outputs.count }}
+          EXTENSION_COUNT: ${{ needs.build-arm.outputs.count }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PROJECT_TOKEN }}
+        run: python3 scripts/release/publish.py publish
+
+  deploy-docs:
+    needs: [release-config, create-release]
+    if: needs.release-config.outputs.channel == 'latest'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
 
   e2e-d2e:
     name: "E2E (D2E)"
@@ -2405,14 +2320,18 @@ jobs:
         run: docker system prune -af
 
   success:
-    needs: [build, build-arm, build-docker, merge-docker, create-release, e2e-d2e, aithon]
+    needs: [build, build-arm, build-docker, release-config, release-cli, release-jar, release-docs,
+            deploy-docs, create-release, e2e-d2e, aithon]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check
         run: |
-          if [[ "${{ needs.build.result }}" == "failure" || "${{ needs.build-arm.result }}" == "failure" || "${{ needs.build-docker.result }}" == "failure" || "${{ needs.merge-docker.result }}" == "failure" || "${{ needs.create-release.result }}" == "failure" || "${{ needs.e2e-d2e.result }}" == "failure" || "${{ needs.aithon.result }}" == "failure" ]]; then
+          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == true ]]; then
             echo "::error::One or more jobs failed"
             exit 1
           fi
-          echo "All required jobs passed (or were skipped)"
+          if [[ -n "${{ needs.release-config.outputs.version }}" && "${{ needs.create-release.result }}" != success ]]; then
+            echo "::error::Release did not complete"
+            exit 1
+          fi

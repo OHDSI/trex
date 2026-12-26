@@ -1,17 +1,14 @@
 name: docs
 
-# Builds the Docusaurus site in plugins/docs. Pull requests only build it, so
-# a broken link fails the check; pushes to develop also publish it to GitHub
-# Pages at https://ohdsi.github.io/trex/.
-
 on:
+  workflow_call:
   push:
-    branches: [develop]
+    branches: [main, develop]
     paths:
       - "plugins/docs/**"
       - ".github/workflows/docs.yml"
   pull_request:
-    branches: [develop]
+    branches: [main, develop]
     paths:
       - "plugins/docs/**"
       - ".github/workflows/docs.yml"
@@ -22,7 +19,6 @@ permissions:
 
 concurrency:
   group: docs-${{ github.ref }}
-  # Superseded PR builds are cancelled; develop runs finish so a deploy is never cut off.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -46,26 +42,7 @@ jobs:
         env:
           DOCS_URL: https://ohdsi.github.io
           DOCS_BASE_URL: /trex/
-      - if: github.event_name != 'pull_request'
+      - if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: actions/upload-pages-artifact@v3
         with:
           path: plugins/docs/build
-
-  deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    # One deployment at a time; a newer push waits rather than cancelling a
-    # deployment that is already publishing.
-    concurrency:
-      group: docs-pages
-      cancel-in-progress: false
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4

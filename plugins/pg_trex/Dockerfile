@@ -74,7 +74,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
 WORKDIR /usr/src
 COPY package.json package-lock.json .npmrc deno.json ./
 # Plugin sources for `file:` deps (@trex/pg-meta, @trex/studio) until those
-# packages are published from develop. --ignore-scripts skips their prepack
+# packages are published from a release tag. --ignore-scripts skips their prepack
 # (full Next.js / postgres-meta builds) — this stage only harvests *.trex
 # files from node_modules/@trex/*, so prepack output isn't needed here.
 COPY plugins/pg-meta/ /usr/src/plugins/pg-meta/

@@ -1,15 +1,11 @@
 name: Release CLI
 
 on:
-  push:
-    tags: ['v*']
-  # Allow dry-runs without cutting a tag. goreleaser only uploads release
-  # assets on tag pushes (release is skipped otherwise), so manual runs just
-  # exercise checkout + build.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   goreleaser:
@@ -37,6 +33,15 @@ jobs:
         with:
           distribution: goreleaser
           version: '~> v2'
-          args: release --clean --config .github/cli.goreleaser.yml
+          args: release --clean --skip=publish --config .github/cli.goreleaser.yml ${{ github.event_name == 'workflow_dispatch' && '--snapshot' || '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cli
+          path: |
+            dist/cli_*.tar.gz
+            dist/*checksums.txt
+          if-no-files-found: error
+          compression-level: 0
