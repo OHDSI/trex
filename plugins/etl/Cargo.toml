@@ -45,3 +45,15 @@ trex-pool-client = { path = "../pool-client" }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
 uuid = { version = "1", features = ["v4"] }
+
+# supabase/etl at the pinned rev pulls rust-postgres from MaterializeInc's fork at
+# c4b473b (postgres-protocol 0.6.7 / tokio-postgres 0.7.11), which lacks the fixes
+# for GHSA-5x78-73v4-xg6w (SCRAM iteration DoS), GHSA-rgqc-3x5p-6gwg (hstore panic)
+# and GHSA-3gjw-f78c-vvpw (DataRow panic). Redirect it to supabase's fork — the one
+# upstream etl now uses — which descends from c4b473b and carries postgres-protocol
+# 0.6.12 / tokio-postgres 0.7.18. Drop this once the etl rev is bumped past the switch.
+[patch."https://github.com/MaterializeInc/rust-postgres"]
+postgres-protocol = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+postgres-replication = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+postgres-types = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+tokio-postgres = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }

@@ -8,28 +8,28 @@
     "@ai-sdk/google": "^3",
     "@ai-sdk/google-vertex": "^4.0.220",
     "@ai-sdk/openai": "^3",
-    "@better-auth/oauth-provider": "1.7.5",
-    "@better-auth/sso": "1.7.5",
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@better-auth/oauth-provider": "1.7.32",
+    "@better-auth/sso": "1.7.32",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "ai": "^6",
     "apache-arrow": "^21.1.0",
-    "better-auth": "1.7.5",
+    "better-auth": "1.7.32",
     "cors": "^2.8.5",
     "edn-data": "^1",
-    "express": "^4.21.2",
+    "express": "^4.22.3",
     "express-rate-limit": "^7.5.0",
     "graphile-utils": "^5.0.0-rc.6",
     "pg": "^8.13.0",
     "pg-logical-replication": "^2.0.7",
     "postgraphile": "^5.0.0-rc.4",
     "postgraphile-plugin-connection-filter": "^3.0.0-rc.1",
-    "ws": "^8.18.0",
-    "zod": "^3.25.0"
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
   },
   "overrides": {
-    "hono": "^4.12.18",
-    "fast-uri": "^3.1.5",
-    "ip-address": "^10.1.1",
+    "hono": "^4.13.26",
+    "fast-uri": "^3.1.9",
+    "ip-address": "^10.7.4",
     "better-call": {
       "zod": "$zod"
     }
