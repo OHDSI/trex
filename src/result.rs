@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 
 use arrow_array::{
+    Date64Array, Float16Array, Time32SecondArray, Time32MillisecondArray, Time64NanosecondArray,
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
     Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray,
     RecordBatch, StringArray, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
@@ -66,30 +67,39 @@ impl TrexResult {
             .iter()
             .map(|f| CString::new(f.name().as_str()).unwrap_or_else(|_| CString::new("?").unwrap()))
             .collect();
-        let ncols = column_names.len();
         let column_types: Vec<i32> = schema
             .fields()
             .iter()
             .map(|f| column_type_code(f.data_type()))
             .collect();
 
-        let mut rows = Vec::new();
-        for batch in batches {
-            for r in 0..batch.num_rows() {
-                let mut values = Vec::with_capacity(ncols);
-                for c in 0..ncols {
-                    values.push(arrow_value(batch.column(c).as_ref(), r));
-                }
-                rows.push(values);
-            }
-        }
-
-        Ok(TrexResult {
+        let mut result = Self {
             column_names,
             column_types,
-            rows,
+            rows: Vec::new(),
             current_row: -1,
-        })
+        };
+        for batch in batches {
+            result.append_batch(batch)?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn append_batch(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        if batch.num_columns() != self.column_names.len() {
+            return Err("Arrow batch width does not match result schema".into());
+        }
+        self.rows.reserve(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            self.rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|col| arrow_value(col.as_ref(), row))
+                    .collect(),
+            );
+        }
+        Ok(())
     }
 
     pub fn column_count(&self) -> i32 {
@@ -258,6 +268,22 @@ fn arrow_value(array: &dyn Array, row: usize) -> Value {
     }
     let any = array.as_any();
     let v = match array.data_type() {
+        DataType::Float16 => any
+            .downcast_ref::<Float16Array>()
+            .map(|a| Value::Float(a.value(row).to_f32())),
+        DataType::Date64 => any
+            .downcast_ref::<Date64Array>()
+            .and_then(|a| i32::try_from(a.value(row).div_euclid(86_400_000)).ok())
+            .map(Value::Date32),
+        DataType::Time32(ArrowTimeUnit::Second) => any
+            .downcast_ref::<Time32SecondArray>()
+            .map(|a| Value::Time64(TimeUnit::Second, i64::from(a.value(row)))),
+        DataType::Time32(ArrowTimeUnit::Millisecond) => any
+            .downcast_ref::<Time32MillisecondArray>()
+            .map(|a| Value::Time64(TimeUnit::Millisecond, i64::from(a.value(row)))),
+        DataType::Time64(ArrowTimeUnit::Nanosecond) => any
+            .downcast_ref::<Time64NanosecondArray>()
+            .map(|a| Value::Time64(TimeUnit::Nanosecond, a.value(row))),
         DataType::Boolean => any.downcast_ref::<BooleanArray>().map(|a| Value::Boolean(a.value(row))),
         DataType::Int8 => any.downcast_ref::<Int8Array>().map(|a| Value::TinyInt(a.value(row))),
         DataType::Int16 => any.downcast_ref::<Int16Array>().map(|a| Value::SmallInt(a.value(row))),
@@ -356,6 +382,26 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let r = TrexResult::from_query(&conn, "SELECT 1::BIGINT AS l WHERE false").unwrap();
         assert_eq!(r.column_type(0), TYPE_BIGINT);
+    }
+
+    #[test]
+    fn temporal_arrow_values_use_native_units() {
+        assert_eq!(
+            value_to_long(&arrow_value(&Date64Array::from(vec![-86_400_000]), 0)),
+            -1
+        );
+        assert_eq!(
+            value_to_long(&arrow_value(&Time32SecondArray::from(vec![2]), 0)),
+            2_000_000
+        );
+        assert_eq!(
+            value_to_long(&arrow_value(&Time32MillisecondArray::from(vec![3]), 0)),
+            3_000
+        );
+        assert_eq!(
+            value_to_long(&arrow_value(&Time64NanosecondArray::from(vec![4_000]), 0)),
+            4
+        );
     }
 
     #[test]

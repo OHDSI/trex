@@ -51,6 +51,49 @@ impl DuckDbDestination {
         self.execute_sql(&Self::build_ensure_schema_sql(schema_name))
     }
 
+    fn column_type(col: &ColumnSchema) -> String {
+        // PostgreSQL numeric typmod packs precision and signed 11-bit scale
+        // after a four-byte varlena header. Keep out-of-range values as text.
+        if col.typ == etl_lib::types::Type::NUMERIC && col.modifier >= 4 {
+            let modifier = col.modifier - 4;
+            let precision = modifier >> 16;
+            let scale = modifier & 0x7ff;
+            if (1..=38).contains(&precision) && scale <= precision {
+                return format!("DECIMAL({precision},{scale})");
+            }
+        }
+        pg_type_to_duckdb(&col.typ).to_owned()
+    }
+
+    fn destination_error(detail: String) -> etl_lib::error::EtlError {
+        etl_lib::error::EtlError::from((
+            etl_lib::error::ErrorKind::DestinationQueryFailed,
+            "cannot apply replication event",
+            detail,
+        ))
+    }
+
+    fn batch_schema<'a>(
+        &self,
+        batch: &'a mut HashMap<TableId, TableSchema>,
+        id: TableId,
+    ) -> EtlResult<&'a TableSchema> {
+        use std::collections::hash_map::Entry;
+        Ok(match batch.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let cache = self
+                    .schemas
+                    .lock()
+                    .map_err(|e| Self::destination_error(e.to_string()))?;
+                let schema = cache
+                    .get(&id)
+                    .ok_or_else(|| Self::destination_error(format!("missing schema for {id:?}")))?;
+                entry.insert(schema.clone())
+            }
+        })
+    }
+
     fn build_ensure_table_sql(table_schema: &TableSchema) -> String {
         let schema_name = &table_schema.name.schema;
         let table_name = &table_schema.name.name;
@@ -59,7 +102,7 @@ impl DuckDbDestination {
             .column_schemas
             .iter()
             .map(|col| {
-                let duckdb_type = pg_type_to_duckdb(&col.typ);
+                let duckdb_type = Self::column_type(col);
                 format!(
                     "\"{}\" {}",
                     col.name.replace('"', "\"\""),
@@ -92,7 +135,7 @@ impl DuckDbDestination {
             .column_schemas
             .iter()
             .map(|col| {
-                let duckdb_type = pg_type_to_duckdb(&col.typ);
+                let duckdb_type = Self::column_type(col);
                 format!(
                     "ALTER TABLE \"{}\".\"{}\" ADD COLUMN IF NOT EXISTS \"{}\" {}",
                     schema_name.replace('"', "\"\""),
@@ -109,7 +152,7 @@ impl DuckDbDestination {
         table_schema: &TableSchema,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         for sql in Self::build_schema_evolution_sqls(table_schema) {
-            let _ = self.execute_sql(&sql);
+            self.execute_sql(&sql)?;
         }
         Ok(())
     }
@@ -143,6 +186,7 @@ impl DuckDbDestination {
         table: &str,
         columns: &[ColumnSchema],
         row: &TableRow,
+        old: Option<&TableRow>,
     ) -> Option<String> {
         let pk_cols: Vec<(usize, &ColumnSchema)> = columns
             .iter()
@@ -150,14 +194,14 @@ impl DuckDbDestination {
             .filter(|(_, c)| c.primary)
             .collect();
 
-        if pk_cols.is_empty() {
+        if pk_cols.is_empty() || row.values.len() != columns.len() {
             return None;
         }
 
         let set_clauses: Vec<String> = columns
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.primary)
+            .filter(|(_, c)| !c.primary || old.is_some() || pk_cols.len() == columns.len())
             .filter_map(|(i, c)| {
                 row.values.get(i).map(|v| {
                     format!(
@@ -176,7 +220,7 @@ impl DuckDbDestination {
         let where_clauses: Vec<String> = pk_cols
             .iter()
             .filter_map(|(i, c)| {
-                row.values.get(*i).map(|v| {
+                old.unwrap_or(row).values.get(*i).map(|v| {
                     format!(
                         "\"{}\" = {}",
                         c.name.replace('"', "\"\""),
@@ -186,6 +230,9 @@ impl DuckDbDestination {
             })
             .collect();
 
+        if where_clauses.len() != pk_cols.len() {
+            return None;
+        }
         Some(format!(
             "UPDATE \"{}\".\"{}\" SET {} WHERE {}",
             schema.replace('"', "\"\""),
@@ -225,6 +272,9 @@ impl DuckDbDestination {
             })
             .collect();
 
+        if where_clauses.len() != pk_cols.len() {
+            return None;
+        }
         Some(format!(
             "DELETE FROM \"{}\".\"{}\" WHERE {}",
             schema.replace('"', "\"\""),
@@ -346,67 +396,56 @@ impl Destination for DuckDbDestination {
             match event {
                 Event::Relation(rel) => {
                     let ts = &rel.table_schema;
-                    if let Err(e) = self.ensure_table(ts) {
-                        eprintln!("etl: ensure_table error: {}", e);
-                    }
-                    if let Err(e) = self.handle_schema_evolution(ts) {
-                        eprintln!("etl: schema_evolution error: {}", e);
-                    }
+                    self.ensure_table(ts)
+                        .and_then(|_| self.handle_schema_evolution(ts))
+                        .map_err(|e| Self::destination_error(e.to_string()))?;
                     current_schemas.insert(ts.id, ts.clone());
-                    if let Ok(mut cache) = self.schemas.lock() {
-                        cache.insert(ts.id, ts.clone());
-                    }
+                    self.schemas
+                        .lock()
+                        .map_err(|e| Self::destination_error(e.to_string()))?
+                        .insert(ts.id, ts.clone());
                 }
                 Event::Insert(ins) => {
-                    if let Some(ts) = current_schemas.get(&ins.table_id) {
-                        let stmt = self.build_insert_sql(
-                            &ts.name.schema,
-                            &ts.name.name,
-                            &ts.column_schemas,
-                            &ins.table_row,
-                        );
-                        sql_batch.push(stmt);
-                        rows_written += 1;
-                    }
+                    let ts = self.batch_schema(&mut current_schemas, ins.table_id)?;
+                    sql_batch.push(self.build_insert_sql(
+                        &ts.name.schema,
+                        &ts.name.name,
+                        &ts.column_schemas,
+                        &ins.table_row,
+                    ));
+                    rows_written += 1;
                 }
                 Event::Update(upd) => {
-                    if let Some(ts) = current_schemas.get(&upd.table_id) {
-                        if let Some(stmt) = self.build_update_sql(
+                    let ts = self.batch_schema(&mut current_schemas, upd.table_id)?;
+                    sql_batch.push(
+                        self.build_update_sql(
                             &ts.name.schema,
                             &ts.name.name,
                             &ts.column_schemas,
                             &upd.table_row,
-                        ) {
-                            sql_batch.push(stmt);
-                            rows_written += 1;
-                        }
-                    }
+                            upd.old_table_row.as_ref().map(|(_, row)| row),
+                        )
+                        .ok_or_else(|| Self::destination_error("missing update identity".into()))?,
+                    );
+                    rows_written += 1;
                 }
                 Event::Delete(del) => {
-                    if let Some(old_row) = &del.old_table_row {
-                        if let Some(ts) = current_schemas.get(&del.table_id) {
-                            if let Some(stmt) = self.build_delete_sql(
-                                &ts.name.schema,
-                                &ts.name.name,
-                                &ts.column_schemas,
-                                &old_row.1,
-                            ) {
-                                sql_batch.push(stmt);
-                                rows_written += 1;
-                            }
-                        }
-                    }
+                    let ts = self.batch_schema(&mut current_schemas, del.table_id)?;
+                    let stmt = del.old_table_row.as_ref().and_then(|(_, row)| {
+                        self.build_delete_sql(&ts.name.schema, &ts.name.name, &ts.column_schemas, row)
+                    });
+                    sql_batch
+                        .push(stmt.ok_or_else(|| Self::destination_error("missing delete identity".into()))?);
+                    rows_written += 1;
                 }
                 Event::Truncate(trunc) => {
                     for rel_id in &trunc.rel_ids {
-                        let tid = TableId::new(*rel_id);
-                        if let Some(ts) = current_schemas.get(&tid) {
-                            sql_batch.push(format!(
-                                "DELETE FROM \"{}\".\"{}\"",
-                                ts.name.schema.replace('"', "\"\""),
-                                ts.name.name.replace('"', "\"\"")
-                            ));
-                        }
+                        let ts = self.batch_schema(&mut current_schemas, TableId::new(*rel_id))?;
+                        sql_batch.push(format!(
+                            "DELETE FROM \"{}\".\"{}\"",
+                            ts.name.schema.replace('"', "\"\""),
+                            ts.name.name.replace('"', "\"\"")
+                        ));
                     }
                 }
                 Event::Begin(_) | Event::Commit(_) | Event::Unsupported => {}
@@ -614,7 +653,7 @@ mod tests {
             values: vec![Cell::I32(7), Cell::String("bob".into()), Cell::Bool(true)],
         };
         let sql = d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None)
             .unwrap();
         assert_eq!(
             sql,
@@ -630,21 +669,52 @@ mod tests {
             values: vec![Cell::I32(1), Cell::I32(2)],
         };
         assert!(d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None)
             .is_none());
     }
 
     #[test]
-    fn build_update_sql_all_columns_primary_returns_none() {
-        // No non-primary columns → no SET clauses → None.
+    fn key_only_update_uses_previous_identity() {
         let d = dest();
         let s = make_schema(vec![("a", Type::INT4, true), ("b", Type::INT4, true)]);
-        let row = TableRow {
+        let old = TableRow {
             values: vec![Cell::I32(1), Cell::I32(2)],
         };
-        assert!(d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
-            .is_none());
+        let new = TableRow {
+            values: vec![Cell::I32(1), Cell::I32(3)],
+        };
+        let sql = d
+            .build_update_sql("public", "t", &s.column_schemas, &new, Some(&old))
+            .unwrap();
+        assert_eq!(
+            sql,
+            r#"UPDATE "public"."t" SET "a" = 1, "b" = 3 WHERE "a" = 1 AND "b" = 2"#
+        );
+    }
+
+    #[test]
+    fn schema_survives_batch_boundary_and_unknown_table_fails() {
+        let d = dest();
+        let s = make_schema(vec![("id", Type::INT4, true)]);
+        let id = s.id;
+        assert!(d.batch_schema(&mut HashMap::new(), id).is_err());
+        d.schemas.lock().unwrap().insert(id, s);
+        assert_eq!(d.batch_schema(&mut HashMap::new(), id).unwrap().id, id);
+    }
+
+    #[test]
+    fn numeric_preserves_representable_scale() {
+        let mut s = make_schema(vec![("n", Type::NUMERIC, false)]);
+        let col = &mut s.column_schemas[0];
+        for (modifier, expected) in [
+            (-1, "VARCHAR"),
+            ((18 << 16) + 6 + 4, "DECIMAL(18,6)"),
+            ((39 << 16) + 4, "VARCHAR"),
+            ((18 << 16) + 2047 + 4, "VARCHAR"),
+        ] {
+            col.modifier = modifier;
+            assert_eq!(DuckDbDestination::column_type(col), expected);
+        }
     }
 
     #[test]
@@ -659,7 +729,7 @@ mod tests {
             values: vec![Cell::I32(1), Cell::I32(2), Cell::String("x".into())],
         };
         let sql = d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None)
             .unwrap();
         assert_eq!(
             sql,

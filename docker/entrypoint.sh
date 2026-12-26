@@ -69,6 +69,21 @@ if [ "$skip_root_key_check" -eq 0 ]; then
         echo "STARTUP: FATAL: TREX_ROOT_KEY is too short (${#TREX_ROOT_KEY} chars; expected ~43-44)." >&2
         exit 1
     fi
+
+    # Managed tasks receive a persistent root from their secret store.
+    # Reuse the compose derivation code without a shared writable volume.
+    if [ "${TREX_DERIVE_ON_START:-}" = "true" ]; then
+        secret_dir=$(mktemp -d)
+        trap 'rm -f "$secret_dir/root.env" "$secret_dir/derived.env"; rmdir "$secret_dir"' EXIT
+        printf 'TREX_ROOT_KEY=%s\n' "$TREX_ROOT_KEY" > "$secret_dir/root.env"
+        TREX_SECRETS_DIR="$secret_dir" /usr/local/bin/trex-init
+        while IFS= read -r setting; do
+            export "$setting"
+        done < "$secret_dir/derived.env"
+        rm -f "$secret_dir/root.env" "$secret_dir/derived.env"
+        rmdir "$secret_dir"
+        trap - EXIT
+    fi
 fi
 
 # ---------------------------------------------------------------------------

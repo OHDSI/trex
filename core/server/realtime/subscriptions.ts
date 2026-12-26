@@ -1,3 +1,4 @@
+import { replicaSlot } from "./replication.ts";
 import type { Pool } from "pg";
 import {
   type Channel,
@@ -85,13 +86,17 @@ export async function _insertSubscriptions(ch: Channel): Promise<void> {
         quoteIdent(binding.table)
       }`;
       await client.query(
-        `INSERT INTO realtime.subscription (subscription_id, entity, filters, claims)
-         VALUES ($1, $2::regclass, $3::realtime.user_defined_filter[], $4)`,
+        replicaSlot
+          ? `INSERT INTO realtime.subscription (subscription_id, entity, filters, claims, trex_slot)
+             VALUES ($1, $2::regclass, $3::realtime.user_defined_filter[], $4, $5)`
+          : `INSERT INTO realtime.subscription (subscription_id, entity, filters, claims)
+             VALUES ($1, $2::regclass, $3::realtime.user_defined_filter[], $4)`,
         [
           uuid,
           entity,
           filterLiteral(binding),
           JSON.stringify(ch.socket.claims),
+          ...(replicaSlot ? [replicaSlot] : []),
         ],
       );
       staged.push({ uuid, binding });
@@ -140,10 +145,14 @@ export async function _deleteSubscriptions(ch: Channel): Promise<void> {
   ch.subscriptionIds = [];
 }
 
-/** Startup janitor: deletes every realtime.subscription row and clears the index. */
+/** Single-instance deployments own the table. Replicas share it. */
 export async function clearAllSubscriptions(): Promise<void> {
   const pool = await getPool();
-  await pool.query("DELETE FROM realtime.subscription");
+  if (replicaSlot) {
+    await pool.query("DELETE FROM realtime.subscription WHERE trex_slot = $1", [replicaSlot]);
+  } else {
+    await pool.query("DELETE FROM realtime.subscription");
+  }
   subscriptionIndex.clear();
   byUuid.clear();
 }

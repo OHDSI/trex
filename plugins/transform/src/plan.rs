@@ -45,16 +45,16 @@ pub(crate) fn compute_plan(
         }
     }
 
+    let checksums = model_checksums(project, &edges);
     let mut directly_changed: HashSet<String> = HashSet::new();
     for model in &project.models {
         if model.materialization == Materialization::Ephemeral {
             continue;
         }
-        let checksum =
-            compute_model_checksum(&model.name, &model.sql, model.yaml_content.as_deref());
+        let checksum = &checksums[&model.name];
         match existing_state.get(&model.name) {
             Some(state) => {
-                if state.checksum != checksum {
+                if &state.checksum != checksum {
                     directly_changed.insert(model.name.clone());
                 }
             }
@@ -126,7 +126,49 @@ pub(crate) fn compute_plan(
     results
 }
 
-fn compute_model_checksum(name: &str, sql: &str, yaml: Option<&str>) -> String {
+// Fingerprint the inlined dependencies in stable order. Preserve historical
+// checksums for models without ephemeral inputs.
+pub(crate) fn model_checksums(
+    project: &crate::project::Project,
+    edges: &HashMap<String, HashSet<String>>,
+) -> HashMap<String, String> {
+    let mut checksums: HashMap<_, _> = project
+        .models
+        .iter()
+        .map(|m| {
+            (
+                m.name.clone(),
+                compute_model_checksum(&m.name, &m.sql, m.yaml_content.as_deref()),
+            )
+        })
+        .collect();
+    let ephemeral: HashMap<_, _> = project
+        .models
+        .iter()
+        .filter(|m| m.materialization == Materialization::Ephemeral)
+        .map(|m| (&m.name, checksums[&m.name].clone()))
+        .collect();
+    for (name, checksum) in &mut checksums {
+        let mut pending: Vec<_> = edges.get(name).into_iter().flatten().collect();
+        let mut inputs = std::collections::BTreeMap::new();
+        while let Some(dep) = pending.pop() {
+            if let Some(value) = ephemeral.get(dep) {
+                if inputs.insert(dep, value).is_none() {
+                    pending.extend(edges.get(dep).into_iter().flatten());
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            let mut hasher = SipHasher13::new();
+            checksum.hash(&mut hasher);
+            inputs.hash(&mut hasher);
+            *checksum = hasher.finish().to_string();
+        }
+    }
+    checksums
+}
+
+pub(crate) fn compute_model_checksum(name: &str, sql: &str, yaml: Option<&str>) -> String {
     let mut hasher = SipHasher13::new();
     name.hash(&mut hasher);
     sql.hash(&mut hasher);
@@ -189,13 +231,13 @@ impl VTab for PlanVTab {
         let project = load_project(&path)?;
         let compiled = compile_project(&project)?;
 
-        let _ = execute_sql(&format!(
+        execute_sql(&format!(
             "CREATE SCHEMA IF NOT EXISTS \"{}\"",
             escape_sql_ident(&schema)
-        ));
-        let _ = ensure_state_table(&schema);
+        ))?;
+        ensure_state_table(&schema)?;
 
-        let existing_state = query_state(&schema).unwrap_or_default();
+        let existing_state = query_state(&schema)?;
 
         let results = compute_plan(&project, &compiled, &existing_state);
 
@@ -418,6 +460,31 @@ mod plan_tests {
         assert_eq!(results[0].action, "create");
         assert_eq!(results[0].materialized, "view");
         assert_eq!(results[0].reason, "new model");
+    }
+
+    #[test]
+    fn nested_ephemeral_edit_only_invalidates_consumers() {
+        let mut project = mk_project(
+            vec![
+                mk_model("a", "SELECT 1"),
+                mk_model("b", "SELECT * FROM a"),
+                mk_model("c", "SELECT * FROM b"),
+                mk_model("d", "SELECT 1"),
+            ],
+            vec![],
+        );
+        for m in &mut project.models[..2] {
+            m.materialization = Materialization::Ephemeral;
+        }
+        let edges = HashMap::from([
+            ("b".into(), HashSet::from(["a".into()])),
+            ("c".into(), HashSet::from(["b".into()])),
+        ]);
+        let before = model_checksums(&project, &edges);
+        project.models[0].sql = "SELECT 2".into();
+        let after = model_checksums(&project, &edges);
+        assert_ne!(before["c"], after["c"]);
+        assert_eq!(before["d"], after["d"]);
     }
 
     #[test]

@@ -308,11 +308,6 @@ fn query_applied_migrations() -> Result<Vec<AppliedMigration>, Box<dyn Error>> {
     Ok(result)
 }
 
-fn insert_migration_record(migration: &MigrationFile) -> Result<(), Box<dyn Error>> {
-    let sql = build_insert_migration_sql(migration);
-    execute_sql(&sql)
-}
-
 /// Build the INSERT SQL for a migration history record.
 fn build_insert_migration_sql(migration: &MigrationFile) -> String {
     let applied_on = Utc::now().to_rfc3339();
@@ -676,18 +671,6 @@ fn setup_schema_context(
             escape_sql_ident(database),
             escape_sql_ident(schema)
         ))?;
-        execute_sql(&format!(
-            "USE \"{}\".\"{}\"",
-            escape_sql_ident(database),
-            escape_sql_ident(schema)
-        ))?;
-    }
-    Ok(())
-}
-
-fn teardown_schema_context(is_postgres: bool) -> Result<(), Box<dyn Error>> {
-    if !is_postgres {
-        execute_sql("USE memory.main")?;
     }
     Ok(())
 }
@@ -697,27 +680,23 @@ fn ensure_history_table_in(
     database: &str,
     is_postgres: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let namespace = if is_postgres {
+        format!("\"{}\"", escape_sql_ident(schema))
+    } else {
+        format!("\"{}\".\"{}\"", escape_sql_ident(database), escape_sql_ident(schema))
+    };
     let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}\".refinery_schema_history(\
+        "CREATE TABLE IF NOT EXISTS {namespace}.refinery_schema_history(\
             version INT4 PRIMARY KEY,\
             name VARCHAR(255),\
             applied_on VARCHAR(255),\
             checksum VARCHAR(255)\
-        );",
-        escape_sql_ident(schema)
+        );"
     );
     if is_postgres {
         postgres_execute_sql(database, &ddl)
     } else {
-        // Table resolves via active USE context
-        execute_sql(
-            "CREATE TABLE IF NOT EXISTS refinery_schema_history(\
-                version INT4 PRIMARY KEY,\
-                name VARCHAR(255),\
-                applied_on VARCHAR(255),\
-                checksum VARCHAR(255)\
-            );",
-        )
+        execute_sql(&ddl)
     }
 }
 
@@ -733,8 +712,7 @@ fn query_applied_migrations_from(
     let rows = query_sql(&format!(
         "SELECT version, name, applied_on, checksum FROM {} ORDER BY version",
         fq_table
-    ))
-    .unwrap_or_default();
+    ))?;
 
     let mut result = Vec::new();
     for row in rows {
@@ -757,42 +735,20 @@ fn query_applied_migrations_from(
     Ok(result)
 }
 
-fn insert_migration_record_in(
-    migration: &MigrationFile,
-    schema: &str,
-    database: &str,
-    is_postgres: bool,
-) -> Result<(), Box<dyn Error>> {
-    let applied_on = Utc::now().to_rfc3339();
-    let checksum_str = migration.checksum.to_string();
-
-    if is_postgres {
-        let sql = format!(
-            "INSERT INTO \"{schema}\".refinery_schema_history (version, name, applied_on, checksum) \
-             VALUES ({}, '{}', '{}', '{}')",
-            migration.version,
-            escape_sql_str(&migration.name),
-            escape_sql_str(&applied_on),
-            escape_sql_str(&checksum_str),
-            schema = escape_sql_ident(schema),
-        );
-        postgres_execute_sql(database, &sql)
-    } else {
-        // Uses active USE context
-        insert_migration_record(migration)
-    }
-}
-
-fn execute_migration_sql(
-    sql: &str,
-    database: &str,
-    is_postgres: bool,
-) -> Result<(), Box<dyn Error>> {
-    if is_postgres {
-        postgres_execute_sql(database, sql)
-    } else {
-        execute_sql(sql)
-    }
+// postgres_execute with prepare=false sends one simple-query message.
+// PostgreSQL runs its statements in one implicit transaction. Claim the
+// unique version first so concurrent runners cannot both apply the SQL.
+fn postgres_migration_sql(migration: &MigrationFile, schema: &str) -> String {
+    format!(
+        "INSERT INTO \"{}\".refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES ({}, '{}', '{}', '{}');\n{}",
+        escape_sql_ident(schema),
+        migration.version,
+        escape_sql_str(&migration.name),
+        Utc::now().to_rfc3339(),
+        migration.checksum,
+        migration.sql,
+    )
 }
 
 fn execute_migrations_in_schema(
@@ -821,7 +777,12 @@ fn execute_migrations_in_schema(
             let migration = &discovered[idx];
 
             let insert_sql = build_insert_migration_sql(migration);
-            execute_statements_in_transaction(&[&migration.sql, &insert_sql])
+            // USE is connection-local. Run it on the same lease as the body
+            // and history update. The pool resets the lease on release.
+            let select_schema = format!(
+                "USE \"{}\".\"{}\"", escape_sql_ident(database), escape_sql_ident(schema)
+            );
+            execute_statements_in_transaction(&[&select_schema, &migration.sql, &select_schema, &insert_sql])
                 .map_err(|e| -> Box<dyn Error> {
                     format!(
                         "Migration V{}__{} failed: {}",
@@ -837,35 +798,32 @@ fn execute_migrations_in_schema(
             });
         }
     } else {
-        // Postgres handles transactions internally via postgres_execute
         for &idx in pending_indices {
             let migration = &discovered[idx];
-            match execute_migration_sql(&migration.sql, database, is_postgres) {
-                Ok(_) => match insert_migration_record_in(migration, schema, database, is_postgres)
-                {
-                    Ok(_) => {
-                        results.push(MigrationResult {
-                            version: migration.version,
-                            name: migration.name.clone(),
-                            status: "applied".to_string(),
-                        });
-                    }
-                    Err(e) => {
+            let status = match postgres_execute_sql(database, &postgres_migration_sql(migration, schema)) {
+                Ok(()) => "applied",
+                Err(e) => {
+                    // Another replica may have committed this exact version
+                    // while we waited for the unique history row.
+                    let history = query_applied_migrations_from(schema, database)?;
+                    if !history
+                        .iter()
+                        .any(|row| row.version == migration.version && row.checksum == migration.checksum)
+                    {
                         return Err(format!(
-                            "Migration V{}__{} failed to record: {}",
-                            migration.version, migration.name, e
+                            "Migration V{}__{} failed: {e}",
+                            migration.version, migration.name
                         )
                         .into());
                     }
-                },
-                Err(e) => {
-                    return Err(format!(
-                        "Migration V{}__{} failed: {}",
-                        migration.version, migration.name, e
-                    )
-                    .into());
+                    "skipped"
                 }
-            }
+            };
+            results.push(MigrationResult {
+                version: migration.version,
+                name: migration.name.clone(),
+                status: status.to_string(),
+            });
         }
     }
 
@@ -931,8 +889,6 @@ impl VTab for MigrateSchemaVTab {
             let pending_indices = verify_migrations(&discovered, &applied)?;
             execute_migrations_in_schema(&discovered, &pending_indices, &schema, &database, is_pg)
         })();
-
-        teardown_schema_context(is_pg)?;
 
         let results = run?;
 
@@ -1066,8 +1022,6 @@ impl VTab for MigrationStatusSchemaVTab {
             }
             Ok(results)
         })();
-
-        teardown_schema_context(is_pg)?;
 
         let results = run?;
 
@@ -1270,6 +1224,19 @@ mod parser_tests {
     fn escape_sql_ident_doubles_double_quotes() {
         assert_eq!(escape_sql_ident("weird\"name"), "weird\"\"name");
         assert_eq!(escape_sql_ident("plain"), "plain");
+    }
+
+    #[test]
+    fn postgres_history_and_body_share_one_command() {
+        let m = MigrationFile {
+            version: 5,
+            name: "test".into(),
+            checksum: 42,
+            sql: "CREATE TABLE applied (n int);".into(),
+        };
+        let sql = postgres_migration_sql(&m, "analytics");
+        assert!(sql.starts_with(r#"INSERT INTO "analytics".refinery_schema_history"#));
+        assert!(sql.ends_with(");\nCREATE TABLE applied (n int);"));
     }
 
     #[test]

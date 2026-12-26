@@ -80,7 +80,7 @@ fn parse_state_rows(rows: Vec<QueryRow>) -> HashMap<String, ModelState> {
 }
 
 pub fn query_state(schema: &str) -> Result<HashMap<String, ModelState>, Box<dyn Error>> {
-    let rows = query_sql(&build_query_state_sql(schema)).unwrap_or_default();
+    let rows = query_sql(&build_query_state_sql(schema))?;
     Ok(parse_state_rows(rows))
 }
 

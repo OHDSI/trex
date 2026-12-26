@@ -277,33 +277,7 @@ impl FlightClient {
         sql: &str,
         params: &[String],
     ) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
-        SwarmLogger::debug(
-            "flight-client",
-            &format!("Executing query on {} ({} param(s)): {sql}", self.endpoint, params.len()),
-        );
-
-        let ticket_payload = if params.is_empty() {
-            serde_json::json!({ "query": sql }).to_string()
-        } else {
-            serde_json::json!({ "query": sql, "params": params }).to_string()
-        };
-        let ticket = Ticket::new(ticket_payload.into_bytes());
-
-        let mut request = tonic::Request::new(ticket);
-        self.attach_if_session(&mut request);
-
-        let response = self
-            .client
-            .do_get(request)
-            .await
-            .map_err(|e| format!("Flight query failed on {}: {e}", self.endpoint))?;
-
-        let flight_stream = FlightRecordBatchStream::new_from_flight_data(
-            response
-                .into_inner()
-                .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e))),
-        );
-
+        let flight_stream = self.query_stream(sql, params).await?;
         let mut batches: Vec<RecordBatch> = Vec::new();
 
         futures::pin_mut!(flight_stream);
@@ -336,6 +310,43 @@ impl FlightClient {
         );
 
         Ok((schema, batches))
+    }
+
+    pub(crate) async fn query_stream(
+        &mut self,
+        sql: &str,
+        params: &[String],
+    ) -> Result<FlightRecordBatchStream, String> {
+        SwarmLogger::debug(
+            "flight-client",
+            &format!(
+                "Executing query on {} ({} param(s)): {sql}",
+                self.endpoint,
+                params.len()
+            ),
+        );
+
+        let ticket_payload = if params.is_empty() {
+            serde_json::json!({ "query": sql }).to_string()
+        } else {
+            serde_json::json!({ "query": sql, "params": params }).to_string()
+        };
+        let ticket = Ticket::new(ticket_payload.into_bytes());
+
+        let mut request = tonic::Request::new(ticket);
+        self.attach_if_session(&mut request);
+
+        let response = self
+            .client
+            .do_get(request)
+            .await
+            .map_err(|e| format!("Flight query failed on {}: {e}", self.endpoint))?;
+
+        Ok(FlightRecordBatchStream::new_from_flight_data(
+            response
+                .into_inner()
+                .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e))),
+        ))
     }
 
     /// Execute a Flight action (e.g. DDL/DML via "query") and return the response body.

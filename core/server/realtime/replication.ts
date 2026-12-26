@@ -10,12 +10,26 @@
 // DATABASE_URL is unset, so we never top-level import it — that keeps wal-shape's
 // pure unit tests importable without a database.
 
-import type { Pool } from "pg";
+import type { Client, Pool } from "pg";
 import { LogicalReplicationService, PgoutputPlugin } from "pg-logical-replication";
 import { poolSsl } from "../lib/db-ssl.ts";
 import { commitTimeToIso, shapeChange, shapeTruncates, type Wal2JsonChange } from "./wal-shape.ts";
 
 const SLOT = "trex_realtime";
+
+// Each websocket replica needs its own WAL feed. Temporary slots are tied
+// to the walsender, including on abrupt scale-down.
+export const replicaSlot = Deno.env.get("TREX_REALTIME_MULTI_REPLICA") === "true"
+  ? "trex_rt_" + crypto.randomUUID().replaceAll("-", "")
+  : null;
+
+class ReplicaPlugin extends PgoutputPlugin {
+  override async start(client: Client, slot: string, lsn: string) {
+    await client.query("CREATE_REPLICATION_SLOT " + slot + " TEMPORARY LOGICAL pgoutput NOEXPORT_SNAPSHOT");
+    return super.start(client, slot, lsn);
+  }
+}
+
 const PUBLICATIONS = ["supabase_realtime", "trex_realtime_messages"];
 const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
@@ -32,7 +46,7 @@ export class ReplicationPipeline {
   private service: LogicalReplicationService | null = null;
   private stopped = false;
   private backoffMs = BACKOFF_MIN_MS;
-  private reconnectTimer: number | undefined;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Accumulated changes for the in-flight transaction (flushed at commit).
   private txn: Wal2JsonChange[] = [];
@@ -58,6 +72,7 @@ export class ReplicationPipeline {
   async start(): Promise<void> {
     this.stopped = false;
     this.backoffMs = BACKOFF_MIN_MS;
+    if (replicaSlot) return this.connect();
     const pool = await getPool();
     // Drop a stale slot (e.g. from an unclean shutdown) then recreate fresh so we
     // stream from the current WAL position rather than replaying old backlog.
@@ -78,7 +93,8 @@ export class ReplicationPipeline {
       { connectionString: url, ...poolSsl(url) },
       { acknowledge: { auto: true, timeoutSeconds: 10 }, flowControl: { enabled: true } },
     );
-    const plugin = new PgoutputPlugin({ protoVersion: 1, publicationNames: PUBLICATIONS });
+    const Plugin = replicaSlot ? ReplicaPlugin : PgoutputPlugin;
+    const plugin = new Plugin({ protoVersion: 1, publicationNames: PUBLICATIONS });
 
     // Chain each message so handlers run strictly in order; return the tail so the
     // (flowControl-enabled) service pauses the stream until we've caught up.
@@ -93,7 +109,7 @@ export class ReplicationPipeline {
     // subscribe() resolves/rejects when the stream ends; either way we reconnect
     // (unless intentionally stopped) with exponential backoff + jitter.
     this.service
-      .subscribe(plugin, SLOT)
+      .subscribe(plugin, replicaSlot ?? SLOT)
       .catch((e: Error) => console.error("[realtime] replication subscribe failed:", e.message))
       .finally(() => {
         if (this.stopped) return;
@@ -111,19 +127,25 @@ export class ReplicationPipeline {
     return this.typeNames?.get(col.typeOid) ?? "text";
   };
 
+  protected async loadTypeNames(): Promise<Map<number, string>> {
+    const pool = await getPool();
+    const r = await pool.query("SELECT oid, typname FROM pg_type");
+    return new Map(r.rows.map((row: { oid: number; typname: string }) => [Number(row.oid), row.typname]));
+  }
+
   private async ensureTypeNames(): Promise<void> {
     if (this.typeNames) return;
     if (!this.typeNamesLoading) {
-      this.typeNamesLoading = (async () => {
-        const pool = await getPool();
-        const r = await pool.query("SELECT oid, typname FROM pg_type");
-        this.typeNames = new Map(r.rows.map((row: { oid: number; typname: string }) => [Number(row.oid), row.typname]));
-      })();
+      this.typeNamesLoading = this.loadTypeNames().then((names) => {
+        this.typeNames = names;
+      }).finally(() => {
+        this.typeNamesLoading = null;
+      });
     }
     await this.typeNamesLoading;
   }
 
-  private async onLog(log: unknown): Promise<void> {
+  protected async onLog(log: unknown): Promise<void> {
     // deno-lint-ignore no-explicit-any
     const msg = log as any;
     this.backoffMs = BACKOFF_MIN_MS; // healthy traffic resets backoff
@@ -136,7 +158,10 @@ export class ReplicationPipeline {
       case "delete": {
         // If the parser left any typeName null, load the oid→name fallback once.
         if (msg.relation?.columns?.some((c: { typeName: string | null }) => !c.typeName)) {
-          await this.ensureTypeNames();
+          // Keep the change in this transaction and retry the lookup next time.
+          await this.ensureTypeNames().catch((e) =>
+            console.warn("[realtime] type lookup failed, using text fallback", e)
+          );
         }
         const c = shapeChange(msg, this.resolveType);
         if (c) this.txn.push(c);
@@ -178,6 +203,7 @@ export class ReplicationPipeline {
       // already stopped / never connected — ignore
     }
     this.service = null;
+    if (replicaSlot) return;
     try {
       const pool = await getPool();
       await pool.query(
