@@ -138,8 +138,9 @@ volumes:
 ```
 
 A worker's catalog is its identity from the planner's perspective — restarting
-a worker with a fresh catalog effectively wipes its partitions, and the
-coordinator will start re-planning around the missing data on the next query.
+a worker with a fresh catalog effectively wipes its partitions, and
+`trex_db_query` fails for the affected tables until they are loaded and
+partitioned again.
 Make `/data` durable.
 
 ## Rolling restarts
