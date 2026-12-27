@@ -10551,6 +10551,7 @@ dependencies = [
  "deno_core",
  "deno_error",
  "duckdb",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

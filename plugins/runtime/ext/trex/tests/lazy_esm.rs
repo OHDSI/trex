@@ -70,6 +70,12 @@ fn lazy_load_esm_resolves_the_trex_module_graph() {
         }
       }
 
+      const manager = new lib.UserDatabaseManager({});
+      if (typeof manager.sqlrender.translateFrom !== "function" ||
+          manager.sqlrender !== lib.DatabaseManager.getDatabaseManager().sqlrender) {
+        throw new Error("SQLRender missing from Trex database managers");
+      }
+
       const conn = Deno.core.ops.op_lazy_load_esm("ext:trex/dbconnection.js");
       if (typeof conn.TrexConnection !== "function") {
         throw new Error("dbconnection.js is missing export TrexConnection");

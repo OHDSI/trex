@@ -558,6 +558,7 @@ jobs:
           - PKGPATH: ./plugins/atlas
             RUNNER: ubuntu-24.04
           - PKGPATH: ./plugins/hana
+          - PKGPATH: ./plugins/sqlrender
           - PKGPATH: ./plugins/ai
             RUNNER: ubuntu-24.04
           - PKGPATH: ./plugins/pgwire
@@ -898,6 +899,7 @@ jobs:
       matrix:
         include:
           - PKGPATH: ./plugins/hana
+          - PKGPATH: ./plugins/sqlrender
           - PKGPATH: ./plugins/pgwire
           - PKGPATH: ./plugins/hades
           - PKGPATH: ./plugins/cache
@@ -1467,6 +1469,7 @@ jobs:
           OUTPUT=$(docker run --rm trexsql-test:prod --check 2>&1) || true
           echo "$OUTPUT"
           echo "$OUTPUT" | grep -q "extension(s) loaded successfully"
+          grep -Fq "Loading extension: /usr/lib/trexsql/extensions/sqlrender.trex ... ok" <<< "$OUTPUT"
 
       - name: Verify memory + claw runtime assets (${{ matrix.arch }})
         run: |
@@ -1497,6 +1500,7 @@ jobs:
           OFF=$(docker run --rm trexsql-test:full --check 2>&1) || true
           echo "$OFF"
           echo "$OFF" | grep -q "extension(s) loaded successfully"
+          grep -Fq "Loading extension: /usr/lib/trexsql/extensions/sqlrender.trex ... ok" <<< "$OFF"
           ! echo "$OFF" | grep -q devx_ext
           docker run --rm --entrypoint sh trexsql-test:full -c \
             'test -d /usr/src/plugins-dx/devx && test -f /usr/lib/trexsql/extensions-dx/devx_ext.trex'
