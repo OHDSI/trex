@@ -119,7 +119,8 @@ transform:{pluginName}:{modelName}
 The roles listed in the model's `endpoint.roles` are granted that scope in the
 in-memory role map. Users need one of those roles (assigned through
 `trexdb.user_role`) to read the endpoint; admin users bypass all scope checks,
-and unauthenticated requests get `401`. Re-running `transformRun` replaces the
+and unauthenticated requests get `401`. A role covers only the endpoints that list
+it, not others whose path starts with the same text. Re-running `transformRun` replaces the
 plugin's endpoints and scopes.
 
 ## GraphQL API

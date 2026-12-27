@@ -138,7 +138,7 @@ list (`REQUIRED_URL_SCOPES`).
 
 | `scopes[]` field | Description |
 |------------------|-------------|
-| `path` | Regular expression tested against the request URL (`req.originalUrl`). Include the full mounted path, e.g. `^/plugins/trex/my-plugin/admin`. |
+| `path` | Regular expression tested against the request path, without the query string. Include the full mounted path, e.g. `^/plugins/trex/my-plugin/admin`. A plugin with a `path` that does not compile is logged and its functions are not loaded. |
 | `scopes` | Scope strings the pattern requires. |
 | `httpMethods` | _(optional)_ Methods the entry applies to. Honoured by `d2eAuthn` only. |
 | `datasetId` | _(optional)_ Request key carrying a dataset id. Honoured by `d2eAuthn` only. |
@@ -149,7 +149,8 @@ list (`REQUIRED_URL_SCOPES`).
   bypass every scope check.
 - On trusted-scope routes (`pluginAuthz`), a request without an authenticated
   user gets `401`. The scopes of **all** patterns matching the URL are
-  collected; a URL no pattern matches is open to any authenticated user.
+  collected, ignoring case because routes do too; a URL no pattern matches is
+  open to any authenticated user.
   Otherwise the caller must hold **at least one** of the collected scopes
   through a role assigned in `trexdb.user_role`, or gets `403`.
 - On other routes (`d2eAuthn`), the **first** entry matching path and method
