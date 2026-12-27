@@ -59,7 +59,7 @@ via `${VAR:-default}` substitution, same mechanism as claw:
 | `SLACK_SIGNING_SECRET` | — (optional) | Only needed if you also run the HTTP Events API path; unused in pure Socket Mode |
 | `SLACK_GATEWAY` | — (optional) | Set to `1` to run the Slack gateway (Socket Mode) — required for this agent |
 | `SLACK_ALLOWED_USERS` | — (optional) | Comma-separated Slack user-id bootstrap allow-list — lets the first operator reach Slack before any row exists in `devx.slack_allowlist` |
-| `D2ESUPPORT_USER_ID` | — (recommended) | devx user id (uuid) the agent mints loopback tokens as, for calling devx's `/support/*` routes (allowlist checks) and for `forwardToClaw`'s `ctx.userId` fallback |
+| `D2ESUPPORT_USER_ID` | — (recommended) | devx user id (uuid) the agent mints loopback tokens as, for calling devx's `/support/*` routes (allowlist checks) and for `forwardToClaw`'s `ctx.userId` fallback. Granted the `devx` role at boot |
 
 ## Allowlist + user-map settings (devx)
 

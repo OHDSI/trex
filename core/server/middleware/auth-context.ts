@@ -37,6 +37,20 @@ async function applicationRolesFor(userId: string): Promise<string[]> {
   }
 }
 
+/** Whether the stored account is an active admin, whatever the token says. */
+export async function hasAdminAccount(userId: string): Promise<boolean> {
+  try {
+    const result = await getPool()?.query(
+      `SELECT 1 FROM trexdb."user"
+        WHERE id = $1 AND role = 'admin' AND banned IS NOT TRUE AND "deletedAt" IS NULL`,
+      [userId],
+    );
+    return !!result?.rows.length;
+  } catch {
+    return false;
+  }
+}
+
 export async function authContext(
   req: Request,
   _res: Response,

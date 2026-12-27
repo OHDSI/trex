@@ -29,6 +29,7 @@
         {
           "source": "/devx-api",
           "function": "/functions",
+          "requiredRole": "devx",
           "allowHostFsAccess": true
         }
       ]
@@ -49,6 +50,7 @@
     "agents": [
       {
         "name": "devx-agent",
+        "requiredRole": "devx",
         "dir": "agent"
       }
     ]

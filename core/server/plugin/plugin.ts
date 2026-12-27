@@ -191,7 +191,7 @@ export class Plugins {
             // scan — the roles it creates are what the plugins below connect as.
             break;
           case "agents":
-            await addAgentsPlugin(app, value, dir, fullName, DECLARED_MEMORY_NAMES);
+            await addAgentsPlugin(app, value, dir, fullName, DECLARED_MEMORY_NAMES, runtimeRegistered);
             if (!Plugins.migrationTargets.some((t) => t.name === "agents-core")) {
               Plugins.migrationTargets.push(await agentsCoreMigrationTarget());
             }

@@ -96,6 +96,7 @@ Deno.test({
     const mount = (source: string, cfg: Record<string, unknown>) =>
       _addFunction(app, source, `/tmp${source}`, null, { function: source, ...cfg }, "/tmp", "@trex/route-fixture", {}, false);
     mount("/internal", { adminOnly: true });
+    mount("/tools", { requiredRole: "route-fixture-role", authExemptPattern: /^\/plugins\/trex\/tools\/hook\// });
     mount("/hooks", { authExemptPattern: /^\/plugins\/trex\/hooks\/open\// });
     // deno-lint-ignore no-explicit-any
     let server: any;
@@ -110,6 +111,14 @@ Deno.test({
       assertEquals((await send(port, `${base}/internal/x`, user)).status, 403);
       assertEquals(await send(port, `${base}/internal/x`, admin), { status: 200, body: `${base}/internal/x` });
 
+      assertEquals("route-fixture-role" in ROLE_SCOPES, true);
+      for (const p of ["tools", "tools/x", "TOOLS/x"]) {
+        assertEquals((await send(port, `${base}/${p}`)).status, 401);
+        assertEquals((await send(port, `${base}/${p}`, user)).status, 403);
+        assertEquals((await send(port, `${base}/${p}`, admin)).status, 200);
+      }
+      assertEquals((await send(port, `${base}/tools/hook/x`)).status, 200);
+
       assertEquals((await send(port, `${base}/hooks/open/x`)).status, 200);
       assertEquals((await send(port, `${base}/hooks/closed`)).status, 401);
       assertEquals((await send(port, `${base}/hooks/open/../closed`)).status, 401);
@@ -123,6 +132,7 @@ Deno.test({
     } finally {
       await new Promise<void>((r) => server ? server.close(() => r()) : r());
       g.EdgeRuntime = savedRuntime;
+      delete ROLE_SCOPES["route-fixture-role"];
       for (const k of Object.keys(fnmap)) if (k.includes("route-fixture")) delete fnmap[k];
     }
   },
