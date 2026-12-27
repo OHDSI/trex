@@ -87,7 +87,7 @@ function inMemoryDb() {
   const steps: Array<{ turn_id: string; seq: number; kind: string; name: string | null; payload: unknown; usage: unknown }> = [];
   const approvals = new Map<
     string,
-    { decision: string | null; sessionId: string; tool: string; turnId: string; scopeKey?: string }
+    { decision: string | null; sessionId: string; tool: string; turnId: string; scopeKey?: string; input?: unknown }
   >();
   // The follow-up queue a busy session's new message folds into (store.ts's
   // queueFollowUp/takeFollowUps), keyed the same order-preserving way
@@ -381,6 +381,7 @@ function inMemoryDb() {
       const id = `r-${++n}`;
       approvals.set(id, {
         decision: null, sessionId: params[0] as string, turnId: params[1] as string, tool: params[2] as string,
+        input: JSON.parse(params[3] as string),
         // V11's scope_key — the 5th param. getApprovalScope reads it back to
         // key a sticky consent and to check the escalate floor.
         scopeKey: (params[4] as string | null) ?? "",
@@ -401,6 +402,10 @@ function inMemoryDb() {
       if (!a || a.decision !== null || a.sessionId !== params[2]) return Promise.resolve({ rows: [] });
       a.decision = params[1] as string;
       return Promise.resolve({ rows: [{ request_id: params[0] }] });
+    }
+    if (sql.includes("SELECT input FROM agents.approvals")) {
+      const a = approvals.get(params[0] as string);
+      return Promise.resolve({ rows: a ? [{ input: a.input }] : [] });
     }
     if (sql.includes("SELECT request_id, tool, input FROM agents.approvals")) {
       // getSinglePendingApproval — the session's sole still-undecided
@@ -1493,7 +1498,7 @@ Deno.test("GET /pending-approval returns the session's own pending gate to its o
     headers: { "x-user-id": "user-1" },
   }));
   assertEquals(res.status, 200);
-  assertEquals(await res.json(), { pending: { requestId, tool: "guarded" } });
+  assertEquals(await res.json(), { pending: { requestId, tool: "guarded", input: {} } });
 
   // Drain with the real owner so no timer leaks into the next test.
   await handler(new Request(`${BASE}/eve/v1/session/${sid}/approval`, {
@@ -1659,12 +1664,15 @@ Deno.test("a message arriving while a turn is running is queued, not started as 
   assertEquals(db.followUps.length, 0); // drained
 });
 
-Deno.test("a follow-up queued during a turn that fails is folded into the next externally-triggered turn", async () => {
+Deno.test("a follow-up queued during a turn that fails runs as the next turn", async () => {
   let releaseGate: () => void = () => {};
   const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let calls = 0;
+  const answers = model("recovered");
   // deno-lint-ignore no-explicit-any
   const gatedModel = new MockLanguageModelV3({
-    doStream: async () => {
+    doStream: async (o) => {
+      if (++calls > 1) return await answers.doStream(o);
       await gate;
       throw new Error("model exploded");
     },
@@ -1678,46 +1686,40 @@ Deno.test("a follow-up queued during a turn that fails is folded into the next e
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => db.turns.length === 1 && db.turns[0].status === "running");
 
-  await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message: "queued while busy" }),
-  }));
-  await until(() => db.followUps.some((f) => f.session_id === sid));
+  for (const message of ["queued while busy", "and this too"]) {
+    await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message }),
+    }));
+    await until(() => db.followUps.some((f) => f.message === message));
+  }
 
   const logged: string[] = [];
   const origError = console.error;
   console.error = (...args: unknown[]) => logged.push(args.map(String).join(" "));
   try {
     releaseGate();
-    await until(() => db.turns.length === 1 && settled(db)); // the first turn fails; no auto-continuation on failure
+    await until(() => db.turns.length === 2 && settled(db));
   } finally {
     console.error = origError;
   }
-  assertEquals(db.turns[0].status, "failed");
-  // Not lost: still queued, waiting for the next real message.
-  assertEquals(db.followUps, [{ session_id: sid, message: "queued while busy", origin_child_session_id: null }]);
-  assert(logged.some((l) => l.includes("model exploded")));
-
-  // Model recovers; a genuinely new message arrives and drains the queue,
-  // folding it into ITS turn's message.
-  const recoveredModel = model("recovered");
-  const agent = await loadAgent(TOY);
-  const recoveredHandler = createHandler({
-    agent, store: createStore(db.query as never), plugin: "toy-agent", agentName: "toy",
-    basePath: "/plugins/trex/toy", model: recoveredModel,
-  });
-  await recoveredHandler(new Request(`${BASE}/eve/v1/session/${sid}`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message: "try again" }),
-  }));
-  await until(() => db.turns.length === 2 && settled(db));
-  assertEquals(db.turns[1].status, "completed");
-  // "queued while busy" arrived BEFORE "try again" (it was queued while the
-  // first turn was still running; "try again" is what finally re-triggered
-  // this turn afterward) — store.ts's takeFollowUps docstring promises "in
-  // the order they arrived", so the queued item must lead, not trail.
-  assertEquals(db.turns[1].message, "queued while busy\n\ntry again");
+  assertEquals(db.turns.map((t) => t.status), ["failed", "completed"]);
+  assertEquals(db.turns[1].message, "queued while busy\n\nand this too");
   assertEquals(db.followUps.length, 0);
+  assert(logged.some((l) => l.includes("model exploded")));
+});
+
+Deno.test("a turn whose session flags cannot be read fails instead of staying running", async () => {
+  const { handler, db } = await makeHandler({
+    model: model("never reached"),
+    wrapStore: (s) => ({ ...s, isUnattended: () => Promise.reject(new Error("read failed")) }),
+  });
+  await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  await until(() => db.turns.length === 1 && settled(db));
+  assertEquals(db.turns[0].status, "failed");
 });
 
 // Lazy reaping, not a scheduler. Serialization means a turn stuck `running`

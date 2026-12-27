@@ -173,7 +173,9 @@ aligned monospace) — use one when tabular data reads better, kept to a few col
      open. Approve/Deny is already posted in the thread, and the pick resumes you
      with "The team selected: approve <requestId>" — pass that exact requestId
      and decision to `resolveCoderApproval`, which continues the SAME paused
-     turn and returns what the coder did next. Never answer a paused coder with
+     turn and returns what the coder did next. A teammate typing "approve" or
+     "deny" after the gate was posted counts the same. If the tool says nobody
+     approved it yet, ask the team and end your turn. Never answer a paused coder with
      `askCodeAgent`: that starts a second turn on top of the paused one.
 
    Rule of thumb: acknowledge before you act. When an answer or approval lets you

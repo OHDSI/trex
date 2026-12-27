@@ -1129,35 +1129,74 @@ function startTurn(
     // can be woken later — see buildSpawnCapabilities' own comment for why
     // /chat passes false here instead.
     const spawn = buildSpawnCapabilities(deps, sessionId, turn.id, true, { metadata, bearerToken, userId });
-    // Depth, from DURABLE STATE (store.isChildSession), not a value threaded
-    // down from spawn time — see toolset.ts's ToolBuildCtx.depth and
-    // store.ts's isChildSession for why: a passed parameter would be
-    // forgotten by a future spawn call site and lost entirely once a reaped
-    // child turn is restarted by a different worker, while parent_session_id
-    // cannot drift from the truth. This is what keeps a child structurally
-    // unable to spawn its own children (the spec's wake-loop safety
-    // argument depends on exactly this). Checked fresh on EVERY turn, not
-    // cached: nothing here distinguishes a session's first turn from any
-    // later one. A read failure is left to fail the turn (the catch below)
-    // rather than guessed in either direction — this table was just written
-    // to (addTurn, above) moments ago, and guessing 0 on a blip could let a
-    // child spawn a grandchild for the one turn it guessed wrong.
-    const depth = (await deps.store.isChildSession(sessionId)) ? 1 : 0;
-    // Once per turn, not per tool call: buildSdkTools spreads this ctx into
-    // every authored tool, and a per-call query would issue one round trip per
-    // gated call. Channel binding forces unattended — a channel session has no
-    // browser consent UI to answer a gate.
-    const channelBound = await deps.store.isChannelBound(sessionId);
-    const unattended = channelBound || await deps.store.isUnattended(sessionId);
-    // Separate from both: whether anyone can be shown a gate and click it.
-    // A relayed session (claw's coder) is neither channel-bound nor
-    // unattended, yet has an approver — see approval-policy.ts.
-    const approverReachable = await deps.store.isApproverReachable(sessionId);
-    const approvalMode = await deps.store.getApprovalMode(sessionId);
     // Built once, reused by both the success and failure delivery calls
     // below — see buildDeliverDeps' own comment.
     const deliverDeps = buildDeliverDeps(deps);
+    // Runs whatever was queued while this turn ran as the next turn. True when
+    // there was something.
+    const chainFollowUps = async (): Promise<boolean> => {
+      const followUps = await deps.store.takeFollowUps(sessionId);
+      if (followUps.length === 0) return false;
+      // Was this chain CAUSED by a child completing during this turn?
+      // Answered from the rows THIS drain actually took, nothing else.
+      // deliverChildResult records the originating child on the row it
+      // queues when the parent already has a turn running (it cannot
+      // wake one), so a chain that drained any child-caused row is
+      // itself child-caused; a chain that drained only human/channel
+      // messages is not. Threading it into the chained turn's
+      // wokenByChildId is what stops that turn from zeroing
+      // consecutive_wakes — without it the runaway guard could never
+      // fire at all for the loop it exists to bound: parent wakes,
+      // spawns, the child finishes fast, its result is queued rather
+      // than woken, the chain resets the counter, forever.
+      //
+      // This replaces a session-level stamp (V9's
+      // pending_wake_child_id) that could only be retired by an
+      // external turn STARTING a turn of its own. Under sustained
+      // mid-turn traffic that turn never came: every message folded
+      // into a chain instead, each chain saw the standing stamp, and a
+      // legitimate reset was deferred for an unbounded number of turns.
+      // Reading the origin off the drained rows removes the deferral
+      // outright — no read, no failure mode, no bookkeeping round trip.
+      const wokenBy = followUps.find((f) => f.originChildSessionId)?.originChildSessionId ?? null;
+      startTurn(deps, sessionId, followUps.map((f) => f.message).join("\n\n"), {
+        metadata: withoutDeliveryId(metadata),
+        bearerToken,
+        userId,
+        onTurnCreated,
+        ...(wokenBy ? { wokenByChildId: wokenBy } : {}),
+      });
+      return true;
+    };
+    // Read inside the try: a failed read must end the turn like any other
+    // failure, not leave it running with its heartbeat still ticking.
+    let depth: number | undefined;
     try {
+      // Depth, from DURABLE STATE (store.isChildSession), not a value threaded
+      // down from spawn time — see toolset.ts's ToolBuildCtx.depth and
+      // store.ts's isChildSession for why: a passed parameter would be
+      // forgotten by a future spawn call site and lost entirely once a reaped
+      // child turn is restarted by a different worker, while parent_session_id
+      // cannot drift from the truth. This is what keeps a child structurally
+      // unable to spawn its own children (the spec's wake-loop safety
+      // argument depends on exactly this). Checked fresh on EVERY turn, not
+      // cached: nothing here distinguishes a session's first turn from any
+      // later one. A read failure is left to fail the turn (the catch below)
+      // rather than guessed in either direction — this table was just written
+      // to (addTurn, above) moments ago, and guessing 0 on a blip could let a
+      // child spawn a grandchild for the one turn it guessed wrong.
+      depth = (await deps.store.isChildSession(sessionId)) ? 1 : 0;
+      // Once per turn, not per tool call: buildSdkTools spreads this ctx into
+      // every authored tool, and a per-call query would issue one round trip per
+      // gated call. Channel binding forces unattended — a channel session has no
+      // browser consent UI to answer a gate.
+      const channelBound = await deps.store.isChannelBound(sessionId);
+      const unattended = channelBound || await deps.store.isUnattended(sessionId);
+      // Separate from both: whether anyone can be shown a gate and click it.
+      // A relayed session (claw's coder) is neither channel-bound nor
+      // unattended, yet has an approver — see approval-policy.ts.
+      const approverReachable = await deps.store.isApproverReachable(sessionId);
+      const approvalMode = await deps.store.getApprovalMode(sessionId);
       // The cut-over: an engine executes the whole turn on its own loop, so
       // none of runTurn's model/tool wiring applies to it (see delegate.ts).
       if (engine) {
@@ -1244,41 +1283,7 @@ function startTurn(
         // child is running, `{delivered:false}` otherwise. Any follow-up
         // still queued for a child at this point is simply never read
         // (documented consequence — see makePrepareStep's own comment).
-        if (depth === 0) {
-          const followUps = await deps.store.takeFollowUps(sessionId);
-          if (followUps.length > 0) {
-            // Was this chain CAUSED by a child completing during this turn?
-            // Answered from the rows THIS drain actually took, nothing else.
-            // deliverChildResult records the originating child on the row it
-            // queues when the parent already has a turn running (it cannot
-            // wake one), so a chain that drained any child-caused row is
-            // itself child-caused; a chain that drained only human/channel
-            // messages is not. Threading it into the chained turn's
-            // wokenByChildId is what stops that turn from zeroing
-            // consecutive_wakes — without it the runaway guard could never
-            // fire at all for the loop it exists to bound: parent wakes,
-            // spawns, the child finishes fast, its result is queued rather
-            // than woken, the chain resets the counter, forever.
-            //
-            // This replaces a session-level stamp (V9's
-            // pending_wake_child_id) that could only be retired by an
-            // external turn STARTING a turn of its own. Under sustained
-            // mid-turn traffic that turn never came: every message folded
-            // into a chain instead, each chain saw the standing stamp, and a
-            // legitimate reset was deferred for an unbounded number of turns.
-            // Reading the origin off the drained rows removes the deferral
-            // outright — no read, no failure mode, no bookkeeping round trip.
-            const wokenBy = followUps.find((f) => f.originChildSessionId)?.originChildSessionId ?? null;
-            startTurn(deps, sessionId, followUps.map((f) => f.message).join("\n\n"), {
-              metadata: withoutDeliveryId(metadata),
-              bearerToken,
-              userId,
-              onTurnCreated,
-              ...(wokenBy ? { wokenByChildId: wokenBy } : {}),
-            });
-            return;
-          }
-        }
+        if (depth === 0 && await chainFollowUps()) return;
         // This session IS a child (depth===1) and its own work has genuinely
         // ended (no follow-up chain above) — tell its parent. Only meaningful
         // for a DETACHED child; deliverChildResult itself no-ops for a
@@ -1324,6 +1329,14 @@ function startTurn(
       // "this call owns the turn's outcome" from "a reap already does".
       const finished = await deps.store.finishTurn(turn.id, "failed", msg);
       if (finished) {
+        // Messages queued behind a failed turn run next, as they do after one
+        // that completed; nobody would otherwise pick them up.
+        const chained = !cancelled && depth === 0 &&
+          await chainFollowUps().catch((e2) => {
+            console.error(`agents: chaining queued messages failed for session ${sessionId}:`, e2);
+            return false;
+          });
+        if (chained) return;
         publish(
           sessionId,
           cancelled
@@ -1332,8 +1345,9 @@ function startTurn(
         );
         // A thrown turn is still a terminal state for a child — the parent
         // must hear about it too (invariant: a failure must reach the parent,
-        // never vanish silently into a queue nobody drains).
-        if (depth === 1) {
+        // never vanish silently into a queue nobody drains). Also when the depth
+        // could not be read: delivery is a no-op for a session with no parent.
+        if (depth !== 0) {
           deliverChildResult(deliverDeps, sessionId, { error: msg }).catch((e2) =>
             console.error(`agents: deliverChildResult failed for child ${sessionId}:`, e2)
           );
@@ -2016,7 +2030,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         return json({ error: "pending approval can only be read by the session owner" }, 403);
       }
       const pending = await store.getSinglePendingApproval(sessionId);
-      return json({ pending });
+      return json({ pending: pending && { ...pending, input: await store.getApprovalInput(pending.requestId) } });
     }
 
     // Additive (not part of eve's surface): what auto mode's reviewer decided

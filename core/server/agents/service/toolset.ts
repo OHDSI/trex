@@ -191,6 +191,7 @@ function authoredTool(
     // so a cancelled turn stops waiting for a decision that can no longer
     // drive anything (the cancel route also denies the request outright).
     execute: async (input: unknown, options?: { abortSignal?: AbortSignal; toolCallId?: string }) => {
+      let effectiveInput = input;
       if (def.needsApproval) {
         // `workspace` (resolved once per buildSdkTools call, below) keys the
         // STORED consent row — a grant for one app must not silently cover
@@ -235,13 +236,15 @@ function authoredTool(
           approvalPollMs: ctx.approvalPollMs,
           approvalTimeoutMs: ctx.approvalTimeoutMs,
           signal: options?.abortSignal,
+          onRuleAllowed: (inputToRun) => {
+            effectiveInput = inputToRun;
+          },
         });
         if (refusal) return refusal;
       }
       // Hooks come from ctx.agent.config, so a subagent turn runs the
       // SUBAGENT's hooks — same posture as filterTools at depth 1.
       const cfg = ctx.agent?.config;
-      let effectiveInput = input;
       if (cfg?.onToolCall) {
         // A configured hook with no hookCtx available is a caller wiring
         // bug, not a hook failure — throw loudly (same posture as
