@@ -1,5 +1,6 @@
 pub mod connection;
 pub mod query_executor;
+mod sqlrender;
 
 use base64::{engine::general_purpose, Engine as _};
 use deno_core::op2;
@@ -1311,6 +1312,12 @@ async fn op_execute_query_stream_next(
   Ok(next_chunk)
 }
 
+#[op2]
+#[string]
+fn op_sqlrender(#[string] request: String) -> Result<String, TrexError> {
+  sqlrender::dispatch(&request).map_err(|message| TrexError::Generic(message.into()))
+}
+
 deno_core::extension!(
     trex,
     ops = [
@@ -1325,6 +1332,7 @@ deno_core::extension!(
         op_get_dbc2,
         op_set_dbc,
         op_sql_log_enabled,
+        op_sqlrender,
         op_execute_query_stream,
         op_execute_query_stream_next,
         op_req,
@@ -1360,6 +1368,7 @@ deno_core::extension!(
         "dbconnection.js",
         "db_resolve.js",
         "hana_sql.js",
+        "sqlrender.js",
         "query_params.js",
         "redact.js"
     ]

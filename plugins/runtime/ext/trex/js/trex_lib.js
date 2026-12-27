@@ -10,6 +10,7 @@ import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
 import { buildPostgresAttachSql, buildPostgresSecretSql, postgresSecretName, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
+import { createSqlRender } from "ext:trex/sqlrender.js";
 import { bindLists } from "ext:trex/query_params.js";
 
 const ops = core.ops;
@@ -107,7 +108,11 @@ export async function executeQueryStream(database, sql, params = []) {
     });
 }
 
+const sqlrender = createSqlRender((request) => ops.op_sqlrender(request));
+
 export class DatabaseManager {
+	get sqlrender() { return sqlrender; }
+
 	static #dbm;
 
 	#contructor() {}
@@ -242,6 +247,8 @@ export class DatabaseManager {
 }
 
 export class UserDatabaseManager {
+	get sqlrender() { return sqlrender; }
+
 	#dbm;
 	#userWorker
 	constructor(userWorker) {

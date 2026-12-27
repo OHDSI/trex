@@ -63,6 +63,12 @@ jobs:
             pre-build-dir: plugins/chdb
             artifact: plugins/chdb/build/debug/extension/chdb/chdb.trex
 
+          - plugin: sqlrender
+            libtrexsql: true
+            timeout: 40
+            build-cmd: make configure && make smoke
+            artifact: plugins/sqlrender/build/debug/extension/sqlrender/sqlrender.trex
+
           - plugin: hana
             artifact: plugins/hana/build/debug/extension/hana_scan/hana_scan.trex
 
