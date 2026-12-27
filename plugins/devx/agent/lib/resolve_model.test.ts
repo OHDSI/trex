@@ -8,6 +8,7 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert";
 import type { HookCtx } from "../../../../core/server/agents/eve-shim/types.ts";
 import agentConfig from "../agent.ts";
+import { resolveModelForTurn } from "../../../../core/server/agents/service/model.ts";
 import { encryptToken } from "../../functions/crypto.ts";
 
 const resolveModel = agentConfig.resolveModel!;
@@ -290,4 +291,25 @@ Deno.test("resolveModel: a bedrock row's bearer token still unpacks correctly af
   });
   const spec = await resolveModel(ctx);
   assertEquals(spec, { provider: "bedrock", modelId: "anthropic.claude-3-5-sonnet", apiKey: "bt-encrypted", baseURL: "us-east-1" });
+});
+
+Deno.test("a provider row with a base URL and no key fails the turn, even when the environment has a key", async () => {
+  for (const provider of ["anthropic", "google", "openai", "openai-compatible"]) {
+    const ctx = fakeHookCtx(
+      { activeProvider: { provider, model: "m", api_key: null, base_url: "https://models.example/v1" } },
+      { env: () => "operator-key" },
+    );
+    await assertRejects(() => resolveModelForTurn(agentConfig, ctx), Error, "no API key of its own");
+  }
+});
+
+Deno.test("a keyless row for a local server and a keyless bedrock row still resolve", async () => {
+  for (
+    const row of [
+      { provider: "openai-compatible", model: "llama3", api_key: null, base_url: "http://ollama:11434/v1" },
+      { provider: "bedrock", model: "zai.glm-5", api_key: null, base_url: "eu-west-1" },
+    ]
+  ) {
+    assertEquals(typeof await resolveModelForTurn(agentConfig, fakeHookCtx({ activeProvider: row })), "object");
+  }
 });

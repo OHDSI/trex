@@ -10,6 +10,7 @@ import { kbMcpServer } from "./kb_mcp.js";
 import { seedResponse, authKey, getCached, setCached } from "./models_cache.js";
 import { applyPermissionPolicy, disableCoderAttribution } from "./permission_policy.js";
 import { toolsOption } from "./tool_options.js";
+import { turnEnv } from "./turn_env.js";
 
 const modelsCache = new Map(); // authKey -> { models, expires }
 
@@ -111,12 +112,6 @@ const server = http.createServer(async (req, res) => {
       JSON.parse(body);
     const sessionKey = chatId || "__default__";
 
-    if (oauthToken) process.env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
-    // Figma PAT for the pulling-figma-mockups skill's curl fallback. Cleared
-    // when absent so a disconnect upstream doesn't leave a stale token behind.
-    if (figmaToken) process.env.FIGMA_TOKEN = figmaToken;
-    else delete process.env.FIGMA_TOKEN;
-
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -185,6 +180,9 @@ const server = http.createServer(async (req, res) => {
         maxTurns: maxTurns || 100,
         model: model || "sonnet",
         cwd: cwd || undefined,
+        // figmaToken is for the pulling-figma-mockups skill's curl fallback.
+        // The retry below reuses these options, so it keeps this turn's tokens.
+        env: turnEnv({ oauthToken, figmaToken }),
         mcpServers: {
           kb: kbMcpServer,
           ask: askServer,
@@ -448,12 +446,16 @@ const server = http.createServer(async (req, res) => {
       if (cached) return respond({ models: cached, source: "sdk" });
     }
 
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
     let q;
     try {
       q = query({
         prompt: "noop",
-        options: { maxTurns: 1, permissionMode: "bypassPermissions", settingSources: ["user"] },
+        options: {
+          maxTurns: 1,
+          permissionMode: "bypassPermissions",
+          settingSources: ["user"],
+          env: turnEnv({ oauthToken }),
+        },
       });
       const models = await q.supportedModels();
       if (!Array.isArray(models) || models.length === 0) return respond(seedResponse());
@@ -503,7 +505,8 @@ function setupGitCredentials() {
   }
 }
 
-server.listen(PORT, () => {
+// Loopback only: every caller is a function worker in this container.
+server.listen(PORT, "127.0.0.1", () => {
   materializeSkills();
   disableCoderAttribution();
   setupGitCredentials();
