@@ -302,11 +302,11 @@ impl Lease {
         let mut map = sessions().lock().expect("sessions lock poisoned");
         let entry = map
             .get_mut(&session_id)
-            .ok_or_else(|| format!("session {session_id} not found"))?;
+            .ok_or_else(|| "session not found".to_string())?;
         let conn = entry
             .conn
             .take()
-            .ok_or_else(|| format!("session {session_id} busy"))?;
+            .ok_or_else(|| "session busy".to_string())?;
         Ok(Self { session_id, conn: Some(conn), dirty: Arc::clone(&entry.dirty) })
     }
 
