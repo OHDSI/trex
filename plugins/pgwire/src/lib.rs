@@ -355,6 +355,16 @@ mod tests {
     }
 
     #[test]
+    fn occupied_port_is_a_start_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let password = format!("test-{}-{port}", std::process::id());
+        let err = start_server_for_sql("127.0.0.1".to_string(), port, &password, String::new())
+            .expect_err("the listening port is already occupied");
+        assert!(err.to_string().contains("Failed to start pgwire"), "got: {err}");
+    }
+
+    #[test]
     fn successful_start_returns_status_message() {
         let port = free_port();
         // Generated per run: a literal here reads as a hard-coded credential.
