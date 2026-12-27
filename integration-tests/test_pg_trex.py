@@ -72,9 +72,9 @@ def test_pg_trex_functions_need_a_grant(pg_conn):
     """Only superusers and roles with EXECUTE may call the functions."""
     _wait_for_worker(pg_conn)
     cur = pg_conn.cursor()
-    cur.execute("CREATE ROLE pg_trex_reader")
+    cur.execute("CREATE ROLE trex_reader")
     try:
-        cur.execute("SET ROLE pg_trex_reader")
+        cur.execute("SET ROLE trex_reader")
         for call in (
             "pg_trex_query('SELECT 1')",
             "pg_trex_distributed_query('SELECT 1')",
@@ -84,14 +84,14 @@ def test_pg_trex_functions_need_a_grant(pg_conn):
                 cur.execute(f"SELECT * FROM {call}")
 
         cur.execute("RESET ROLE")
-        cur.execute("GRANT EXECUTE ON FUNCTION pg_trex_query(text) TO pg_trex_reader")
-        cur.execute("SET ROLE pg_trex_reader")
+        cur.execute("GRANT EXECUTE ON FUNCTION pg_trex_query(text) TO trex_reader")
+        cur.execute("SET ROLE trex_reader")
         cur.execute("SELECT result FROM pg_trex_query('SELECT 42')")
         assert cur.fetchone()[0] == "42"
     finally:
         cur.execute("RESET ROLE")
-        cur.execute("DROP OWNED BY pg_trex_reader")
-        cur.execute("DROP ROLE pg_trex_reader")
+        cur.execute("DROP OWNED BY trex_reader")
+        cur.execute("DROP ROLE trex_reader")
         cur.close()
 
 
