@@ -64,6 +64,23 @@ Request bodies are limited to 100 MB. JSON responses on resource paths carry
 `application/fhir+json`; `/health`, `/metrics` and `/datasets` stay
 `application/json`.
 
+## Shared API key
+
+Set `FHIR__API_KEY` in the engine environment to require a shared key on every
+route except `/health`. Clients send it in the `X-FHIR-API-Key` header;
+`Authorization` is neither read nor required, so a gateway can keep forwarding
+its user's token there. A missing or wrong key returns `401` with an
+`OperationOutcome`.
+
+```bash
+curl -H "X-FHIR-API-Key: $FHIR__API_KEY" http://localhost:8080/datasets
+```
+
+The key is read when `trex_fhir_start` runs and applies to servers started from
+then on; restart the server to change it. Use a long random ASCII value without
+spaces. If the variable is unset or blank, the server accepts requests without a
+key and logs a warning at start.
+
 ## Resource storage
 
 Everything lives in the catalog named by `trex_fhir_start`'s `db_name`
@@ -179,9 +196,9 @@ SELECT * FROM trex_fhir_status();
 - **TLS termination is upstream.** The extension does not currently terminate
   TLS — front it with a reverse proxy (nginx, Traefik, the `trexas` server's
   TLS port) for HTTPS.
-- **Authentication is not built in.** The FHIR HTTP server does not check any
-  token. Place it behind an auth proxy if exposing externally, or restrict it
-  to a private network. (The [FHIR REST API](../apis/fhir) gateway served by
+- **There is no per-user authentication.** The FHIR HTTP server only checks the
+  optional [shared API key](#shared-api-key) and no user token. Place it behind
+  an auth proxy if exposing externally, or restrict it to a private network. (The [FHIR REST API](../apis/fhir) gateway served by
   the core server does sit behind the platform auth.)
 - **Requires the `pool` extension.** Every request leases a session from the
   shared `trex_pool`, so `pool.trex` must be loaded.
@@ -194,3 +211,15 @@ SELECT * FROM trex_fhir_status();
   (an alternative cohort-building path).
 - The integration tests under `integration-tests/test_fhir_*.py` show
   end-to-end flows: bundle ingestion, search, measure evaluation.
+
+### Rolling a server key
+
+Set `FHIR__API_KEY_REQUIRED=true` for deployments that require authentication.
+Keep `FHIR__API_KEY` set and stage a different `FHIR__API_KEY_NEXT` with
+`FHIR__API_KEY_CUTOVER` in Unix seconds, at most 24 hours ahead. Use the same
+absolute deadline on every replica and keep clocks synchronized. After all
+replicas accept both keys, switch the gateway to the next key and verify
+a protected request. At the deadline only the next key works, including
+after restart. Promote it to `FHIR__API_KEY` and clear both staging variables.
+Keep the promoted secret when rolling back application code. For immediate
+revocation replace the current key directly without staging.

@@ -99,6 +99,8 @@ export async function d2eBoot(): Promise<void> {
   // trex_fhir_start/_stop/_status/_version SQL functions. Calling
   // trex_fhir_start spins up an Axum HTTP server in the engine process
   // that serves FHIR R4 traffic, reachable here at FHIR__HOST:FHIR__PORT.
+  // The extension reads the optional FHIR__API_KEY from the environment itself,
+  // so the key never appears in this SQL or in the log lines below.
   try {
     const fhirHost = Deno.env.get("FHIR__HOST") || "0.0.0.0";
     const fhirPort = parseInt(Deno.env.get("FHIR__PORT") || "8094", 10);
