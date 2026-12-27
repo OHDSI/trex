@@ -6,7 +6,9 @@ import { PostGraphileConnectionFilterPreset } from "postgraphile-plugin-connecti
 import { makeJSONPgSmartTagsPlugin } from "graphile-utils";
 import { BASE_PATH } from "./config.ts";
 import { toAuthenticatorUrl } from "./lib/db-url.ts";
+import { credentialEncryptionPlugin } from "./graphql/credential-encryption.ts";
 import { pluginOperationsPlugin } from "./graphql/plugin-operations.ts";
+import { pool } from "./db.ts";
 
 // Defence-in-depth: even if a SQL `COMMENT ON ... @omit` migration hasn't run
 // (or somebody adds a sensitive table without one), keep secret-bearing tables
@@ -38,6 +40,7 @@ export function createPostGraphile(databaseUrl: string, schemas: string[]) {
     plugins: [
       omitSensitivePlugin,
       pluginOperationsPlugin,
+      credentialEncryptionPlugin(pool),
       PgV4SimpleSubscriptionsPlugin,
     ],
     pgServices: [

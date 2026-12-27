@@ -1,7 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pool } from "../../db.ts";
-import { decryptSecret, encryptSecret } from "../../auth/crypto.ts";
+import {
+  inTransaction,
+  loadDatabaseCredential,
+  saveDatabaseCredentials,
+} from "../../lib/database-credential.ts";
 
 declare const Deno: any;
 
@@ -138,24 +142,17 @@ export function registerDatabaseTools(server: McpServer) {
         }
         const db = dbResult.rows[0];
 
-        const credResult = await pool.query(
-          `SELECT username, password, password_encrypted FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-          [databaseId],
-        );
-        if (credResult.rows.length === 0) {
+        const cred = await loadDatabaseCredential(pool, databaseId);
+        if (!cred) {
           return { content: [{ type: "text", text: "No credentials configured" }], isError: true };
         }
-        const cred = credResult.rows[0];
-        const credPassword = cred.password_encrypted
-          ? await decryptSecret(cred.password_encrypted)
-          : cred.password;
 
         const testPool = new pg.Pool({
           host: db.host,
           port: db.port,
           database: db.databaseName,
           user: cred.username,
-          password: credPassword,
+          password: cred.password ?? undefined,
           connectionTimeoutMillis: 5000,
           max: 1,
         });
@@ -178,7 +175,7 @@ export function registerDatabaseTools(server: McpServer) {
 
   server.tool(
     "database-credential-save",
-    "Save or update credentials for a federated database connection. If credentials already exist for this database, they will be updated.",
+    "Save or update credentials for a federated database connection. Credentials are kept per username and user scope: saving the same pair again updates it.",
     {
       databaseId: z.string().describe("Database ID to attach credentials to"),
       username: z.string().describe("Database username"),
@@ -188,18 +185,10 @@ export function registerDatabaseTools(server: McpServer) {
     },
     async ({ databaseId, username, password, userScope, serviceScope }) => {
       try {
-        const encrypted = await encryptSecret(password);
-        await pool.query(
-          `INSERT INTO trexdb.database_credential ("databaseId", username, password, password_encrypted, "userScope", "serviceScope")
-           VALUES ($1, $2, NULL, $3, $4, $5)
-           ON CONFLICT ("databaseId", username) DO UPDATE SET
-             password = NULL,
-             password_encrypted = EXCLUDED.password_encrypted,
-             "userScope" = EXCLUDED."userScope",
-             "serviceScope" = EXCLUDED."serviceScope",
-             "updatedAt" = NOW()`,
-          [databaseId, username, encrypted, userScope || null, serviceScope || null],
-        );
+        await inTransaction(pool, (client) =>
+          saveDatabaseCredentials(client, databaseId, [
+            { username, password, userScope: userScope || null, serviceScope: serviceScope || null },
+          ]));
         return { content: [{ type: "text", text: `Credentials saved for database '${databaseId}'` }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true };

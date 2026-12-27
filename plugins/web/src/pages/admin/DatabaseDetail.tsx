@@ -106,7 +106,7 @@ const SAVE_CREDENTIAL_MUTATION = `
       pUserScope: $pUserScope,
       pServiceScope: $pServiceScope
     }) {
-      databaseCredential {
+      result {
         id
         username
         userScope

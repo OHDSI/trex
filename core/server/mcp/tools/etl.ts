@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pool } from "../../db.ts";
-import { decryptSecret } from "../../auth/crypto.ts";
+import { loadDatabaseCredential } from "../../lib/database-credential.ts";
 
 declare const Deno: any;
 
@@ -64,24 +64,17 @@ export function registerEtlTools(server: McpServer) {
         }
         const db = dbResult.rows[0];
 
-        const credResult = await pool.query(
-          `SELECT username, password, password_encrypted FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-          [databaseId],
-        );
-        if (credResult.rows.length === 0) {
+        const cred = await loadDatabaseCredential(pool, databaseId);
+        if (!cred) {
           return { content: [{ type: "text", text: "Error: No credentials configured for this database" }], isError: true };
         }
-        const cred = credResult.rows[0];
-        const credPassword = cred.password_encrypted
-          ? await decryptSecret(cred.password_encrypted)
-          : cred.password;
 
         const parts: string[] = [
           `host='${escapeSql(db.host)}'`,
           `port='${escapeSql(String(db.port))}'`,
           `dbname='${escapeSql(db.databaseName)}'`,
           `user='${escapeSql(cred.username)}'`,
-          `password='${escapeSql(credPassword)}'`,
+          `password='${escapeSql(cred.password ?? "")}'`,
         ];
         if (mode === "copy_and_cdc" || mode === "cdc_only") {
           parts.push(`publication='${escapeSql(publication!)}'`);

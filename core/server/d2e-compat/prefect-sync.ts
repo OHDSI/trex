@@ -15,8 +15,7 @@
 //
 // This module restores the re-seed by calling the Prefect REST API directly (the same
 // endpoints alp-dataflow-gen-init/src/PrefectAPI.ts uses to seed the block at boot).
-// It never throws: a Prefect hiccup must not 500 the /trex/db write (mirrors how
-// syncTrexDatabaseManager degrades to a warning).
+// Failed publications are retried from the current registry.
 //
 // Writes alone were not enough, though. Nothing re-seeded the block on a plain
 // RESTART: the d2e seeder reads Trex.DatabaseManager (empty until boot's registry
@@ -30,7 +29,7 @@
 // Prefect itself may still be starting, hence the bounded retry.
 
 import { pool } from "../db.ts";
-import { decryptSecret } from "../auth/crypto.ts";
+import { recoverPassword } from "../lib/database-credential.ts";
 import { extraFields } from "./lib/attach.ts";
 
 const BLOCK_NAME = "database-credentials";
@@ -40,22 +39,6 @@ const SECRET_SLUG = "secret";
 function prefectBaseUrl(): string | null {
   const url = Deno.env.get("PREFECT_API_URL") ?? "";
   return url.length > 0 ? url.replace(/\/+$/, "") : null;
-}
-
-/** Decrypt a credential password with trex's native secret scheme, falling back to the
- *  plaintext column (scripts/tests may store plaintext) — same as dbm-sync.ts. */
-async function recoverPassword(
-  password: string | null | undefined,
-  passwordEncrypted: string | null | undefined,
-): Promise<string> {
-  if (passwordEncrypted) {
-    try {
-      return await decryptSecret(passwordEncrypted);
-    } catch {
-      /* fall through to plaintext column */
-    }
-  }
-  return password ?? "";
 }
 
 /** The flow's DAO matches dialects against "postgres"/"hana" — normalize "postgresql". */
@@ -69,105 +52,100 @@ function flowDialect(dialect: string | null | undefined): string {
  * seeder (plugins/functions/alp-dataflow-gen-init/src/types.ts transformDBCredentials)
  * so a runtime-added DB is shaped identically to the boot-seeded ones.
  */
-async function buildFlowCredentials(): Promise<any[]> {
-  const client = await pool.connect();
-  try {
-    const r = await client.query(
-      `SELECT d.id, d.host, d.port, d."databaseName" AS name, d.dialect, d.extra,
-              COALESCE(
-                json_agg(
-                  json_build_object(
-                    'username', dc.username,
-                    'password', dc.password,
-                    'password_encrypted', dc.password_encrypted,
-                    'userScope', dc."userScope",
-                    'serviceScope', dc."serviceScope"
-                  )
-                  -- Deterministic so the pick below is reproducible rather
-                  -- than whatever order the join happened to produce.
-                  ORDER BY dc."updatedAt" DESC NULLS LAST, dc.username
-                ) FILTER (WHERE dc.id IS NOT NULL),
-                '[]'::json
-              ) AS credentials
-         FROM trexdb.database d
-         LEFT JOIN trexdb.database_credential dc ON dc."databaseId" = d.id
-        WHERE d.enabled IS NOT FALSE
-        GROUP BY d.id`,
-    );
-    const out: any[] = [];
-    for (const row of r.rows) {
-      const creds: any[] = row.credentials ?? [];
-      // Several rows may share a userScope: the key is (databaseId, username,
-      // userScope), so a database can legitimately carry more than one Read or
-      // Admin user, and a stray registration adds one silently. json_agg above
-      // is unordered, so `find` would then pick an arbitrary row -- the flow
-      // block gets the wrong service user, every query fails with an
-      // authorization error, and nothing says which credential was used.
-      // Take the most recently updated, matching routes.ts and boot.ts, and say
-      // so when the choice was ambiguous.
-      const pick = (scope: string) => {
-        const matches = creds.filter((c) => c.userScope === scope);
-        if (matches.length > 1) {
-          const names = matches.map((c) => c.username).sort().join(", ");
-          console.warn(
-            `[d2e-compat] database ${row.id} has ${matches.length} ${scope} credentials (${names}); using the most recently updated. Remove the duplicates -- the others are silently unused.`,
-          );
-        }
-        return matches[0];
-      };
-      const read = pick("Read");
-      const admin = pick("Admin");
-      // deno-lint-ignore no-explicit-any
-      const extra: any = extraFields(row.extra);
-      out.push({
-        readUser: read ? read.username : null,
-        readPassword: read ? await recoverPassword(read.password, read.password_encrypted) : null,
-        adminUser: admin ? admin.username : null,
-        adminPassword: admin ? await recoverPassword(admin.password, admin.password_encrypted) : null,
-        dialect: flowDialect(row.dialect),
-        databaseName: row.name,
-        databaseCode: row.id,
-        host: row.host,
-        port: row.port,
-        encrypt: extra.encrypt ?? false,
-        validateCertificate: extra.validateCertificate ?? false,
-        sslTrustStore: extra.sslTrustStore ?? "",
-        hostnameInCertificate: extra.hostnameInCertificate ?? "",
-        enableAuditPolicies: extra.enableAuditPolicies ?? false,
-        readRole: extra.readRole ?? "",
-        // trexdb.database has no authenticationMode column; the d2e demo (postgres + HANA)
-        // authenticates with username/password, so default to Password — the flow's
-        // Literal[AuthMode] validation rejects a missing value. Matches the boot seeder.
-        authMode: "Password",
-        // BigQuery-specific fields (empty unless set in `extra`).
-        type: extra.type ?? "",
-        project_id: extra.project_id ?? "",
-        private_key_id: extra.private_key_id ?? "",
-        private_key: extra.private_key ?? "",
-        client_email: extra.client_email ?? "",
-        client_id: extra.client_id ?? "",
-        auth_uri: extra.auth_uri ?? "",
-        token_uri: extra.token_uri ?? "",
-        auth_provider_x509_cert_url: extra.auth_provider_x509_cert_url ?? "",
-        client_x509_cert_url: extra.client_x509_cert_url ?? "",
-        universe_domain: extra.universe_domain ?? "",
-        // Snowflake key-pair fields (null unless set in `extra`); the flow's
-        // Optional[...] credential model treats null as "unset".
-        warehouse: extra.warehouse ?? null,
-        snowflakeSchema: extra.schema ?? null,
-        role: extra.role ?? null,
-        privateKey: extra.privateKey ?? null,
-        privateKeyPassphrase: extra.privateKeyPassphrase ?? null,
-      });
-    }
-    return out;
-  } finally {
-    client.release();
+async function buildFlowCredentials(client: import("pg").PoolClient): Promise<any[]> {
+  const r = await client.query(
+    `SELECT d.id, d.host, d.port, d."databaseName" AS name, d.dialect, d.extra,
+            COALESCE(
+              json_agg(
+                json_build_object(
+                  'username', dc.username,
+                  'password', dc.password,
+                  'password_encrypted', dc.password_encrypted,
+                  'userScope', dc."userScope",
+                  'serviceScope', dc."serviceScope"
+                )
+                -- Deterministic so the pick below is reproducible rather
+                -- than whatever order the join happened to produce.
+                ORDER BY dc."updatedAt" DESC NULLS LAST, dc.username
+              ) FILTER (WHERE dc.id IS NOT NULL),
+              '[]'::json
+            ) AS credentials
+       FROM trexdb.database d
+       LEFT JOIN trexdb.database_credential dc ON dc."databaseId" = d.id
+      WHERE d.enabled IS NOT FALSE
+      GROUP BY d.id`,
+  );
+  const out: any[] = [];
+  for (const row of r.rows) {
+    const creds: any[] = row.credentials ?? [];
+    // Several rows may share a userScope: the key is (databaseId, username,
+    // userScope), so a database can legitimately carry more than one Read or
+    // Admin user, and a stray registration adds one silently. json_agg above
+    // is unordered, so `find` would then pick an arbitrary row -- the flow
+    // block gets the wrong service user, every query fails with an
+    // authorization error, and nothing says which credential was used.
+    // Take the most recently updated, matching routes.ts and boot.ts, and say
+    // so when the choice was ambiguous.
+    const pick = (scope: string) => {
+      const matches = creds.filter((c) => c.userScope === scope);
+      if (matches.length > 1) {
+        const names = matches.map((c) => c.username).sort().join(", ");
+        console.warn(
+          `[d2e-compat] database ${row.id} has ${matches.length} ${scope} credentials (${names}); using the most recently updated. Remove the duplicates -- the others are silently unused.`,
+        );
+      }
+      return matches[0];
+    };
+    const read = pick("Read");
+    const admin = pick("Admin");
+    // deno-lint-ignore no-explicit-any
+    const extra: any = extraFields(row.extra);
+    out.push({
+      readUser: read ? read.username : null,
+      readPassword: read ? await recoverPassword(read.password, read.password_encrypted) : null,
+      adminUser: admin ? admin.username : null,
+      adminPassword: admin ? await recoverPassword(admin.password, admin.password_encrypted) : null,
+      dialect: flowDialect(row.dialect),
+      databaseName: row.name,
+      databaseCode: row.id,
+      host: row.host,
+      port: row.port,
+      encrypt: extra.encrypt ?? false,
+      validateCertificate: extra.validateCertificate ?? false,
+      sslTrustStore: extra.sslTrustStore ?? "",
+      hostnameInCertificate: extra.hostnameInCertificate ?? "",
+      enableAuditPolicies: extra.enableAuditPolicies ?? false,
+      readRole: extra.readRole ?? "",
+      // trexdb.database has no authenticationMode column; the d2e demo (postgres + HANA)
+      // authenticates with username/password, so default to Password — the flow's
+      // Literal[AuthMode] validation rejects a missing value. Matches the boot seeder.
+      authMode: "Password",
+      // BigQuery-specific fields (empty unless set in `extra`).
+      type: extra.type ?? "",
+      project_id: extra.project_id ?? "",
+      private_key_id: extra.private_key_id ?? "",
+      private_key: extra.private_key ?? "",
+      client_email: extra.client_email ?? "",
+      client_id: extra.client_id ?? "",
+      auth_uri: extra.auth_uri ?? "",
+      token_uri: extra.token_uri ?? "",
+      auth_provider_x509_cert_url: extra.auth_provider_x509_cert_url ?? "",
+      client_x509_cert_url: extra.client_x509_cert_url ?? "",
+      universe_domain: extra.universe_domain ?? "",
+      // Snowflake key-pair fields (null unless set in `extra`); the flow's
+      // Optional[...] credential model treats null as "unset".
+      warehouse: extra.warehouse ?? null,
+      snowflakeSchema: extra.schema ?? null,
+      role: extra.role ?? null,
+      privateKey: extra.privateKey ?? null,
+      privateKeyPassphrase: extra.privateKeyPassphrase ?? null,
+    });
   }
+  return out;
 }
 
 async function pfJson(res: Response, ctx: string): Promise<any> {
-  if (!res.ok) throw new Error(`${ctx} -> ${res.status} ${await res.text()}`);
+  if (!res.ok) throw new Error(`${ctx} -> ${res.status}`);
   return await res.json();
 }
 
@@ -192,7 +170,7 @@ export interface SyncPrefectDatabaseCredentialsOptions {
 /**
  * Re-seed (create-or-update) the Prefect `database-credentials` secret block from the
  * current trexdb registry. No-op (with a warning) when PREFECT_API_URL is unset or
- * Prefect is unreachable, so the /trex/db write still succeeds.
+ * the registry is empty during boot. Report delivery failures to the caller.
  */
 export async function syncPrefectDatabaseCredentials(
   options: SyncPrefectDatabaseCredentialsOptions = {},
@@ -203,14 +181,27 @@ export async function syncPrefectDatabaseCredentials(
     return "skipped";
   }
 
-  let value: any[];
   try {
-    value = await buildFlowCredentials();
-  } catch (e) {
-    console.error(`[d2e-compat] prefect sync: failed to read trexdb registry: ${e}`);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Boot and edits on different replicas publish in registry-read order.
+      const lock = await client.query("SELECT pg_try_advisory_xact_lock(hashtext('trex.prefect.registry')) AS acquired");
+      if (!lock.rows[0].acquired) return "failed";
+      const value = await buildFlowCredentials(client);
+      return await sendCredentials(base, value, options);
+    } finally {
+      await client.query("ROLLBACK").then(() => client.release(), () => client.release(true));
+    }
+  } catch {
+    console.error("[d2e-compat] unable to publish the database registry");
     return "failed";
   }
+}
 
+async function sendCredentials(base: string, value: any[], options: SyncPrefectDatabaseCredentialsOptions): Promise<ReseedOutcome> {
+  const request = (url: string, init: RequestInit) =>
+    fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(10000) });
   if (options.skipWhenEmpty && value.length === 0) {
     console.log(
       "[d2e-compat] trexdb registry has no databases — leaving Prefect " +
@@ -221,13 +212,13 @@ export async function syncPrefectDatabaseCredentials(
 
   try {
     const blockType = await pfJson(
-      await fetch(`${base}/block_types/slug/${SECRET_SLUG}`, { headers: JSON_HEADERS }),
+      await request(`${base}/block_types/slug/${SECRET_SLUG}`, { headers: JSON_HEADERS }),
       "get secret block type",
     );
     const blockTypeId = blockType.id;
 
     const schemas = await pfJson(
-      await fetch(`${base}/block_schemas/filter`, {
+      await request(`${base}/block_schemas/filter`, {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({ block_schemas: { block_type_id: { any_: [blockTypeId] } } }),
@@ -239,7 +230,7 @@ export async function syncPrefectDatabaseCredentials(
     const codes = value.map((v) => v.databaseCode).join(", ");
     // Trailing slash is required: Prefect's FastAPI redirects POST /block_documents →
     // /block_documents/ with a 307, which not every client re-issues with the body.
-    const createRes = await fetch(`${base}/block_documents/`, {
+    const createRes = await request(`${base}/block_documents/`, {
       method: "POST",
       headers: JSON_HEADERS,
       body: JSON.stringify({
@@ -255,23 +246,23 @@ export async function syncPrefectDatabaseCredentials(
       return "written";
     }
     if (createRes.status !== 409) {
-      throw new Error(`create block -> ${createRes.status} ${await createRes.text()}`);
+      throw new Error(`create block -> ${createRes.status}`);
     }
 
     // Block already exists — look up its id and PATCH the data in place.
     const existing = await pfJson(
-      await fetch(`${base}/block_types/slug/${SECRET_SLUG}/block_documents/name/${BLOCK_NAME}`, {
+      await request(`${base}/block_types/slug/${SECRET_SLUG}/block_documents/name/${BLOCK_NAME}`, {
         headers: JSON_HEADERS,
       }),
       "lookup existing block",
     );
-    const patchRes = await fetch(`${base}/block_documents/${existing.id}`, {
+    const patchRes = await request(`${base}/block_documents/${existing.id}`, {
       method: "PATCH",
       headers: JSON_HEADERS,
       body: JSON.stringify({ block_schema_id: blockSchemaId, data: { value }, merge_existing_data: false }),
     });
     if (!patchRes.ok) {
-      throw new Error(`update block -> ${patchRes.status} ${await patchRes.text()}`);
+      throw new Error(`update block -> ${patchRes.status}`);
     }
     console.log(`[d2e-compat] updated Prefect '${BLOCK_NAME}' with ${value.length} database(s): [${codes}]`);
     return "written";

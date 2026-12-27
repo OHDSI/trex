@@ -303,6 +303,14 @@ jobs:
           for f in $(ls core/server/agents/migrations/V*.sql | sort -V); do
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+      - name: Database credentials (live DB, every core migration)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE credential_test'
+          export CREDENTIAL_TEST_DATABASE_URL="${DATABASE_URL%/*}/credential_test"
+          for f in $(ls core/schema/V*.sql | sort -V); do
+            psql "$CREDENTIAL_TEST_DATABASE_URL" -q -1 -v ON_ERROR_STOP=1 -f "$f"
+          done
+          cd core/server && deno test --no-check --allow-all lib/database-credential.test.ts
       # --no-check like the gbrain-worker/claw legs below: the deno workspace
       # root is core/ (its deno.json declares the workspace, so its
       # nodeModulesDir wins) and TYPE-REFERENCE directives from npm packages
