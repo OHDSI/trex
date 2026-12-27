@@ -12,7 +12,7 @@
 // Boot must never fail because WebAPI could not start: builds without the
 // extension, or arches where it will not load, still have to serve.
 
-declare const Trex: any;
+import { withTrexDb } from "./lib/trex-db.ts";
 
 export const WEBAPI_NATIVE_ENABLED =
   (Deno.env.get("WEBAPI_NATIVE_ENABLED") ?? "true") !== "false";
@@ -138,7 +138,6 @@ export async function startNativeWebApi(): Promise<void> {
   await waitForOidcDiscovery(log, err);
 
   try {
-    const conn = new Trex.TrexDB("memory");
     // trex_webapi_start is the primary name; webapi.trex builds from before the
     // trex_ rename only register webapi_start. A NEW core routinely runs
     // against an OLD extension (the e2e job rebundles this branch's core into a
@@ -166,7 +165,7 @@ export async function startNativeWebApi(): Promise<void> {
     let lastErr: Error | undefined;
     for (const sql of attempts) {
       try {
-        startRows = await conn.execute(sql, []);
+        startRows = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         lastErr = undefined;
         break;
       } catch (e) {

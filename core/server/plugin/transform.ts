@@ -51,6 +51,7 @@ function getPgPool(): InstanceType<typeof Pool> | null {
 }
 
 import { escapeSql, escapeSqlIdentifier } from "../lib/sql.ts";
+import { withTrexDb } from "../lib/trex-db.ts";
 
 function escapeCsvField(val: unknown): string {
   if (val === null || val === undefined) return "";
@@ -101,7 +102,6 @@ export function addTransformPlugin(
     }
 
     try {
-      const conn = new Trex.TrexDB("memory");
       // The transform extension creates the materialized table in a single
       // schema whose name is the literal `${destDb}.${destSchema}` string —
       // run.rs uses the schema arg verbatim (no catalog/schema split). So the
@@ -113,7 +113,7 @@ export function addTransformPlugin(
       const tableFqn = `"${escapeSqlIdentifier(schemaName)}"."${escapeSqlIdentifier(endpoint.modelName)}"`;
 
       if (format === "csv") {
-        const result = await conn.execute(`SELECT * FROM ${tableFqn}`, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(`SELECT * FROM ${tableFqn}`, []));
         const rows: any[] = result?.rows || result || [];
         if (rows.length === 0) {
           res.setHeader("Content-Type", "text/csv");
@@ -133,7 +133,7 @@ export function addTransformPlugin(
         // Build an Arrow IPC stream client-side from row-objects.
         // Trex.TrexDB's Deno binding has no native toArrow() API, so we use
         // apache-arrow (npm) to serialize SELECT * rows into IPC stream format.
-        const result = await conn.execute(`SELECT * FROM ${tableFqn}`, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(`SELECT * FROM ${tableFqn}`, []));
         const rows: any[] = result?.rows || result || [];
         res.setHeader("Content-Type", "application/vnd.apache.arrow.stream");
         res.setHeader("Content-Disposition", `attachment; filename="${endpoint.modelName}.arrow"`);
@@ -148,7 +148,7 @@ export function addTransformPlugin(
         const ipc = tableToIPC(table, "stream");
         res.send(Buffer.from(ipc.buffer, ipc.byteOffset, ipc.byteLength));
       } else {
-        const result = await conn.execute(`SELECT * FROM ${tableFqn}`, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(`SELECT * FROM ${tableFqn}`, []));
         const rows = result?.rows || result || [];
         res.setHeader("Content-Type", "application/json");
         res.json(rows);
@@ -200,9 +200,8 @@ export async function registerTransformEndpoints(
 
   clearEndpointScopes(plugin);
 
-  const conn = new Trex.TrexDB("memory");
   const sql = `SELECT * FROM trex_transform_compile('${escapeSql(plugin.projectPath)}')`;
-  const result = await conn.execute(sql, []);
+  const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
   const rows: any[] = result?.rows || result || [];
 
   const newEndpoints = new Map<string, RegisteredEndpoint>();

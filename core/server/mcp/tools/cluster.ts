@@ -1,9 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-declare const Trex: any;
 
 import { escapeSql } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerClusterTools(server: McpServer) {
   server.tool(
@@ -12,8 +12,7 @@ export function registerClusterTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM trex_db_nodes()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_nodes()", []));
         const rows = result?.rows || result || [];
         const nodes = rows.map((r: any) => ({
           nodeId: r.node_id || r[0] || "",
@@ -35,8 +34,7 @@ export function registerClusterTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM trex_db_services()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_services()", []));
         const rows = result?.rows || result || [];
         const services = rows.map((r: any) => ({
           nodeName: r.node_name || r[0] || "",
@@ -60,8 +58,7 @@ export function registerClusterTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM trex_db_cluster_status()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_cluster_status()", []));
         const rows = result?.rows || result || [];
         if (rows.length === 0) {
           return { content: [{ type: "text", text: "No cluster status available (single-node mode or cluster not initialized)" }] };
@@ -89,9 +86,8 @@ export function registerClusterTools(server: McpServer) {
     },
     async ({ extension, config }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT trex_db_start_service('${escapeSql(extension)}', '${escapeSql(config)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_db_start_service || "Service started";
         return { content: [{ type: "text", text: message }] };
@@ -109,9 +105,8 @@ export function registerClusterTools(server: McpServer) {
     },
     async ({ extension }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT trex_db_stop_service('${escapeSql(extension)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_db_stop_service || "Service stopped";
         return { content: [{ type: "text", text: message }] };
@@ -130,14 +125,13 @@ export function registerClusterTools(server: McpServer) {
     },
     async ({ extension, config }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         try {
-          await conn.execute(`SELECT trex_db_stop_service('${escapeSql(extension)}')`, []);
+          await withTrexDb("memory", (conn) => conn.execute(`SELECT trex_db_stop_service('${escapeSql(extension)}')`, []));
         } catch {
           // Service may not be running — starting is still valid.
         }
         const sql = `SELECT trex_db_start_service('${escapeSql(extension)}', '${escapeSql(config)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_db_start_service || "Service restarted";
         return { content: [{ type: "text", text: message }] };
@@ -155,8 +149,7 @@ export function registerClusterTools(server: McpServer) {
     },
     async ({ extensionName }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        await conn.execute(`LOAD '${escapeSql(extensionName)}'`, []);
+        await withTrexDb("memory", (conn) => conn.execute(`LOAD '${escapeSql(extensionName)}'`, []));
         return { content: [{ type: "text", text: `Extension '${extensionName}' loaded` }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true };
