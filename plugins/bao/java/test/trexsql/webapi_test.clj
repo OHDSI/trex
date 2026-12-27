@@ -226,6 +226,31 @@
     (let [stream (java.io.ByteArrayInputStream. (.getBytes "{\"x\":1}"))]
       (is (= "{\"x\":1}" (#'webapi/normalize-proxy-body stream))))))
 
+;; Cache files are named after the sanitized source key, so a UUID-keyed
+;; source must still be recognised as the owner of its cache.
+(deftest list-cache-files-orphaned-test
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                       "cache-files" (make-array java.nio.file.attribute.FileAttribute 0)))
+        keys #{"a0000000-1111-2222-3333-444444444444"
+               "90000000-1111-2222-3333-444444444444"
+               "plain_key"}
+        codes ["a0000000_1111_2222_3333_444444444444"
+               "_90000000_1111_2222_3333_444444444444"
+               "plain_key"
+               "b0000000_1111_2222_3333_444444444444"]
+        files (mapv #(java.io.File. dir (str % ".db")) codes)]
+    (try
+      (run! #(spit % "x") files)
+      (with-redefs [webapi/find-source-by-key (fn [k] (when (keys k) {:source-key k}))
+                    trexsql.datamart/is-attached? (fn [_ _] false)]
+        (let [listed (get-in (#'webapi/handle-list-cache-files :db {:cachePath (.getPath dir)})
+                             [:body :files])]
+          (is (= (zipmap codes [false false false true])
+                 (into {} (map (juxt :databaseCode :orphaned)) listed)))))
+      (finally
+        (run! #(.delete ^java.io.File %) files)
+        (.delete dir)))))
+
 ;; Live-preview queue (cache/count, cache/inclusion): overlapping previews
 ;; wait for a slot instead of failing with `session <n> busy`.
 

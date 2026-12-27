@@ -192,6 +192,18 @@
         (str "_" sanitized)
         sanitized))))
 
+(defn- find-source-by-database-code
+  "Source whose cache is stored under database-code, or nil. Undoes
+   sanitize-database-code by trying the keys that could have produced the code;
+   a key mixing hyphens and underscores can't be recovered."
+  [database-code]
+  (let [unprefixed (str/replace database-code #"^_(?=\d)" "")]
+    (->> [database-code unprefixed]
+         (mapcat (fn [k] [k (str/replace k "_" "-")]))
+         distinct
+         (filter #(= database-code (sanitize-database-code %)))
+         (some find-source-by-key))))
+
 (defn- validate-database-code
   "Validate database-code for safe use. Returns nil if valid, error message if invalid."
   [database-code]
@@ -468,7 +480,7 @@
                          database-code (subs file-name 0 (- (count file-name) 3))
                          protected? (contains? protected-cache-files file-name)
                          source (when-not protected?
-                                  (try (find-source-by-key database-code)
+                                  (try (find-source-by-database-code database-code)
                                        (catch Exception _ nil)))]
                      {:fileName file-name
                       :databaseCode database-code
