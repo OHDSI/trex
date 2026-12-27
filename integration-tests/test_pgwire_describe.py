@@ -254,3 +254,20 @@ def test_pipeline_and_batches(conn):
 def test_long_result_is_described_once(conn):
     rows = conn.execute("SELECT i, i::VARCHAR FROM range(%s) t(i)", (5000,), binary=True).fetchall()
     assert rows[-1] == (4999, "4999") and len(rows) == 5000
+
+
+def test_cached_omop_queries_match_across_protocols(node):
+    """A fresh analytics session can describe and read data built by the cache job."""
+    with _connect(node) as writer:
+        writer.execute("CREATE SCHEMA other.cdm")
+        writer.execute("CREATE TABLE other.cdm.person (person_id BIGINT, gender_concept_id INTEGER)")
+        writer.execute("INSERT INTO other.cdm.person VALUES (1, 8507), (2, 8532), (3, 8532)")
+        writer.execute("CREATE TEMP TABLE job_results AS SELECT 42 AS n")
+    with _connect(node) as reader:
+        query = ("SELECT gender_concept_id, count(*) AS n FROM other.cdm.person "
+                 "WHERE person_id >= {} GROUP BY gender_concept_id ORDER BY gender_concept_id")
+        expected = [(8507, 1), (8532, 2)]
+        assert reader.execute(query.format(1)).fetchall() == expected
+        assert _describe(reader, query.format("$1")) == ([20], [("gender_concept_id", 23), ("n", 20)])
+        assert reader.execute(query.format("%s"), (1,), binary=True).fetchall() == expected
+        assert reader.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'job_results'").fetchone() == (0,)
