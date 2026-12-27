@@ -53,18 +53,6 @@ Protocol facts this suite relies on (see core/server/realtime/*.ts):
     (see ``core/server/auth/jwt.ts`` / ``api-keys.ts``) — fetched here via a
     direct DB query rather than a stack-internal env var.
 
-Known gotcha exercised deliberately by ``test_private_channel_denied``:
-``core/server/realtime/migrations/V1__realtime_schema.sql`` does NOT enable
-row level security on ``realtime.messages`` by default (comment: "RLS on
-realtime.messages is added by later tasks") — without RLS enabled, private
-channels would be readable by anyone (base GRANT SELECT covers all app
-roles). That test enables RLS itself (idempotent) to exercise the
-authorization path, matching the precedent already set by
-``core/server/realtime/authz.test.ts``. Because ``ALTER TABLE ... ENABLE ROW
-LEVEL SECURITY`` isn't undone afterward (same as that existing test), this is
-a one-way change to whatever DB the suite runs against — acceptable for a
-disposable/dev stack, called out here for visibility.
-
 Run (once a stack is up): ``cd integration-tests && python -m pytest
 test_realtime_standalone.py -v`` (or ``make test-realtime``).
 """
@@ -641,14 +629,7 @@ def test_presence_sync(admin_token):
 # -----------------------------------------------------------------------------
 
 
-async def _test_private_channel_denied(admin_token, db):
-    # RLS on realtime.messages is not enabled by default (see module docstring);
-    # enable it here so the absence of a matching SELECT policy actually denies,
-    # matching the precedent set by core/server/realtime/authz.test.ts. This is
-    # a one-way change to the target DB (idempotent to re-run, not undone).
-    cur = db.cursor()
-    cur.execute("ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY")
-
+async def _test_private_channel_denied(admin_token):
     name = f"denied-{uuid.uuid4().hex[:8]}"  # unique -> no existing policy matches it
     topic = rt_topic(name)
     phx = await connect(admin_token)
@@ -660,8 +641,8 @@ async def _test_private_channel_denied(admin_token, db):
         await phx.close()
 
 
-def test_private_channel_denied(admin_token, db):
-    asyncio.run(_test_private_channel_denied(admin_token, db))
+def test_private_channel_denied(admin_token):
+    asyncio.run(_test_private_channel_denied(admin_token))
 
 
 # -----------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import type { RealtimeSocket } from "./socket.ts";
-import { registerChannelEventHandler } from "./socket.ts";
+import { registerChannelEventHandler, tokenExpired } from "./socket.ts";
 import { reply, type PhoenixMessage } from "./protocol.ts";
 
 export interface PgChangesBinding {
@@ -14,8 +14,11 @@ let nextBindingId = 1;
 // Schemas we've already warned about for rejected wildcard bindings (one warn each).
 const warnedWildcardSchemas = new Set<string>();
 
+// Holds public and private channels alike; broadcastToTopic keeps the two apart.
 export const channelsByTopic = new Map<string, Set<Channel>>();
 export const onJoinHooks: Array<(ch: Channel) => Promise<void>> = [];
+// Run for every joined channel when the socket's token is replaced; a throw closes it.
+export const onRefreshHooks: Array<(ch: Channel) => Promise<void>> = [];
 export const onLeaveHooks: Array<(ch: Channel) => Promise<void>> = [];
 
 export class Channel {
@@ -26,6 +29,8 @@ export class Channel {
   // Write permission for a private channel, resolved by the authz join hook and
   // read by the WS broadcast handler to gate fan-out. Undefined for public channels.
   canWrite?: boolean;
+  canReadPresence?: boolean;
+  canWritePresence?: boolean;
   broadcastCfg: { self: boolean; ack: boolean };
   presenceKey: string;
   bindings: PgChangesBinding[] = [];
@@ -73,22 +78,50 @@ export class Channel {
     this.socket.send({ topic: this.topic, event, payload, ref: null, join_ref: this.joinRef });
   }
 
+  /** Re-evaluate the channel against the socket's current claims. Throws when denied. */
+  async refresh(): Promise<void> {
+    for (const hook of onRefreshHooks) await hook(this);
+  }
+
+  /** Server-initiated close: tell the client why, then stop serving the channel. */
+  close(message: string): void {
+    if (this.socket.channels.get(this.topic) !== this) return; // already left or rejoined
+    this.send("system", { status: "error", extension: "system", message, channel: this.subTopic });
+    this.send("phx_close", {});
+    this.teardown();
+  }
+
   teardown(): void {
     channelsByTopic.get(this.topic)?.delete(this);
-    this.socket.channels.delete(this.topic);
+    if (this.socket.channels.get(this.topic) === this) this.socket.channels.delete(this.topic);
     for (const hook of onLeaveHooks) void hook(this).catch((e) => console.error("[realtime] leave hook:", e));
   }
 }
 
 export async function _handleJoin(sock: RealtimeSocket, msg: PhoenixMessage): Promise<void> {
   sock.channels.get(msg.topic)?.teardown(); // rejoin replaces
-  const ch = new Channel(sock, msg);
+  let ch: Channel | undefined;
   try {
+    // realtime-js sends the user's token with the join; the socket itself was
+    // opened with the project key.
+    const token = msg.payload?.access_token;
+    if (typeof token === "string" && token !== "" && token !== sock.token) await sock.setToken(token);
+    let claims = sock.claims;
+    ch = new Channel(sock, msg);
     for (const hook of onJoinHooks) await hook(ch);
+    // The token may have been replaced while the hooks were pending.
+    while (claims !== sock.claims) {
+      claims = sock.claims;
+      await ch.refresh();
+    }
+    if (tokenExpired(claims)) throw new Error("access token has expired");
+    if (sock.closed) throw new Error("socket closed");
   } catch (e) {
+    ch?.teardown();
     sock.send(reply(msg, "error", { reason: e instanceof Error ? e.message : String(e) }));
     return;
   }
+  sock.channels.get(ch.topic)?.teardown(); // a concurrent join of the same topic
   let set = channelsByTopic.get(ch.topic);
   if (!set) channelsByTopic.set(ch.topic, set = new Set());
   set.add(ch);

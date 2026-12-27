@@ -61,3 +61,21 @@ Deno.test("private channel: write-authorized sender (canWrite=true) broadcast is
     payload: { type: "broadcast", event: "cursor", payload: { x: 1 } } });
   assertEquals(b.sent.filter((m: any) => m.event === "broadcast").length, 1);
 });
+
+Deno.test("public and private channels of one topic are separate", async () => {
+  const pub = fakeSocket(), priv = fakeSocket();
+  await join(pub, "realtime:bcsplit", { broadcast: { self: true } });
+  await join(priv, "realtime:bcsplit", { broadcast: { self: true } });
+  const ch = priv.channels.get("realtime:bcsplit");
+  ch.isPrivate = true; ch.canWrite = true;
+  const counts = () => [pub, priv].map((s) => s.sent.filter((m: any) => m.event === "broadcast").length);
+  const frame = { topic: "realtime:bcsplit", event: "broadcast", ref: "5", payload: { type: "broadcast", event: "e", payload: {} } };
+
+  await _handleBroadcast(pub, frame);
+  assertEquals(counts(), [1, 0]);
+  await _handleBroadcast(priv, frame);
+  assertEquals(counts(), [1, 1]);
+  assertEquals(broadcastToTopic("realtime:bcsplit", "broadcast", {}), 1);
+  assertEquals(broadcastToTopic("realtime:bcsplit", "broadcast", {}, { private: true }), 1);
+  assertEquals(counts(), [2, 2]);
+});

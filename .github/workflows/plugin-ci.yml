@@ -270,7 +270,7 @@ jobs:
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE triage_test'
           TRIAGE_TEST_DATABASE_URL="${DATABASE_URL%/*}/triage_test" deno test --no-config --node-modules-dir=manual --import-map deno.json --allow-all triage/
-      - name: Verify realtime replication and subscription lifecycle
+      - name: Verify realtime channels, replication and subscription lifecycle
         working-directory: core/server
         env:
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:55473/postgres
@@ -286,7 +286,7 @@ jobs:
           for migration in realtime/migrations/V*.sql; do
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$migration"
           done
-          deno test --no-check --allow-all realtime/{replication,e2e,migrations,subscriptions}.test.ts
+          deno test --no-check --allow-all realtime/
       - name: Prepare test database (trexdb schema, memory import-state table, agents schema)
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
