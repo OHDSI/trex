@@ -7,6 +7,8 @@ import cors from "cors";
 import { BASE_PATH } from "./config.ts";
 import { pool } from "./db.ts";
 import { mountReleases } from "./releases/routes.ts";
+import { mountTriage } from "./triage/routes.ts";
+import { discord as notifyTriage } from "./releases/discord.ts";
 import { AGENT_MOUNTS } from "./plugin/agents.ts";
 import { authRouter } from "./auth/auth-router.ts";
 import { ensureAuthKeys, invalidateAuthKeysCache } from "./auth/api-keys.ts";
@@ -141,6 +143,10 @@ const stopReleases = mountReleases(app, pool, () => {
   return (live?.xenv as { _shared?: Record<string, string> })?._shared ?? {};
 });
 server.once("close", stopReleases);
+server.once("close", mountTriage(app, pool, () => AGENT_MOUNTS.has("@trex/triage/triage"), async (channel, content) => {
+  const env = AGENT_MOUNTS.get("@trex/claw/claw")?.live.xenv as { _shared?: Record<string, string> } | undefined;
+  await notifyTriage(env?._shared ?? {}, channel, { content });
+}));
 
 // Public settings endpoint — no auth required, only whitelisted keys
 const PUBLIC_SETTING_KEYS = ["auth.selfRegistration", "auth.anonKey"];
