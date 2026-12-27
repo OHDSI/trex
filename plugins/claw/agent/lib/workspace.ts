@@ -42,10 +42,17 @@ export async function readCoderFile(
   const roots = appId && codeSessionId
     ? [`${appRoot}/.worktrees/${safe(codeSessionId)}`, appRoot]
     : [appRoot];
+  // A link the coder made may point anywhere: read only what really is inside
+  // the app's directory, and only if that directory is where it should be.
+  const base = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
+  const realRoot = await Deno.realPath(base).then((b) => `${b}${appRoot.slice(base.length)}`).catch(() => null);
+  if (!realRoot) return null;
   for (const root of roots) {
     try {
       const path = `${root}/${rel}`;
-      return { bytes: await Deno.readFile(path), path };
+      const real = await Deno.realPath(path);
+      if (!real.startsWith(`${realRoot}/`)) continue;
+      return { bytes: await Deno.readFile(real), path };
     } catch { /* not under this root — try the next */ }
   }
   return null;

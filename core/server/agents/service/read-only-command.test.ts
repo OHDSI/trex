@@ -1,5 +1,5 @@
 import { assertEquals } from "jsr:@std/assert";
-import { isReadOnlyCommand } from "./read-only-command.ts";
+import { isReadOnlyCommand, readOnlyCommandToRun } from "./read-only-command.ts";
 
 // Approved without the reviewer. Most are shapes taken from a devx coder's
 // real gated calls.
@@ -27,7 +27,6 @@ const READ_ONLY = [
   "git remote -v",
   "git remote get-url origin",
   "git stash list",
-  "git -C ../other status",
   "git --no-pager log -1",
   "git blame -L 10,20 src/a.ts",
   "git merge-base HEAD origin/develop",
@@ -55,7 +54,7 @@ const READ_ONLY = [
   "wc -l src/a.ts src/b.ts",
   "pwd",
   "echo done",
-  "cd core/server && git status",
+  "cd core/server && ls",
   "git status && git log --oneline -5",
   "git diff --stat; git status",
   "git log --oneline | head -5",
@@ -176,6 +175,10 @@ const NOT_READ_ONLY = [
   "git -c diff.external=x diff",
   "git --exec-path=/tmp log",
   "git --git-dir=/tmp/x log",
+  "git -C ../other status",
+  "cd core/server && git status",
+  "git log --show-signature",
+  "git log --format=%G?",
   "git -p log",
   "git --paginate log",
   "git log --output=out.txt",
@@ -247,4 +250,57 @@ Deno.test("isReadOnlyCommand leaves anything that writes, runs or expands to the
 
 Deno.test("isReadOnlyCommand leaves a very long command to the reviewer", () => {
   assertEquals(isReadOnlyCommand("cat " + "a ".repeat(2_000)), false);
+});
+
+Deno.test("readOnlyCommandToRun leaves a command without git unchanged", () => {
+  assertEquals(readOnlyCommandToRun("cat a | head"), "cat a | head");
+});
+
+Deno.test("readOnlyCommandToRun runs git without repository-configured programs, keeping existing git config entries", async () => {
+  const dir = await Deno.makeTempDir();
+  const sh = async (script: string, cwd = `${dir}/repo`, env: Record<string, string> = {}) => {
+    const o = await new Deno.Command("sh", {
+      args: ["-c", script],
+      cwd,
+      clearEnv: true,
+      env: { PATH: Deno.env.get("PATH")!, HOME: dir, ...env },
+    }).output();
+    return { code: o.code, out: new TextDecoder().decode(o.stdout), err: new TextDecoder().decode(o.stderr) };
+  };
+  try {
+    await Deno.mkdir(`${dir}/repo`);
+    const note = (name: string) => `'sh -c "echo ${name} >> ${dir}/log; cat \\$1 2>/dev/null" -'`;
+    const setup = await sh(`
+      git init -q . && git config user.email a@example.com && git config user.name a
+      echo 'x diff=d filter=f' > .gitattributes && echo a > x && git add . && git commit -qm first
+      git config diff.d.textconv ${note("textconv")}
+      git config diff.external ${note("external")}
+      git config core.fsmonitor ${note("fsmonitor")}
+      git config filter.f.clean ${note("clean")}
+      git config filter.f.required true
+      git init -q --bare inner
+      echo b >> x`);
+    assertEquals(setup.code, 0, setup.err);
+
+    for (const command of ["git status --short", "git diff", "git log -p", "git show", "git blame x", "git --no-pager diff"]) {
+      assertEquals(isReadOnlyCommand(command), true, command);
+      const r = await sh(readOnlyCommandToRun(command));
+      assertEquals([command, r.code, r.err], [command, 0, ""]);
+      assertEquals(r.out.length > 0, true, command);
+    }
+    assertEquals(await Deno.stat(`${dir}/log`).then(() => "ran", () => "not run"), "not run");
+
+    const inBare = await sh(readOnlyCommandToRun("git log"), `${dir}/repo/inner`);
+    assertEquals(inBare.code !== 0, true);
+
+    // Entries the environment already carries stay in effect.
+    const kept = await sh(`${readOnlyCommandToRun("git status")} >/dev/null; command git config user.name; command git config safe.bareRepository`, undefined, {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "user.name",
+      GIT_CONFIG_VALUE_0: "from-env",
+    });
+    assertEquals(kept.out, "from-env\nexplicit\n");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });

@@ -57,7 +57,8 @@ provider changes gating behaviour with no other configuration change:**
   `postApprovalGates`). A human's decision reaches the coder via the
   `resolveCoderApproval` tool, which calls `code-session.ts`'s
   `resolveCodeApproval` (`POST .../approval`) and then re-attaches the stream
-  to collect the rest of the turn — nothing is auto-approved.
+  to collect the rest of the turn — nothing is auto-approved. An approval is
+  relayed only when the thread's own messages show that a teammate gave it.
   `lib/code-route.ts:routeCodeTurn` even asks the pending-approval endpoint
   directly on reconnect, so a gate published while claw wasn't attached is
   never silently missed.
