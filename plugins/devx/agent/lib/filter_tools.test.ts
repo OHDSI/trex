@@ -177,3 +177,14 @@ Deno.test("filterTools: profile=channel withholds the channel-denied tools and t
     assertEquals(filterTools(name, READ_ONLY_DEF, browser), true);
   }
 });
+
+Deno.test("triage never exposes interactive, deferred, or delegation tools", async () => {
+  const ctx = fakeHookCtx({ triage: true });
+  for (const tool of ["Read", "Bash", "agent", "skill", "ToolSearch", "GitPush", "CronCreate"]) {
+    assertEquals(filterTools(tool, READ_ONLY_DEF, ctx), false);
+  }
+  assertEquals(await agentConfig.resolveEngine?.(ctx), undefined);
+  const restricted = fakeHookCtx({ triage: true }, "triage-restricted");
+  restricted.sql = scopeSql({ tool_allowlist_declared: true, tool_allowlist: [] });
+  assert((await agentConfig.buildInstructions?.("do not inherit", restricted))?.includes("restricted coding agent"));
+});
