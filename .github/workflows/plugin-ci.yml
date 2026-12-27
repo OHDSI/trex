@@ -1742,6 +1742,17 @@ jobs:
           bash ../scripts/ci/resolve-d2e.sh
           git submodule update --init --recursive
 
+      # D2E 8779cc5 fixed a UI5 race that left Entry/Exit enabled for
+      # later screenshots. Older complete image sets still use the original
+      # spec. Backport only to that exact file and leave newer suites intact.
+      - name: Apply upstream D2E cohort cleanup to affected checkouts
+        working-directory: d2e
+        run: |
+          spec=tests/e2e/tests/09-patient-analytics/cohort-entry-and-exit.spec.ts
+          if [[ -f "$spec" && "$(git hash-object "$spec")" == f035647763fb5f07f988ebdf23cfa4c7244eef32 ]]; then
+            git apply "$GITHUB_WORKSPACE/scripts/ci/d2e-cohort-cleanup.patch"
+          fi
+
       - name: Setup D2E
         working-directory: d2e
         run: npm install
