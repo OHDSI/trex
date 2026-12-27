@@ -42,6 +42,10 @@ and Supabase use). The `trexdb` RLS policies — keyed on
 - `authenticated` users see only rows their RLS policies allow (e.g. their own
   `user` / `session` / `account` rows).
 - `service_role` (admins, service-role apikey) has `BYPASSRLS` and sees all rows.
+  If the `DATABASE_URL` role could not grant `BYPASSRLS` (see
+  [Docker Deployment](../deployment/docker#managed-postgres)), it sees the rows
+  the policies allow: every `trexdb` row for admins, but not the rows of your own
+  tables that have row level security and no policy for `service_role`.
 - `anon` has schema usage but no table privileges, so unauthenticated requests
   reach the endpoint but read no data.
 
