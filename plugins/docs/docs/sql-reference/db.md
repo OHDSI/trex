@@ -393,6 +393,10 @@ values taken from the JSON config:
 **Returns:** VARCHAR — a status message. Unknown extensions, invalid JSON and
 start failures are reported in the returned string rather than raised.
 
+If `config` equals what [`trex_db_services()`](#trex_db_services) lists for a
+service this node started, the node uses its full original config, so a restart
+needs no credentials. Any other `config` must be complete.
+
 :::caution
 The SQL that `trex_db_start_service` generates for `flight`, `chdb`, `etl`
 and the `distributed-*` services calls legacy function names
@@ -405,7 +409,7 @@ function instead (`trex_db_flight_start`, [`trex_chdb_start`](chdb),
 :::
 
 ```sql
-SELECT trex_db_start_service('pgwire', '{"host": "0.0.0.0", "port": 5432}');
+SELECT trex_db_start_service('pgwire', '{"host": "0.0.0.0", "port": 5432, "password": "<password>"}');
 ```
 
 ### `trex_db_stop_service(extension)`
@@ -616,7 +620,12 @@ List all running services across the cluster.
 | port | VARCHAR | Service port |
 | status | VARCHAR | Running status |
 | uptime_seconds | VARCHAR | Service uptime |
-| config | VARCHAR | JSON configuration |
+| config | VARCHAR | Published part of the JSON configuration |
+
+Nodes share only selected config fields, such as `host`, `port`, `data_path`,
+`pipeline_name` and the batch and retry settings. All other fields, including
+`password`, `db_credentials`, `token` and `connection_string`, stay on the node
+that runs the service.
 
 ```sql
 SELECT * FROM trex_db_services();

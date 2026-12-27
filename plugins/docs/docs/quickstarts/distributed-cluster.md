@@ -33,7 +33,8 @@ own Trex catalog.
 
 ## 2. Compose file
 
-Create `docker-compose.cluster.yml` in the repository root:
+Add a password for the pgwire endpoint to `.env` in the repository root as
+`PGWIRE_PASSWORD=...`, then create `docker-compose.cluster.yml` there:
 
 ```yaml
 x-swarm-config: &swarm-config
@@ -45,7 +46,7 @@ x-swarm-config: &swarm-config
         "extensions":[
           {"name":"flight","config":{"host":"0.0.0.0","port":50051}},
           {"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server/index.eszip","event_worker_path":"/usr/src/core/event/index.eszip"}},
-          {"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
+          {"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"${PGWIRE_PASSWORD}"}}
         ]},
       "node-2":{
         "gossip_addr":"node-2:4200","data_node":true,
@@ -147,7 +148,7 @@ Connect to node-1's pgwire endpoint (the password is the one in its `pgwire`
 config; the user name is not checked) and inspect the cluster:
 
 ```bash
-PGPASSWORD=change-me psql -h localhost -p 5433 -U trex -d main \
+PGPASSWORD='<PGWIRE_PASSWORD>' psql -h localhost -p 5433 -U trex -d main \
   -c "SELECT * FROM trex_db_nodes();"
 ```
 

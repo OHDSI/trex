@@ -110,7 +110,7 @@ to the analytical engine and PostgreSQL pool.
 | `runPluginMigrations(pluginName)` | `RunMigrationResult!` | Run pending migrations for one or all plugins. |
 | `startService(extension, config)` | `ServiceActionResult!` | Start a service extension. |
 | `stopService(extension)` | `ServiceActionResult!` | Stop a service extension. |
-| `restartService(extension, config)` | `ServiceActionResult!` | Restart a service extension. |
+| `restartService(extension, config)` | `ServiceActionResult!` | Restart a service extension. Pass the `config` listed by `trexServices` to keep the current one. |
 | `testDatabaseConnection(databaseId)` | `TestConnectionResult!` | Smoke-test a federated database config. |
 | `reloadSsoProviders` | `Boolean!` | No-op kept for compatibility (SSO providers are read from the database on each request). |
 | `startEtlPipeline(...)` | `EtlActionResult!` | Start an ETL pipeline via the etl extension. |

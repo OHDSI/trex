@@ -12,7 +12,7 @@ It assumes you've completed [Quickstart: Deploy](deploy), including giving
 pgwire a password, and have a `psql` session against the pgwire endpoint:
 
 ```bash
-PGPASSWORD=change-me psql -h localhost -p 5433 -U trex -d main
+PGPASSWORD='<PGWIRE_PASSWORD>' psql -h localhost -p 5433 -U trex -d main
 ```
 
 You also need a reachable Postgres database. The default Trex stack ships one

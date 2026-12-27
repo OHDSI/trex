@@ -78,7 +78,7 @@ cluster, plus a per-node `SWARM_NODE` env var that picks its identity:
       "roles": ["scheduler"],
       "extensions": [
         {"name":"trexas","config":{"host":"0.0.0.0","port":8001, "...": "..."}},
-        {"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"..."}}
+        {"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"<from your secret store>"}}
       ]
     },
     "coord-2": { "...": "same shape, gossip_addr coord-2.internal:4200" },
@@ -91,6 +91,12 @@ cluster, plus a per-node `SWARM_NODE` env var that picks its identity:
   }
 }
 ```
+
+A node keeps this configuration to itself: peers and `trex_db_services()` see
+only [selected fields](../sql-reference/db#trex_db_services) of each service,
+not passwords, tokens or connection strings. During a rolling upgrade, nodes
+that still run an earlier version publish the whole service config until they
+are upgraded.
 
 There is no per-node seed list. Every node uses the `gossip_addr` of every
 *other* node in the map as its seeds, so:

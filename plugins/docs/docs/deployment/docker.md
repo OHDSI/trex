@@ -75,10 +75,11 @@ email/password login (off in the engine by default) so the seeded
 pgwire refuses to start without a password, and the `pgwire` entry in the
 shipped compose files has none, so out of the box nothing listens on `5433`
 (the refusal is reported as the start function's result, so the node still
-comes up healthy). Add a `password` to that entry in `SWARM_CONFIG`:
+comes up healthy). Set `PGWIRE_PASSWORD` in `.env` and add a `password` to that
+entry in `SWARM_CONFIG`; Compose fills in the variable:
 
 ```json
-{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"${PGWIRE_PASSWORD}"}}
 ```
 
 Clients then authenticate with that password; the user name is not checked.
