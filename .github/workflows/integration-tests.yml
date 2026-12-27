@@ -285,7 +285,7 @@ jobs:
 
           - name: etl
             exts: pool db etl
-            tests: test_etl_standalone.py test_etl_db.py
+            tests: test_etl_standalone.py test_etl_db.py test_etl_replication.py
 
           - name: migration
             exts: pool migration
