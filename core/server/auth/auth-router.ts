@@ -804,6 +804,28 @@ async function handleRefreshGrant(req: any, res: any) {
   }
 }
 
+/**
+ * Whether the trex session an access token names (refresh_token.session_id, not
+ * trexdb.session) can still be refreshed. False too for a token minted without a
+ * session, which only ever stands for itself.
+ *
+ * A refresh revokes the old row shortly before it inserts the next one, so a
+ * session with no usable row is looked at again before it is called ended.
+ */
+async function sessionIsLive(userId: string, sessionId: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    // Compared as text: a minted token's session_id need not be a UUID.
+    const { rows } = await pool.query(
+      `SELECT 1 FROM trexdb.refresh_token
+        WHERE "userId" = $1 AND session_id::text = $2 AND revoked = false LIMIT 1`,
+      [userId, sessionId],
+    );
+    if (rows.length > 0) return true;
+    if (attempt === 4) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 // ── POST /logout ─────────────────────────────────────────────────────────────
 
 // Trade a Bearer access token for an sb-access-token cookie so same-origin
@@ -839,7 +861,10 @@ router.post("/sync-cookie", apiLimiter, async (req, res) => {
     // stricter reading and the right one: mount.ts's guard exists to keep a
     // retired user from reaching the provider at all, and this route would
     // otherwise be issuing them the very cookie the provider authenticates on.
-    if (!claims.sub || !await fetchUserById(claims.sub)) {
+    const user = claims.sub ? await fetchUserById(claims.sub) : null;
+    // `banned` is tested here because fetchUserById hides a banned user only once
+    // the OIDC provider is mounted.
+    if (!user || user.banned || !await sessionIsLive(user.id, claims.session_id)) {
       res.status(401).json({ error: "not_authenticated" });
       return;
     }
