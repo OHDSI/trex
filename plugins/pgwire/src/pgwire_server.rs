@@ -697,7 +697,7 @@ impl Drop for PoolSession {
         };
         // Blocking, and the server's runtime may be shutting down.
         if let Err(e) = thread::Builder::new().name("pgwire-release".into()).spawn(release) {
-            eprintln!("pgwire: releasing session {session_id} inline: {e}");
+            eprintln!("pgwire: releasing a session inline: {e}");
             release();
         }
     }
