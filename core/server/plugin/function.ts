@@ -1,3 +1,4 @@
+import { withAuthenticatorPassword } from "../lib/db-url.ts";
 import { STATUS_CODE } from "jsr:@std/http@^1.0/status";
 import { Buffer } from "node:buffer";
 import type { Express, NextFunction, Request, Response } from "express";
@@ -5,7 +6,6 @@ import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
 import { requireAdmin } from "../middleware/canonical-url.ts";
-import { withAuthenticatorPassword } from "../lib/db-url.ts";
 import { scopeUrlPrefix, waitfor } from "./utils.ts";
 import { buildWorkerHeaders } from "./worker-headers.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
@@ -171,6 +171,11 @@ function substituteEnvVars(input: string): string {
     if (result === before) break;
     iteration++;
   }
+  // Only rewrite a value that the plugin has actually resolved from its
+  // environment. Never substitute a password into a caller-provided URI.
+  if (input.includes("${PGRST_DB_URI") && result && result === Deno.env.get("PGRST_DB_URI")) {
+    return withAuthenticatorPassword(result);
+  }
   return result;
 }
 
@@ -203,17 +208,11 @@ function processVariables(input: string): string {
   return result;
 }
 
-// REST connects as the role GraphQL does, so it follows the same password.
-function pluginEnv(name: string): string | undefined {
-  const value = Deno.env.get(name);
-  return name === "PGRST_DB_URI" && value ? withAuthenticatorPassword(value) : value;
-}
-
 function substituteVariable(varExpression: string): string {
   const operatorMatch = varExpression.match(/^([^:?+-]+)([:+-]?[?+-])(.*)$/);
   if (operatorMatch) {
     const [, varName, operator, operand] = operatorMatch;
-    const envValue = pluginEnv(varName);
+    const envValue = Deno.env.get(varName);
     const isSet = envValue !== undefined;
     const isNonEmpty = isSet && envValue !== "";
     switch (operator) {
@@ -237,7 +236,7 @@ function substituteVariable(varExpression: string): string {
         return "${" + varExpression + "}";
     }
   }
-  const envValue = pluginEnv(varExpression);
+  const envValue = Deno.env.get(varExpression);
   return envValue !== undefined ? envValue : "";
 }
 

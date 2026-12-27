@@ -1,5 +1,6 @@
-import type { Pool } from "pg";
-import { authenticatorPassword } from "../lib/db-url.ts";
+import { Client, type Pool } from "pg";
+import { poolSsl } from "../lib/db-ssl.ts";
+import { toAuthenticatorUrl, authenticatorPassword } from "../lib/db-url.ts";
 
 /**
  * Give the `authenticator` role the configured password. No-op without one.
@@ -10,21 +11,46 @@ export async function applyAuthenticatorPassword(
   pool: Pool,
   password: string | undefined = authenticatorPassword(),
 ): Promise<void> {
-  if (!password) return;
+  const configured = Deno.env.get("TREX_AUTHENTICATOR_VERSION");
+  if (!password && !configured) return;
+  if (!password) throw new Error("Missing TREX_AUTHENTICATOR_PASSWORD for configured version");
+  const version = Number(configured || "1");
+  if (!Number.isSafeInteger(version) || version < 1) throw new Error("Invalid TREX_AUTHENTICATOR_VERSION");
   const client = await pool.connect();
   let failed = true;
   try {
     await client.query("BEGIN");
     // Nodes booting together would otherwise fail with "tuple concurrently updated".
     await client.query("SELECT pg_advisory_xact_lock(hashtext('trex.authenticator_password'))");
-    // ALTER ROLE takes no bind parameters.
-    await client.query(`ALTER ROLE authenticator PASSWORD ${client.escapeLiteral(password)}`);
+    // Store only a monotonic generation on the role itself. The marker and
+    // password commit together. A replica with old configuration cannot undo it.
+    const { rows } = await client.query(`
+      SELECT split_part(setting, '=', 2) AS version
+        FROM pg_roles CROSS JOIN LATERAL unnest(rolconfig) AS setting
+       WHERE rolname = 'authenticator' AND setting LIKE 'trex.authenticator_version=%'
+    `);
+    const previous = Number(rows[0]?.version ?? 0);
+    if (!Number.isSafeInteger(previous) || version < previous) throw new Error("Stale authenticator version");
+    if (version > previous) {
+      // ALTER ROLE takes no bind parameters.
+      await client.query(`ALTER ROLE authenticator PASSWORD ${client.escapeLiteral(password)}`);
+      await client.query(`ALTER ROLE authenticator SET trex.authenticator_version = '${version}'`);
+    } else {
+      // Reject a changed password supplied without a version bump.
+      const connectionString = toAuthenticatorUrl(Deno.env.get("DATABASE_URL")!, password);
+      const probe = new Client({ connectionString, ...poolSsl(connectionString), connectionTimeoutMillis: 10000 });
+      try {
+        await probe.connect();
+      } finally {
+        await probe.end().catch(() => {});
+      }
+    }
     await client.query("COMMIT");
     failed = false;
   } catch (err) {
-    const { code, message } = err as { code?: string; message?: string };
+    const { code } = err as { code?: string };
     throw new Error(
-      `could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role: ${message}` +
+      `could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role (${code ?? "verify version and configuration"})` +
         (code === "42501"
           ? ". The DATABASE_URL user needs the ADMIN option on that role (GRANT authenticator TO <user> " +
             "WITH ADMIN OPTION); or set TREX_AUTHENTICATOR_PASSWORD to an empty value to keep the role as it is."

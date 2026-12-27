@@ -88,7 +88,7 @@ Clients then authenticate with that password; the user name is not checked.
 GraphQL and REST connect to Postgres as the `authenticator` role. The core schema
 creates it with a built-in password; `trex-init` derives one for the installation
 into `./secrets/derived.env` as `TREX_AUTHENTICATOR_PASSWORD`, and the server
-gives it to the role on every boot. An installation created before this has no
+applies it once per authenticator version. An installation created before this has no
 such value yet: the first `docker compose up` with the new image and compose
 file writes it and the next one, which recreates the containers, applies it.
 Until then the built-in password stays in use. See

@@ -34,6 +34,7 @@ services:
       BETTER_AUTH_SECRET: dev-secret-at-least-32-characters-long!!
       # Clients connect directly, so X-Forwarded-For is not trusted. Set this to
       # the number of proxies when running behind one.
+      TREX_AUTHENTICATOR_VERSION: ${TREX_AUTHENTICATOR_VERSION:-}
       TREX_TRUST_PROXY: ${TREX_TRUST_PROXY:-0}
       BASE_PATH: /trex
       BETTER_AUTH_URL: http://localhost:8001/trex

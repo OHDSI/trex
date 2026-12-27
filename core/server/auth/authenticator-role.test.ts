@@ -18,7 +18,8 @@ function dbTest(name: string, fn: (pool: pg.Pool) => Promise<void>) {
       try {
         await fn(pool);
       } finally {
-        await applyAuthenticatorPassword(pool, BUILT_IN);
+        await pool.query("ALTER ROLE authenticator RESET trex.authenticator_version");
+        await pool.query("ALTER ROLE authenticator PASSWORD 'authenticator_pass'");
         await pool.end();
       }
     },
@@ -81,5 +82,27 @@ dbTest("a database user that may not alter the role gets a clear error", async (
   } finally {
     await plain.end();
     await pool.query(`DROP ROLE ${role}`);
+  }
+});
+
+dbTest("rotation survives restarts and rejects stale replicas", async (pool) => {
+  const key = "TREX_AUTHENTICATOR_VERSION";
+  const previous = Deno.env.get(key);
+  try {
+    Deno.env.set(key, "1");
+    await applyAuthenticatorPassword(pool, "initial");
+    const before = await verifier(pool);
+    await applyAuthenticatorPassword(pool, "initial");
+    assertEquals(await verifier(pool), before);
+    await assertRejects(() => applyAuthenticatorPassword(pool, "changed"));
+    Deno.env.set(key, "2");
+    await applyAuthenticatorPassword(pool, "changed");
+    Deno.env.set(key, "1");
+    await assertRejects(() => applyAuthenticatorPassword(pool, "initial"));
+    assertEquals(await login("initial"), "28P01");
+    assertEquals(await login("changed"), null);
+  } finally {
+    if (previous === undefined) Deno.env.delete(key);
+    else Deno.env.set(key, previous);
   }
 });

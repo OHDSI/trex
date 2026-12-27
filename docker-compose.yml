@@ -148,6 +148,7 @@ services:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-mypass}@postgres:5432/testdb
       # Clients connect directly, so X-Forwarded-For is not trusted. Set this to
       # the number of proxies when running behind one.
+      TREX_AUTHENTICATOR_VERSION: ${TREX_AUTHENTICATOR_VERSION:-}
       TREX_TRUST_PROXY: ${TREX_TRUST_PROXY:-0}
       BASE_PATH: /trex
       # Native email/password IDP (auth-router). Off by default in the

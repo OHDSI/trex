@@ -1,3 +1,4 @@
+import { withAuthenticatorPassword } from "./lib/db-url.ts";
 import { postgraphile } from "postgraphile";
 import { PostGraphileAmberPreset } from "postgraphile/presets/amber";
 import { PgV4SimpleSubscriptionsPlugin } from "postgraphile/presets/v4";
@@ -5,7 +6,7 @@ import { makePgService } from "postgraphile/adaptors/pg";
 import { PostGraphileConnectionFilterPreset } from "postgraphile-plugin-connection-filter";
 import { makeJSONPgSmartTagsPlugin } from "graphile-utils";
 import { BASE_PATH } from "./config.ts";
-import { toAuthenticatorUrl, withAuthenticatorPassword } from "./lib/db-url.ts";
+import { toAuthenticatorUrl } from "./lib/db-url.ts";
 import { pluginOperationsPlugin } from "./graphql/plugin-operations.ts";
 
 // Defence-in-depth: even if a SQL `COMMENT ON ... @omit` migration hasn't run
