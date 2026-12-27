@@ -21,6 +21,7 @@ import { initDek } from "./auth/dek.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
 import { canonicalRequest, isStudioApiPath, requireAdmin } from "./middleware/canonical-url.ts";
+import { mountBrowserAuth } from "./d2e-compat/browser.ts";
 import { authContext } from "./middleware/auth-context.ts";
 import { vouchExchange } from "./middleware/vouch-exchange.ts";
 import { Plugins } from "./plugin/plugin.ts";
@@ -92,6 +93,7 @@ app.use(cors({
 // read `apikey` themselves: a service-key request that names a user continues
 // with that user's credentials, not the key's. See vouch-exchange.ts.
 app.use(vouchLimiter, vouchExchange);
+if (D2E_COMPAT) mountBrowserAuth(app);
 
 const _TREX_DEBUG = (Deno.env.get("TREX_DEBUG") || "").toLowerCase().split(",").map((s) => s.trim());
 const DEBUG_STUDIO = _TREX_DEBUG.includes("studio") || _TREX_DEBUG.includes("all");

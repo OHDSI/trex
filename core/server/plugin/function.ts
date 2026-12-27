@@ -860,6 +860,10 @@ export async function addPlugin(
 
   if (value.api) {
     for (const r of value.api) {
+      // The core route owns this exchange during cutover. Do not start the
+      // old worker or inject its signing material.
+      if (r.source === "/trex-token" && Deno.env.get("D2E_COMPAT") === "true" &&
+          Deno.env.get("D2E_NATIVE_EXCHANGE") === "true") continue;
       if (r.function) {
         console.log(`add fn ${r.source} @ ${dir}${r.function}`);
         _addFunction(

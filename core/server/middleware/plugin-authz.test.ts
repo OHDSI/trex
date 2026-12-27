@@ -274,3 +274,20 @@ Deno.test("d2eAuthn client-credentials authorization", async (t) => {
     await server.shutdown();
   }
 });
+
+Deno.test("shadow compares method-specific all-scopes policy with native any-scope", async () => {
+  const { compareScopes } = await import("./plugin-authz.ts");
+  const index = REQUIRED_URL_SCOPES.length;
+  REQUIRED_URL_SCOPES.push(
+    { path: "^/shadow-test$", scopes: ["read"], httpMethods: ["GET"] },
+    { path: "^/shadow-test$", scopes: ["read", "write"], httpMethods: ["POST"] },
+  );
+  try {
+    const grants = new Set(["read"]);
+    assertEquals(compareScopes("/shadow-test", "GET", grants), { native: true, d2e: true, policy: index });
+    assertEquals(compareScopes("/shadow-test", "POST", grants), { native: true, d2e: false, policy: index + 1 });
+    assertEquals(compareScopes("/shadow-test", "DELETE", grants).d2e, false);
+  } finally {
+    REQUIRED_URL_SCOPES.splice(index);
+  }
+});
