@@ -57,7 +57,9 @@ export function mountRealtime(app: Express): void {
         }
         if (!write) continue;
       }
-      broadcastToTopic(`realtime:${m.topic}`, "broadcast", { type: "broadcast", event: m.event, payload: m.payload });
+      broadcastToTopic(`realtime:${m.topic}`, "broadcast", { type: "broadcast", event: m.event, payload: m.payload }, {
+        private: m.private === true,
+      });
     }
     res.status(202).json({});
   });

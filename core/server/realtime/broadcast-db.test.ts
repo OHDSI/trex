@@ -5,9 +5,9 @@ import type { Wal2JsonChange } from "./wal-shape.ts";
 
 // Register a fake channel on a topic that records what broadcastToTopic delivers.
 // broadcastToTopic only touches ch.send / identity, so a minimal stub suffices.
-function spyChannel(topic: string): Array<{ event: string; payload: unknown }> {
+function spyChannel(topic: string, isPrivate = false): Array<{ event: string; payload: unknown }> {
   const calls: Array<{ event: string; payload: unknown }> = [];
-  const ch = { send: (event: string, payload: unknown) => calls.push({ event, payload }) };
+  const ch = { isPrivate, send: (event: string, payload: unknown) => calls.push({ event, payload }) };
   let set = channelsByTopic.get(topic);
   if (!set) channelsByTopic.set(topic, set = new Set());
   set.add(ch as unknown as Channel);
@@ -81,6 +81,19 @@ Deno.test("handleMessagesInsert drops non-broadcast and authz-probe rows", async
     // authz probe → never fanned out even on the broadcast extension.
     await handleMessagesInsert(insert({ topic: "room1", extension: "broadcast", event: "authz-probe" }));
     assertEquals(calls.length, 0);
+  } finally {
+    channelsByTopic.delete("realtime:room1");
+  }
+});
+
+Deno.test("handleMessagesInsert delivers by the row's private flag", async () => {
+  const pub = spyChannel("realtime:room1"), priv = spyChannel("realtime:room1", true);
+  const row = { topic: "room1", extension: "broadcast", event: "e", payload: {} };
+  try {
+    await handleMessagesInsert(insert({ ...row, private: true }));
+    assertEquals([pub.length, priv.length], [0, 1]);
+    await handleMessagesInsert(insert({ ...row, private: false }));
+    assertEquals([pub.length, priv.length], [1, 1]);
   } finally {
     channelsByTopic.delete("realtime:room1");
   }

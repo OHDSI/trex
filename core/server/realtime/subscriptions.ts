@@ -4,6 +4,7 @@ import {
   type Channel,
   onJoinHooks,
   onLeaveHooks,
+  onRefreshHooks,
   type PgChangesBinding,
 } from "./channel.ts";
 
@@ -159,6 +160,15 @@ export async function clearAllSubscriptions(): Promise<void> {
 
 onJoinHooks.push(async (ch) => {
   if (ch.bindings.length > 0) await _insertSubscriptions(ch);
+});
+// postgres_changes rows are filtered with the claims stored on the subscription.
+onRefreshHooks.push(async (ch) => {
+  if (ch.subscriptionIds.length === 0) return;
+  const pool = await getPool();
+  await pool.query(
+    "UPDATE realtime.subscription SET claims = $1 WHERE subscription_id = ANY($2::uuid[])",
+    [JSON.stringify(ch.socket.claims), ch.subscriptionIds],
+  );
 });
 onLeaveHooks.push(async (ch) => {
   await _deleteSubscriptions(ch);

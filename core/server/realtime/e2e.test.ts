@@ -12,6 +12,7 @@ import { assertEquals } from "jsr:@std/assert";
 import { replicaSlot, ReplicationPipeline } from "./replication.ts";
 import { fanOutTransaction } from "./walrus.ts";
 import { _insertSubscriptions, clearAllSubscriptions } from "./subscriptions.ts";
+import { type Channel, channelsByTopic } from "./channel.ts";
 
 const DATABASE_URL = Deno.env.get("DATABASE_URL");
 const TABLE = "rt_e2e";
@@ -119,6 +120,24 @@ Deno.test({
         true,
         `commit_timestamp ${insertEvt.payload.data.commit_timestamp} not within 5min of now (skew ${skewMs}ms)`,
       );
+
+      // --- realtime.send() reaches the channels its private flag names ---------
+      const got: string[] = [];
+      channelsByTopic.set("realtime:rt_e2e_send", new Set([false, true].map((isPrivate) => ({
+        isPrivate,
+        send: (_event: string, p: any) => got.push(`${isPrivate ? "private" : "public"}:${p.event}`),
+      } as unknown as Channel))));
+      try {
+        await pool.query("SELECT realtime.send('{}'::jsonb, 'one', 'rt_e2e_send', true)");
+        await pool.query("SELECT realtime.send('{}'::jsonb, 'two', 'rt_e2e_send', false)");
+        for (const until = Date.now() + 5000; got.length < 2 && Date.now() < until;) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assertEquals(got, ["private:one", "public:two"]);
+      } finally {
+        channelsByTopic.delete("realtime:rt_e2e_send");
+        await pool.query("DELETE FROM realtime.messages WHERE topic = 'rt_e2e_send'");
+      }
 
       // --- Bonus: an UPDATE and a DELETE also deliver -------------------------
       await pool.query(`UPDATE public.${TABLE} SET title = 'world' WHERE id = 1`);
