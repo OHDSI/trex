@@ -89,8 +89,8 @@ services:
       # engine; standalone/dev trex opts in so admin@trex.local can log in.
       TREX_IDP_ENABLED: "true"
       BETTER_AUTH_URL: http://localhost:8001/trex
-      PLUGINS_INFORMATION_URL: "https://feeds.dev.azure.com/data2experience/d2e/_apis/packaging/Feeds/d2e/packages?api-version=7.1&includeDescription=true"
-      TPM_REGISTRY_URL: "https://pkgs.dev.azure.com/data2experience/d2e/_packaging/d2e/npm/registry"
+      PLUGINS_INFORMATION_URL: "https://feeds.dev.azure.com/data2evidence/d2e/_apis/packaging/Feeds/d2e/packages?api-version=7.1&includeDescription=true"
+      TPM_REGISTRY_URL: "https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/d2e/npm/registry"
       PLUGINS_PATH: /usr/src/plugins
       PLUGINS_DEV_PATH: /usr/src/plugins-dev
       SCHEMA_DIR: /usr/src/core/schema
