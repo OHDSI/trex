@@ -15,6 +15,9 @@ mod etl_stop;
 #[cfg(feature = "loadable-extension")]
 mod gossip_bridge;
 pub mod pipeline_registry;
+pub mod source;
+mod sql;
+pub mod state;
 pub mod store;
 pub mod type_mapping;
 
