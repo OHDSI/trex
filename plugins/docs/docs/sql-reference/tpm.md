@@ -133,6 +133,12 @@ its `shasum`, and extracts it to `<install_dir>/<scope>/<name>`. Use only
 when you're certain the deps already exist on disk; otherwise prefer
 `install_with_deps`.
 
+The archive is extracted next to the target directory and moved into place
+once complete, so installing over an existing version replaces the whole
+directory, and a failed install leaves the previous version as it was.
+Archives may only contain regular files and directories, which is what
+`npm pack` produces; archives with symbolic or hard links are rejected.
+
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | package_spec | VARCHAR | `@scope/name`, `@scope/name@version` or `@scope/name@semver-range`. |

@@ -67,6 +67,41 @@ pub fn build_tarball_with_paths(entries: &[(&str, &[u8])]) -> Vec<u8> {
   gz.finish().expect("gz finish")
 }
 
+/// Build a gzipped tarball with `package/package.json` followed by one link
+/// entry of `kind` and a file at `file_path`.
+pub fn build_tarball_with_link(
+  kind: tar::EntryType,
+  link_path: &str,
+  link_target: &str,
+  file_path: &str,
+) -> Vec<u8> {
+  let mut builder =
+    tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+  let manifest = br#"{"name":"widget","version":"2.0.0"}"#;
+  let mut header = tar::Header::new_gnu();
+  header.set_size(manifest.len() as u64);
+  header.set_mode(0o644);
+  header.set_entry_type(tar::EntryType::Regular);
+  builder
+    .append_data(&mut header, "package/package.json", &manifest[..])
+    .expect("tar append");
+  let mut header = tar::Header::new_gnu();
+  header.set_size(0);
+  header.set_mode(0o777);
+  header.set_entry_type(kind);
+  builder
+    .append_link(&mut header, link_path, link_target)
+    .expect("tar link");
+  let mut header = tar::Header::new_gnu();
+  header.set_size(4);
+  header.set_mode(0o644);
+  header.set_entry_type(tar::EntryType::Regular);
+  builder
+    .append_data(&mut header, file_path, &b"data"[..])
+    .expect("tar append");
+  builder.into_inner().expect("tar finish").finish().expect("gz finish")
+}
+
 /// Compute lowercase-hex sha1 of `data` — matches the npm registry shasum format.
 pub fn sha1_hex(data: &[u8]) -> String {
   let mut hasher = Sha1::new();

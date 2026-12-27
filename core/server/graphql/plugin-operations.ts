@@ -997,9 +997,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
 
-            const delSql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-            await withTrexDb("memory", (conn) => conn.execute(delSql, []));
-
+            // Installing over an existing version replaces it only on success.
             const spec = version ? `${packageName}@${escapeSql(version)}` : packageName;
             const installSql = `SELECT install_results FROM trex_plugin_install('${escapeSql(spec)}', '${escapeSql(dir)}')`;
             const result = await withTrexDb("memory", (conn) => conn.execute(installSql, []));
@@ -1011,7 +1009,12 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
                 return r.install_results || r[0];
               }
             });
-            return { success: true, error: null, results: parsed.length === 1 ? parsed[0] : parsed };
+            const failed = parsed.find((r: any) => r?.success === false || r?.error);
+            return {
+              success: !failed,
+              error: failed ? failed.error || "Plugin update failed" : null,
+              results: parsed.length === 1 ? parsed[0] : parsed,
+            };
           } catch (err: any) {
             console.error("Plugin update error:", err);
             return { success: false, error: err.message || String(err), results: null };

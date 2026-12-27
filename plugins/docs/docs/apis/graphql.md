@@ -112,7 +112,7 @@ to the analytical engine and PostgreSQL pool.
 |-----------|---------|-------------|
 | `installPlugin(packageSpec)` | `PluginResult!` | Install a plugin from the configured npm registry. |
 | `uninstallPlugin(packageName)` | `PluginResult!` | Remove an installed plugin. |
-| `updatePlugin(packageName, version)` | `PluginResult!` | Reinstall a plugin, optionally at a given version. |
+| `updatePlugin(packageName, version)` | `PluginResult!` | Reinstall a plugin, optionally at a given version. A failed update returns `success: false` and keeps the installed version. |
 | `loadExtension(extensionName)` | `ServiceActionResult!` | `LOAD` an engine extension. |
 | `runPluginMigrations(pluginName)` | `RunMigrationResult!` | Run pending migrations for one or all plugins. |
 | `startService(extension, config)` | `ServiceActionResult!` | Start a service extension. |

@@ -117,7 +117,7 @@ export function registerPluginTools(server: McpServer) {
 
   server.tool(
     "plugin-update",
-    "Update an installed trex plugin to a new version (or the latest if no version given). Implemented as uninstall-then-reinstall on disk; the new version loads on next restart. Pass packageName (e.g. '@trex/my-plugin') and optionally a target version.",
+    "Update an installed trex plugin to a new version (or the latest if no version given). The installed version is replaced on disk only once the new one is downloaded and extracted, and stays in place if that fails; the new version loads on next restart. Pass packageName (e.g. '@trex/my-plugin') and optionally a target version.",
     {
       packageName: z.string().describe("NPM package name to update, e.g. '@trex/my-plugin'"),
       version: z.string().optional().describe("Target version, e.g. '1.2.0'. Omit for latest."),
@@ -125,9 +125,6 @@ export function registerPluginTools(server: McpServer) {
     async ({ packageName, version }) => {
       try {
         const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
-
-        const delSql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-        await withTrexDb("memory", (conn) => conn.execute(delSql, []));
 
         const spec = version ? `${packageName}@${escapeSql(version)}` : packageName;
         const installSql = `SELECT install_results FROM trex_plugin_install('${escapeSql(spec)}', '${escapeSql(dir)}')`;
