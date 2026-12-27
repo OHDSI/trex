@@ -808,7 +808,9 @@ export async function addPlugin(
   name: string,
   runtimeRegistered: boolean
 ) {
-  // The gates compile every registered pattern on each request, so one that does
+  const xenv = substituteEnvVarsInObject(value.env || {});
+
+  // The gates check every registered pattern, so one that does
   // not compile would fail all plugin routes. Skip the plugin that declares it.
   for (const { path } of value.scopes ?? []) {
     try {
@@ -818,8 +820,6 @@ export async function addPlugin(
       return;
     }
   }
-
-  const xenv = substituteEnvVarsInObject(value.env || {});
 
   if (value.init) {
     for (const r of value.init) {
