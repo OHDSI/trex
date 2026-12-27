@@ -220,6 +220,38 @@ The provider is **`@better-auth/oauth-provider`**, a Better Auth plugin mounted
 on the same engine instance as everything else (`core/server/auth/oidc/`).
 There is no hand-rolled authorization server any more.
 
+### D2E requests to WebAPI
+
+With `D2E_COMPAT=true`, the gateway accepts the configured IdP's bearer
+or the `authtoken` cookie. The WebAPI proxy and authenticated D2E plugin
+routes use the same request-scoped identity, containing the verified issuer,
+exact subject and optional session ID. Workers continue to receive the subject
+as `x-user-id`. Native trex roles and WebAPI permissions remain independent.
+
+For `/WebAPI/*`, trex exchanges the token at the local `openidDirect`
+endpoint and redeems a one-time code when required. A returned login must
+match the lowercased subject. Older builds can return the JWT alone.
+The proxy sends only the exchanged bearer as the user's credential.
+Requests with only `X-API-KEY` still use WebAPI's API key filter. Without
+credentials, WebAPI decides whether the route permits anonymous access.
+Invalid bearer credentials fail even if another credential is present.
+A 401 or 403 ends the request. Transport errors and inconsistent exchange
+responses return 502.
+
+Concurrent requests with identical verified credentials can share a pending
+exchange. Separate credentials for one lowercased login wait for each other
+because each WebAPI login rewrites account roles. The 30-second exchange
+budget includes queue time. Completed sessions are never cached by trex.
+Coordination is local to one process. Use a single gateway for the pilot,
+check for case collisions before onboarding users, and verify role changes
+and logout against the deployed WebAPI. This adapter does not revoke
+independent WebAPI sessions or isolate account-wide roles between devices.
+
+Set `D2E_WEBAPI_AUTH_METRICS=true` to emit JSON log events with target,
+event, status and duration in milliseconds. Count `exchange` for separate
+attempts, `join` for callers sharing a pending exchange, and `proxy` for
+forwarded requests. These events omit credentials, user IDs and URLs.
+
 ### Endpoints
 
 | path | what it is |
@@ -585,3 +617,33 @@ sequenceDiagram
   plugin declares its own roles and scopes.
 - See [APIs → MCP](../apis/mcp) and [CLI](../cli) for how the two API-key
   prefixes are used in practice.
+
+## Optional hosted authentication pilot
+
+Enable these switches independently. They default off.
+
+- `TREX_SCOPE_SHADOW=true` logs disagreements between native any-scope
+  matching and D2E's method-specific first-match, all-scopes rule using the
+  same available grants. The index identifies the rule in registration order.
+  Admin bypasses, public exceptions, dataset checks and group resolution stay
+  authoritative and are outside the comparison.
+- `TREX_PYTHIA_VERIFY_ACTOR=true` checks WebAPI-vouched Pythia calls against
+  `BAO_AGENT_WEBAPI_URL/user/me`. Set it on the gateway and agent together.
+- Under `D2E_COMPAT`, `D2E_NATIVE_EXCHANGE=true` replaces the legacy
+  `/trex-token` worker with a core exchange for user credentials lasting at
+  most five minutes. These credentials may remain usable until expiry after
+  logout. The worker is skipped and receives no signing key.
+- `D2E_BROWSER_ORIGIN=https://atlas.example` enables the browser session
+  pilot. The two D2E switches require trex OIDC, the configured client and
+  resource audience, and a live session belonging to the subject. Leave them
+  disabled for external issuers.
+
+The host sends a bearer once to POST /trex/d2e/session with X-D2E-Session
+set to create. Subsequent requests need the returned handle in that header
+and a Secure HttpOnly SameSite=Strict cookie. The gateway checks the origin,
+method and path and rechecks session ownership in PostgreSQL. Allowed routes
+are POST /trex/graphql and GET /WebAPI/cohortdefinition with an optional
+numeric ID. DELETE /trex/d2e/session revokes the current browser's handles
+for the same subject. The server keeps up to 4096 grants in memory for at
+most five minutes. Use one instance during the pilot. A restart clears the
+grants. WebAPI still authorizes each call and manages its own sessions.

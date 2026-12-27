@@ -33,9 +33,9 @@ interface Outcome {
 }
 
 /** Runs the exchange, then authContext if the exchange let the request on. */
-async function run(headers: Record<string, string>): Promise<Outcome> {
+async function run(headers: Record<string, string>, path = "/"): Promise<Outcome> {
   // deno-lint-ignore no-explicit-any
-  const req: any = { headers: { ...headers } };
+  const req: any = { path, headers: { ...headers } };
   const out: Outcome = { req, nexts: 0 };
   // deno-lint-ignore no-explicit-any
   const res: any = {
@@ -200,4 +200,29 @@ Deno.test("a vouch that cannot be resolved is refused", async () => {
   const { nexts, status } = await run({ apikey, ...VOUCH, "x-trex-vouched-role": "user" });
   assertEquals(nexts, 0);
   assertEquals(status, 401);
+});
+
+Deno.test("Pythia callbacks must match the vouched WebAPI account", async () => {
+  setRoot();
+  const previous = Deno.env.get("TREX_PYTHIA_VERIFY_ACTOR");
+  Deno.env.set("TREX_PYTHIA_VERIFY_ACTOR", "true");
+  const original = globalThis.fetch;
+  const path = "/plugins/ohdsi/pythia/chat";
+  const headers = { ...VOUCH, "x-trex-vouched-role": "user", apikey: await generateServiceRoleKey() };
+  __setVouchResolverForTest(() => Promise.resolve("shadow-jane"));
+  try {
+    globalThis.fetch = async (_, init) => Response.json({
+      user: { login: new Headers(init?.headers).get("authorization") === "Bearer mine" ? "jane" : "other" },
+    });
+    assertEquals((await run(headers, path)).status, 401);
+    assertEquals((await run({ ...headers, authorization: "Bearer other" }, path)).status, 403);
+    const result = await run({ ...headers, authorization: "Bearer mine" }, path);
+    assertEquals(result.nexts, 1);
+    assertEquals(result.req.pgSettings["app.user_id"], "shadow-jane");
+    assertEquals(result.req.headers.authorization, "Bearer mine");
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) Deno.env.delete("TREX_PYTHIA_VERIFY_ACTOR");
+    else Deno.env.set("TREX_PYTHIA_VERIFY_ACTOR", previous);
+  }
 });
