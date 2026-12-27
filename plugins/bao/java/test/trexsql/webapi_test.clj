@@ -235,8 +235,10 @@
         attached (atom #{})
         busy! (fn [d] (when (= :shared d)
                         (throw (ex-info "session 58 busy" {}))))
-        status #(:body (#'webapi/handle-get-cache-status :shared "src" {:cachePath (.getPath dir)}))]
+        status #(:body (#'webapi/handle-get-cache-status :shared "src" {}))
+        configured (webapi/get-cache-path-from-config)]
     (try
+      (webapi/set-config! {:cache-path (.getPath dir)})
       (with-redefs [webapi/find-source-by-key (fn [_] {:source-key "src"})
                     trexsql.db/with-request-session (fn [_db f] (f :own-session))
                     trexsql.datamart/is-attached? (fn [d code] (busy! d) (contains? @attached code))
@@ -254,6 +256,7 @@
           (with-redefs [trexsql.db/attach-cache-file! (fn [& _] (throw (ex-info "locked" {})))]
             (is (false? (:cacheAttached (status)))))))
       (finally
+        (webapi/set-config! {:cache-path configured})
         (.delete cache-file)
         (.delete dir)))))
 
@@ -269,16 +272,21 @@
                "_90000000_1111_2222_3333_444444444444"
                "plain_key"
                "b0000000_1111_2222_3333_444444444444"]
-        files (mapv #(java.io.File. dir (str % ".db")) codes)]
+        files (mapv #(java.io.File. dir (str % ".db")) codes)
+        configured (webapi/get-cache-path-from-config)]
     (try
+      (webapi/set-config! {:cache-path (.getPath dir)})
+      (trexsql.identity/set-security-disabled! true)
       (run! #(spit % "x") files)
       (with-redefs [webapi/find-source-by-key (fn [k] (when (keys k) {:source-key k}))
                     trexsql.datamart/is-attached? (fn [_ _] false)]
-        (let [listed (get-in (#'webapi/handle-list-cache-files :db {:cachePath (.getPath dir)})
+        (let [listed (get-in (#'webapi/handle-list-cache-files :db)
                              [:body :files])]
           (is (= (zipmap codes [false false false true])
                  (into {} (map (juxt :databaseCode :orphaned)) listed)))))
       (finally
+        (webapi/set-config! {:cache-path configured})
+        (trexsql.identity/set-security-disabled! false)
         (run! #(.delete ^java.io.File %) files)
         (.delete dir)))))
 
@@ -486,22 +494,36 @@
     (is (= "jane" (get lowered "x-trex-vouched-login")))
     (is (= "user" (get lowered "x-trex-vouched-role")))))
 
-(deftest agent-proxy-is-unchanged-when-auth-is-off
+(deftest agent-proxy-needs-only-a-login-when-auth-is-off
+  (doseq [login [nil "anonymous"]]
+    (let [[resp calls] (with-proxy-env {:enabled false}
+                         #(#'webapi/agent-proxy-handler (agent-request login)))]
+      (is (= 401 (:status resp)))
+      (is (empty? calls))))
   (let [[resp calls] (with-proxy-env {:enabled false :permissions #{}}
-                       #(#'webapi/agent-proxy-handler (agent-request nil)))
+                       #(#'webapi/agent-proxy-handler (agent-request "jane")))
         sent (sent-headers (first calls))]
     (is (= 200 (:status resp)))
     (is (= "service-key" (get sent "apikey")))
     (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
+
+(deftest agent-proxy-serves-a-webapi-that-has-no-sign-in-method
+  (trexsql.identity/set-security-disabled! true)
+  (try
+    (let [[resp calls] (with-proxy-env {:enabled false}
+                         #(#'webapi/agent-proxy-handler (agent-request nil)))]
+      (is (= 200 (:status resp)))
+      (is (= "service-key" (get (sent-headers (first calls)) "apikey"))))
+    (finally (trexsql.identity/set-security-disabled! false))))
 
 (deftest agent-proxy-drops-browser-identity-headers-even-when-auth-is-off
   ;; The node honours those headers next to the service key, so a browser that
   ;; could pass them through would choose who it is there.
   (let [[_ calls] (with-proxy-env {:enabled false}
                     #(#'webapi/agent-proxy-handler
-                      (agent-request nil {"x-trex-vouched-login" "root"
-                                          "x-trex-vouched-role" "admin"
-                                          "x-trex-vouched-issuer" "webapi"})))
+                      (agent-request "jane" {"x-trex-vouched-login" "root"
+                                             "x-trex-vouched-role" "admin"
+                                             "x-trex-vouched-issuer" "webapi"})))
         sent (sent-headers (first calls))]
     (is (= "service-key" (get sent "apikey")))
     (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
