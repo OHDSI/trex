@@ -3,6 +3,8 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import type { CellOutput as CellOutputType, MimeBundle } from '@/types/notebook'
+import { isInteractiveHtml, sanitizeOutput } from '@/utils/sanitize-output'
+import { HtmlFrame } from './HtmlFrame'
 
 const MAX_OUTPUT_SIZE = 500 * 1024 // 500KB truncation threshold
 const PREVIEW_SIZE = 10 * 1024
@@ -104,6 +106,11 @@ function ErrorOutput({ output }: { output: Extract<CellOutputType, { type: 'erro
   )
 }
 
+function SanitizedMarkup({ markup, className }: { markup: string; className: string }) {
+  const html = useMemo(() => sanitizeOutput(markup), [markup])
+  return <div className={className} dangerouslySetInnerHTML={{ __html: html }} />
+}
+
 function MimeOutput({ data }: { data: MimeBundle }) {
   const mimeType = getBestMimeType(data)
   const content = data[mimeType]
@@ -114,10 +121,12 @@ function MimeOutput({ data }: { data: MimeBundle }) {
 
   switch (mimeType) {
     case 'text/html':
-      return (
-        <div
+      return isInteractiveHtml(String(content)) ? (
+        <HtmlFrame html={String(content)} />
+      ) : (
+        <SanitizedMarkup
+          markup={String(content)}
           className="prose prose-sm max-w-none dark:prose-invert"
-          dangerouslySetInnerHTML={{ __html: String(content) }}
         />
       )
 
@@ -136,12 +145,7 @@ function MimeOutput({ data }: { data: MimeBundle }) {
       )
 
     case 'image/svg+xml':
-      return (
-        <div
-          className="max-w-full"
-          dangerouslySetInnerHTML={{ __html: String(content) }}
-        />
-      )
+      return <SanitizedMarkup markup={String(content)} className="max-w-full" />
 
     case 'text/markdown':
       return <TruncatableText text={String(content)} />
