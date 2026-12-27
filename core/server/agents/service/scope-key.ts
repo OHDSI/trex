@@ -1,7 +1,10 @@
 // Scope keys narrow a sticky tool consent from "this tool, forever" to "this
 // tool, for this action". Pure by contract: an agents worker derives these with
 // no workspace mounted, so no filesystem access and no symlink resolution.
-import { createHash } from "node:crypto";
+// Not node:crypto: a node: import makes `deno check` load @types/node from the
+// workspace root, which has no node_modules in CI.
+import { sha256 } from "jsr:@noble/hashes@^2.0/sha2.js";
+import { bytesToHex, utf8ToBytes } from "jsr:@noble/hashes@^2.0/utils.js";
 
 const PATH_TOOLS = new Set(["Write", "Edit", "DeleteFile", "SearchReplace"]);
 const PAIR_TOOLS = new Set(["CopyFile", "RenameFile"]);
@@ -298,7 +301,7 @@ function collectExecutables(command: string, depth: number, out: Set<string>, le
     // A program name that is itself computed says nothing reusable: key it on
     // the whole command, so consent covers this exact text only.
     if (!legacy && exe.includes(SUBSTITUTED)) {
-      out.add(`computed:${createHash("sha256").update(whole).digest("hex")}`);
+      out.add(`computed:${bytesToHex(sha256(utf8ToBytes(whole)))}`);
       continue;
     }
     // One level only. Deeper nesting keys on the inner shell's name, which is
