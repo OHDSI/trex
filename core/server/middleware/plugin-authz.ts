@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { ROLE_SCOPES, REQUIRED_URL_SCOPES, SERVICE_CLIENT_ROLES } from "../plugin/function.ts";
+import { actorFromVerifiedClaims, bindActor } from "../d2e-compat/lib/actor.ts";
 import { extractToken, verifyIdpToken } from "../d2e-compat/auth.ts";
 import { type D2eIdp, d2eIdp, isSystemAdminClaims } from "../d2e-compat/idp.ts";
 import { fetchUserGroups } from "../d2e-compat/lib/usermgmt.ts";
@@ -174,11 +175,12 @@ export const d2eAuthn = async (
   }
 
   const payload = await verifyIdpToken(token);
-  if (!payload) {
+  const actor = payload && actorFromVerifiedClaims(payload);
+  if (!payload || !actor) {
     res.status(401).send("Authentication Token not valid");
     return;
   }
-  (req as any).logtoSubject = (payload["sub"] as string | undefined) ?? null;
+  bindActor(req, actor);
 
   const roles = tokenRoles(payload);
   // Also the fallback for the role resolution further down: when the token

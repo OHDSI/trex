@@ -220,6 +220,38 @@ The provider is **`@better-auth/oauth-provider`**, a Better Auth plugin mounted
 on the same engine instance as everything else (`core/server/auth/oidc/`).
 There is no hand-rolled authorization server any more.
 
+### D2E requests to WebAPI
+
+With `D2E_COMPAT=true`, the gateway accepts the configured IdP's bearer
+or the `authtoken` cookie. The WebAPI proxy and authenticated D2E plugin
+routes use the same request-scoped identity, containing the verified issuer,
+exact subject and optional session ID. Workers continue to receive the subject
+as `x-user-id`. Native trex roles and WebAPI permissions remain independent.
+
+For `/WebAPI/*`, trex exchanges the token at the local `openidDirect`
+endpoint and redeems a one-time code when required. A returned login must
+match the lowercased subject. Older builds can return the JWT alone.
+The proxy sends only the exchanged bearer as the user's credential.
+Requests with only `X-API-KEY` still use WebAPI's API key filter. Without
+credentials, WebAPI decides whether the route permits anonymous access.
+Invalid bearer credentials fail even if another credential is present.
+A 401 or 403 ends the request. Transport errors and inconsistent exchange
+responses return 502.
+
+Concurrent requests with identical verified credentials can share a pending
+exchange. Separate credentials for one lowercased login wait for each other
+because each WebAPI login rewrites account roles. The 30-second exchange
+budget includes queue time. Completed sessions are never cached by trex.
+Coordination is local to one process. Use a single gateway for the pilot,
+check for case collisions before onboarding users, and verify role changes
+and logout against the deployed WebAPI. This adapter does not revoke
+independent WebAPI sessions or isolate account-wide roles between devices.
+
+Set `D2E_WEBAPI_AUTH_METRICS=true` to emit JSON log events with target,
+event, status and duration in milliseconds. Count `exchange` for separate
+attempts, `join` for callers sharing a pending exchange, and `proxy` for
+forwarded requests. These events omit credentials, user IDs and URLs.
+
 ### Endpoints
 
 | path | what it is |

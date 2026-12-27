@@ -7,16 +7,17 @@
  *
  * Ported from d2e services/trex/core/server/auth/authn.ts (Hono → Express).
  * Adaptations:
- *  - Hono `c.set/c.get` → `(req as any).webApiToken` / `(req as any).logtoSubject`
  *  - Hono `c.req.header(...)` / `c.req.path` → Express `req.headers` / `req.path`
  *  - Hono `new Response(...)` returns → Express `res.status(...).send/json(...)` + `return`
  *  - Env vars read directly from `Deno.env` using the exact names from d2e env.ts:
  *      LOGTO__ISSUER  (env.LOGTO_ISSUER = _env.LOGTO__ISSUER)
  */
+import { actorFromVerifiedClaims, bindActor } from "./lib/actor.ts";
+import { bindWebApiSession } from "./lib/webapi-headers.ts";
 import type { RequestHandler } from "express";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose";
 import type { JWTVerifyOptions } from "npm:jose";
-import { getWebApiToken, getTokenSubject } from "./lib/token-exchange.ts";
+import { getWebApiToken } from "./lib/token-exchange.ts";
 import { type D2eIdp, isSystemAdminClaims, resolveIdpConfig } from "./idp.ts";
 
 // Lazily initialised so Deno.env is read at first request (D2E_COMPAT path only).
@@ -112,17 +113,14 @@ async function verifyIdpClaims(
 }
 
 export function extractToken(req: import("express").Request): string | null {
-  const regex = /\b(Bearer|bearer|token)\b/;
-
-  const authHeader = req.headers.authorization as string | undefined;
-
-  if (authHeader && authHeader.split(" ")[0].match(regex)) {
-    return authHeader.split(" ")[1] || null;
+  const authHeader = req.headers.authorization;
+  if (authHeader !== undefined) {
+    return /^(?:Bearer|token) +([^\s,]+)$/i.exec(authHeader)?.[1] ?? null;
   }
 
   const cookieHeader = req.headers.cookie as string | undefined;
   if (cookieHeader) {
-    const cookies = cookieHeader.split("; ");
+    const cookies = cookieHeader.split(/;\s*/);
     for (const cookie of cookies) {
       if (cookie.startsWith("authtoken=")) {
         return cookie.slice("authtoken=".length).trim();
@@ -156,21 +154,17 @@ export async function verifyIdpToken(
  * are rejected 401.  Do NOT use this alone to protect admin-only routes —
  * those need an explicit authenticated-user check.
  *
- * Express middleware that validates a Logto Bearer JWT, performs the WebAPI
- * token exchange, and sets `req.webApiToken` + `req.logtoSubject` on success.
- *
- * Unlike the full d2e `authn` middleware this variant is mounted ONLY on
- * `/WebAPI/*` routes, so:
- *  - No token → pass through (let WebAPI itself reject unauthenticated callers).
- *  - Invalid token → 401.
- *  - Token exchange failure → 401.
- *  - Success → sets webApiToken/logtoSubject and calls next().
+ * A verified IdP actor and the resulting WebAPI session are bound to
+ * this request only. API-key-only and anonymous calls go to WebAPI directly.
  */
 export const logtoAuthn: RequestHandler = async (req, res, next) => {
   const token = extractToken(req);
 
   if (!token) {
-    // No token present — pass through; WebAPI will reject if auth is required.
+    if (req.headers.authorization !== undefined || /(?:^|;\s*)authtoken=/.test(req.headers.cookie ?? "")) {
+      res.status(401).send("Authentication Token not valid");
+      return;
+    }
     next();
     return;
   }
@@ -184,23 +178,25 @@ export const logtoAuthn: RequestHandler = async (req, res, next) => {
     return;
   }
 
+  let actor;
   try {
-    await verifyIdpClaims(token, jwks);
-  } catch (err) {
-    console.error(`[d2e-compat] authn: invalid token: ${err}`);
+    actor = actorFromVerifiedClaims(await verifyIdpClaims(token, jwks));
+  } catch {
+    actor = null;
+  }
+  if (!actor) {
     res.status(401).send("Authentication Token not valid");
     return;
   }
 
-  const webApiToken = await getWebApiToken(token);
-  if (!webApiToken) {
-    console.error("[d2e-compat] authn: token exchange failed");
-    res.status(401).json({ error: "Token exchange failed" });
+  const exchange = await getWebApiToken(actor, token);
+  if (exchange.status !== 200) {
+    res.status(exchange.status).json({ error: "Token exchange failed" });
     return;
   }
 
-  (req as any).webApiToken = webApiToken;
-  (req as any).logtoSubject = getTokenSubject(token);
+  bindActor(req, actor);
+  bindWebApiSession(req, exchange.jwt);
   next();
 };
 

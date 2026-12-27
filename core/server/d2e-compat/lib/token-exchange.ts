@@ -1,145 +1,112 @@
-/**
- * Ported from d2e services/trex/core/server/auth/token-exchange.ts
- * Adapted: removed d2e logger/env imports; uses console directly; no local deps.
- */
-import { decodeJwt } from "npm:jose";
-
-export function getTokenSubject(token: string): string | null {
-  try {
-    const payload = decodeJwt(token);
-    return (payload.sub as string) || null;
-  } catch {
-    return null;
-  }
-}
+import type { VerifiedActor } from "./actor.ts";
 
 const WEBAPI_BASE_URL = "http://localhost:8080/WebAPI";
 
-/**
- * `openidDirect` validates the Logto token, but which credential it answers
- * with depends on the pinned webapi-be: older builds return the WebAPI session
- * JWT inline (`LoginService.Result`, mirrored in a `Bearer` response header),
- * newer ones return a short-lived `OneTimeCodeResponse` that must be redeemed
- * at `/user/login/otc`. Accept both — the submodule pin moves independently of
- * this shim, and reading only one shape takes every `/WebAPI` call down with a
- * 401 the moment the other is deployed.
- */
-async function exchangeToken(logtoToken: string): Promise<string | null> {
-  try {
-    const response = await fetch(`${WEBAPI_BASE_URL}/user/login/openidDirect`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${logtoToken}`,
-      },
-    });
-
-    if (!response.ok) {
-      console.error(
-        `[d2e-compat] Token exchange failed: ${response.status} ${await response.text()}`,
-      );
-      return null;
-    }
-
-    const headerJwt = response.headers.get("Bearer");
-    const body = await response.json().catch(() => null) as
-      | { jwt?: string | null; code?: string | null }
-      | null;
-
-    const directJwt = body?.jwt || headerJwt;
-    if (directJwt) {
-      return directJwt;
-    }
-
-    if (!body?.code) {
-      console.error(
-        "[d2e-compat] Token exchange: openidDirect returned neither a WebAPI JWT nor a one-time code",
-      );
-      return null;
-    }
-
-    return await redeemOneTimeCode(body.code);
-  } catch (err) {
-    console.error(`[d2e-compat] Token exchange error: ${err}`);
-    return null;
+export function recordWebApiMetric(event: "exchange" | "join" | "proxy", status: number, started: number) {
+  if (Deno.env.get("D2E_WEBAPI_AUTH_METRICS") === "true") {
+    console.info(JSON.stringify({
+      target: "webapi", event, status, durationMs: Math.round(performance.now() - started),
+    }));
   }
 }
 
-async function redeemOneTimeCode(code: string): Promise<string | null> {
-  const response = await fetch(
-    `${WEBAPI_BASE_URL}/user/login/otc?code=${encodeURIComponent(code)}`,
-  );
+type ExchangeResult =
+  | { status: 200; jwt: string }
+  | { status: 401 | 403 | 502; jwt: null };
 
-  if (!response.ok) {
-    console.error(
-      `[d2e-compat] Token exchange: one-time code rejected: ${response.status} ${await response
-        .text()}`,
-    );
-    return null;
-  }
+const unavailable = { status: 502, jwt: null } as const;
 
-  const { jwt } = await response.json() as { jwt?: string | null };
-  if (!jwt) {
-    console.error("[d2e-compat] Token exchange: redeemed one-time code carried no JWT");
-    return null;
-  }
-
-  return jwt;
+function credential(value: unknown): ExchangeResult {
+  return typeof value === "string" && /^[!-~]+$/.test(value)
+    ? { status: 200, jwt: value }
+    : unavailable;
 }
 
-/**
- * Exchanges already running, keyed by token subject.
- *
- * WHY THIS IS NOT AN OPTIMISATION. `openidDirect` does not just mint a JWT --
- * WebAPI rewrites the caller's roles as part of it, deleting their existing
- * `webapi.SEC_USER_ROLE` rows and reinserting. Run two of those at once for the
- * same user and the second deletes nothing, because the first already did:
- *
- *   HHH100501: Exception executing batch
- *     StaleStateException: Batch update returned unexpected row count from
- *     update [0]; actual row count: 0; expected: 1;
- *     statement executed: delete from webapi.SEC_USER_ROLE ...
- *   ObjectOptimisticLockingFailureException
- *   [d2e-compat] Token exchange failed: 500
- *
- * Every /WebAPI call used to exchange for itself, so a page that fans out hit
- * WebAPI with that many concurrent role rewrites. Atlas's data-source picker
- * asks /vocabulary/{key}/info for every source at once: on develop that is 16
- * parallel exchanges, one wins and the rest 500. The user sees no data sources
- * at all, and the dataset they pick is discarded because none of them validate
- * -- nothing that points at a role table.
- *
- * Sharing the in-flight promise makes those 16 into 1, which removes the race
- * rather than narrowing it: with a single writer there is no second delete to
- * lose. A plain result cache would NOT be enough -- the stampede happens before
- * any call has returned, so there would be nothing cached yet to reuse.
- *
- * Deliberately not caching the JWT afterwards. The map holds a promise only
- * while it is unresolved, so a later request always exchanges again and a role
- * change takes effect on the next call, exactly as before this.
- */
-const inflightExchanges = new Map<string, Promise<string | null>>();
+async function rejected(response: Response): Promise<ExchangeResult> {
+  await response.body?.cancel();
+  const { status } = response;
+  return status === 401 || status === 403 ? { status, jwt: null } : unavailable;
+}
 
-export async function getWebApiToken(logtoToken: string): Promise<string | null> {
-  const subject = getTokenSubject(logtoToken);
-  if (!subject) {
-    console.error("[d2e-compat] Token exchange: cannot extract subject");
-    return null;
-  }
-
-  const running = inflightExchanges.get(subject);
-  if (running) return await running;
-
-  const exchange = exchangeToken(logtoToken).finally(() => {
-    // Cleared whatever the outcome: a failed exchange must not be latched as a
-    // rejected promise that every later caller re-throws without retrying.
-    inflightExchanges.delete(subject);
+// Older WebAPI builds return the session inline or in Bearer. Newer ones
+// return a single-use code. Never log a response body or a URL carrying a code.
+async function exchangeToken(token: string, login: string, signal: AbortSignal): Promise<ExchangeResult> {
+  const response = await fetch(`${WEBAPI_BASE_URL}/user/login/openidDirect`, {
+    method: "GET", redirect: "error", signal,
+    headers: { Authorization: `Bearer ${token}` },
   });
-  inflightExchanges.set(subject, exchange);
+  if (!response.ok) return rejected(response);
 
-  return await exchange;
+  const body = await response.json().catch(() => null);
+  if (body?.login != null && body.login !== login) return unavailable;
+  const direct = body?.jwt || response.headers.get("Bearer");
+  if (direct) return credential(direct);
+  if (typeof body?.code !== "string" || !body.code) return unavailable;
+
+  const redeemed = await fetch(
+    `${WEBAPI_BASE_URL}/user/login/otc?code=${encodeURIComponent(body.code)}`,
+    { redirect: "error", signal },
+  );
+  if (!redeemed.ok) return rejected(redeemed);
+  const result = await redeemed.json();
+  if (result?.login != null && result.login !== login) return unavailable;
+  return credential(result?.jwt);
 }
 
-/** Test seam: the map is module state and outlives a single test. */
-export function _resetInflightExchanges(): void {
-  inflightExchanges.clear();
+// openidDirect deletes and recreates SEC_USER_ROLE rows. Concurrent logins
+// for the same WebAPI login can cause optimistic locking failures. Serialize
+// those writes locally, but only share a pending result for the exact same
+// verified token (including issuer, session, grants and audience).
+type Exchange = Promise<ExchangeResult>;
+const inflight = new Map<string, Exchange>();
+const writers = new Map<string, Exchange>();
+
+// Per-process key. Neither the bearer nor a stable identifier is a map key.
+let fingerprintKey: Promise<CryptoKey> | undefined;
+async function fingerprint(actor: VerifiedActor, token: string): Promise<string> {
+  fingerprintKey ??= crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const bytes = new TextEncoder().encode(JSON.stringify([actor.issuer, actor.subject, actor.sessionId, token]));
+  const digest = await crypto.subtle.sign("HMAC", await fingerprintKey, bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
+
+export async function getWebApiToken(actor: VerifiedActor, token: string): Promise<ExchangeResult> {
+  const started = performance.now();
+  let key: string;
+  try {
+    key = await fingerprint(actor, token);
+  } catch {
+    recordWebApiMetric("exchange", 502, started);
+    return unavailable;
+  }
+  const running = inflight.get(key);
+  if (running) {
+    const result = await running;
+    recordWebApiMetric("join", result.status, started);
+    return result;
+  }
+
+  const login = actor.subject.toLowerCase();
+  const previous = writers.get(login);
+  const signal = AbortSignal.timeout(30_000);
+  const exchange = (async () => {
+    if (previous) await previous;
+    try {
+      signal.throwIfAborted();
+      return await exchangeToken(token, login, signal);
+    } catch {
+      console.error("[d2e-compat] WebAPI exchange failed");
+      return unavailable;
+    }
+  })().finally(() => {
+    inflight.delete(key);
+    if (writers.get(login) === exchange) writers.delete(login);
+  });
+  writers.set(login, exchange);
+  inflight.set(key, exchange);
+  const result = await exchange;
+  recordWebApiMetric("exchange", result.status, started);
+  return result;
 }

@@ -1,6 +1,7 @@
 import { STATUS_CODE } from "jsr:@std/http@^1.0/status";
 import { Buffer } from "node:buffer";
 import type { Express, NextFunction, Request, Response } from "express";
+import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
 import { requireAdmin } from "../middleware/canonical-url.ts";
@@ -675,11 +676,11 @@ export function _addFunction(
       //
       // Identity source by path: trusted-scope plugins (authContext) carry it in
       // pgSettings["app.user_id"] (= the native token subject); d2e-scope plugins
-      // (d2eAuthn) carry the VERIFIED Logto subject on req.logtoSubject. Both are
+      // (d2eAuthn) carry the verified IdP subject on the request. Both are
       // trex-verified — a value the client set itself is never used.
       const pgSettings = (req as any).pgSettings;
       const verifiedUserId = pgSettings?.["app.user_id"] ??
-        (req as any).logtoSubject ?? undefined;
+        requestActor(req)?.subject;
 
       // Dev-only per-request code override (x-devx-serve-from; serve-from.ts).
       // Disabled unless DEVX_HOT_RELOAD=true, in which case the header is just

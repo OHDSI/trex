@@ -2,6 +2,7 @@ import { assertEquals } from "jsr:@std/assert";
 import { encodeBase64 } from "jsr:@std/encoding/base64";
 import { exportJWK, generateKeyPair, SignJWT } from "npm:jose";
 import { REQUIRED_URL_SCOPES, ROLE_SCOPES, SERVICE_CLIENT_ROLES, registerPluginRoles } from "../plugin/function.ts";
+import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { d2eAuthn } from "./plugin-authz.ts";
 
 // Same local-JWKS setup as d2e-compat/auth.test.ts: tokens are really signed, so
@@ -78,7 +79,7 @@ async function run(
   await d2eAuthn(req, res, () => {
     nexted = true;
   });
-  return { status, nexted, error };
+  return { status, nexted, error, actor: requestActor(req) };
 }
 
 async function mriquery(obj: unknown): Promise<string> {
@@ -234,6 +235,8 @@ Deno.test("d2eAuthn client-credentials authorization", async (t) => {
         const r = await run(researcherX, `/analytics-svc/pa/services/x?datasetId=X&mriquery=${q}`);
         assertEquals(r.nexted, true);
         assertEquals(r.status, 0);
+        assertEquals(r.actor?.subject, "user-1");
+        assertEquals(r.actor?.issuer, ISSUER);
       });
 
       await t.step("allows a researcher route that names no dataset", async () => {
