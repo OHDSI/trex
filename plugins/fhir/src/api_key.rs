@@ -13,14 +13,65 @@ pub const API_KEY_ENV: &str = "FHIR__API_KEY";
 /// Separate from `Authorization`, which callers use to forward their user's token.
 pub const API_KEY_HEADER: &str = "x-fhir-api-key";
 
-/// Read the shared key from the environment, so that it never passes through SQL text.
-/// Surrounding whitespace is ignored and an empty value means no key.
-pub fn api_key_from_env() -> Result<Option<String>, String> {
-    match std::env::var(API_KEY_ENV) {
-        Ok(value) => Ok(parse_api_key(&value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{API_KEY_ENV} is not valid UTF-8")),
+#[derive(Clone)]
+pub struct ApiKeys {
+    current: String,
+    rotation: Option<(String, u64)>,
+}
+
+fn now() -> Result<u64, String> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_secs()).map_err(|_| "Invalid system time".to_string())
+}
+
+impl ApiKeys {
+    fn configure(current: &str, next: &str, deadline: &str, required: &str, time: u64) -> Result<Option<Self>, String> {
+        let required = match required.trim() {
+            "true" | "1" => true,
+            "" | "false" | "0" => false,
+            _ => return Err("Invalid FHIR__API_KEY_REQUIRED".into()),
+        };
+        let Some(current) = parse_api_key(current) else {
+            return if required || !next.trim().is_empty() || !deadline.trim().is_empty() {
+                Err("FHIR__API_KEY is required".into())
+            } else {
+                Ok(None)
+            };
+        };
+        let rotation = match parse_api_key(next) {
+            None if deadline.trim().is_empty() => None,
+            None => return Err("Missing FHIR__API_KEY_NEXT".into()),
+            Some(next) => {
+                let cutoff = deadline.trim().parse::<u64>()
+                    .map_err(|_| "Set FHIR__API_KEY_CUTOVER to Unix seconds".to_string())?;
+                if next == current || cutoff == 0 || cutoff > time.saturating_add(86400) {
+                    return Err("Use distinct FHIR keys and a cutover within 24 hours".into());
+                }
+                Some((next, cutoff))
+            }
+        };
+        Ok(Some(Self { current, rotation }))
     }
+
+    fn accepts(&self, given: &[u8], time: u64) -> bool {
+        let current = constant_time_eq(given, self.current.as_bytes());
+        match &self.rotation {
+            Some((next, cutoff)) => constant_time_eq(given, next.as_bytes()) | (current && time < *cutoff),
+            None => current,
+        }
+    }
+}
+
+pub fn api_key_from_env() -> Result<Option<ApiKeys>, String> {
+    fn read(name: &str) -> Result<String, String> {
+        match std::env::var(name) {
+            Ok(value) => Ok(value),
+            Err(std::env::VarError::NotPresent) => Ok(String::new()),
+            Err(_) => Err(format!("{name} is not valid UTF-8")),
+        }
+    }
+    ApiKeys::configure(&read(API_KEY_ENV)?, &read("FHIR__API_KEY_NEXT")?,
+        &read("FHIR__API_KEY_CUTOVER")?, &read("FHIR__API_KEY_REQUIRED")?, now()?)
 }
 
 fn parse_api_key(value: &str) -> Option<String> {
@@ -37,8 +88,11 @@ pub async fn api_key_middleware(
     if let Some(expected) = &state.api_key {
         let authorized = request
             .headers()
-            .get(API_KEY_HEADER)
-            .is_some_and(|given| constant_time_eq(given.as_bytes(), expected.as_bytes()));
+            .get_all(API_KEY_HEADER);
+        let mut values = authorized.iter();
+        let authorized = values.next().is_some_and(|given| {
+            values.next().is_none() && now().is_ok_and(|time| expected.accepts(given.as_bytes(), time))
+        });
         if !authorized && request.uri().path() != "/health" {
             return AppError::Unauthorized(format!("Missing or invalid {API_KEY_HEADER} header"))
                 .into_response();
@@ -62,6 +116,24 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    #[test]
+    fn absolute_cutover_survives_restart_and_bad_settings_fail_closed() {
+        let load = |time| ApiKeys::configure("old", "new", "200", "true", time).unwrap().unwrap();
+        let keys = load(100);
+        assert!(keys.accepts(b"old", 199) && keys.accepts(b"new", 199));
+        assert!(!keys.accepts(b"old", 200));
+        assert!(keys.accepts(b"new", 200));
+        assert!(!load(300).accepts(b"old", 300));
+        assert!(!keys.accepts(b"other", 100));
+        for (current, next, deadline, required) in [
+            ("", "", "", "true"), ("", "new", "200", ""), ("old", "", "200", ""),
+            ("old", "new", "", ""), ("old", "old", "200", ""), ("old", "new", "86501", ""),
+            ("", "", "", "typo"),
+        ] {
+            assert!(ApiKeys::configure(current, next, deadline, required, 100).is_err());
+        }
+    }
+
     async fn get(api_key: Option<&str>, path: &str, headers: &[(&str, &str)]) -> (StatusCode, String) {
         let search_params =
             SearchParamRegistry::load_from_json(r#"{"resourceType":"Bundle","entry":[]}"#).unwrap();
@@ -70,7 +142,7 @@ mod tests {
             Arc::new(search_params),
             "memory".to_string(),
         )
-        .with_api_key(api_key.map(String::from));
+        .with_api_key(ApiKeys::configure(api_key.unwrap_or(""), "", "", "", 0).unwrap());
         let mut request = Request::builder().uri(path);
         for (name, value) in headers {
             request = request.header(*name, *value);

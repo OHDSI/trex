@@ -211,3 +211,15 @@ SELECT * FROM trex_fhir_status();
   (an alternative cohort-building path).
 - The integration tests under `integration-tests/test_fhir_*.py` show
   end-to-end flows: bundle ingestion, search, measure evaluation.
+
+### Rolling a server key
+
+Set `FHIR__API_KEY_REQUIRED=true` for deployments that require authentication.
+Keep `FHIR__API_KEY` set and stage a different `FHIR__API_KEY_NEXT` with
+`FHIR__API_KEY_CUTOVER` in Unix seconds, at most 24 hours ahead. Use the same
+absolute deadline on every replica and keep clocks synchronized. After all
+replicas accept both keys, switch the gateway to the next key and verify
+a protected request. At the deadline only the next key works, including
+after restart. Promote it to `FHIR__API_KEY` and clear both staging variables.
+Keep the promoted secret when rolling back application code. For immediate
+revocation replace the current key directly without staging.

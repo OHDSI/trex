@@ -10,7 +10,7 @@ pub struct AppState {
     pub search_params: Arc<SearchParamRegistry>,
     pub db_name: String,
     /// Shared key every request except `/health` must present; `None` leaves the server open.
-    pub api_key: Option<String>,
+    pub api_key: Option<crate::api_key::ApiKeys>,
 }
 
 impl AppState {
@@ -27,7 +27,7 @@ impl AppState {
         }
     }
 
-    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+    pub fn with_api_key(mut self, api_key: Option<crate::api_key::ApiKeys>) -> Self {
         self.api_key = api_key;
         self
     }
