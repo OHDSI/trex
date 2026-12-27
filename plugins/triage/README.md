@@ -51,7 +51,7 @@ Run from the repository root with the existing Trex dependencies. The integratio
 
 ```sh
 deno test --no-config --no-check -A --import-map plugins/triage/importmap.json plugins/triage/
-(cd core/server && TRIAGE_TEST_DATABASE_URL=postgres://localhost/triage_test deno test -A triage/)
+(cd core/server && TRIAGE_TEST_DATABASE_URL=postgres://localhost/triage_test deno test --no-config --node-modules-dir=manual --import-map deno.json --allow-all triage/)
 docker pull python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 python3 -B plugins/triage/runner/test_runner.py
 ```

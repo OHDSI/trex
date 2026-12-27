@@ -263,11 +263,13 @@ jobs:
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE claw_release_test'
           CLAW_TEST_DATABASE_URL="${DATABASE_URL%/*}/claw_release_test" deno test --no-check --allow-all releases/
+      # Resolve Node type references from the npm ci directory (core/server),
+      # without inheriting core/ as Deno’s workspace root. Keep type checking on.
       - name: Issue automation lifecycle
         working-directory: core/server
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE triage_test'
-          TRIAGE_TEST_DATABASE_URL="${DATABASE_URL%/*}/triage_test" deno test --allow-all triage/
+          TRIAGE_TEST_DATABASE_URL="${DATABASE_URL%/*}/triage_test" deno test --no-config --node-modules-dir=manual --import-map deno.json --allow-all triage/
       - name: Verify realtime replication and subscription lifecycle
         working-directory: core/server
         env:
