@@ -140,14 +140,15 @@
    DuckDB resolves it as a proper qualified name (and not as a single literal
    identifier containing a dot)."
   [qualified-table columns]
-  (let [parts (str/split qualified-table #"\.")
-        quoted-table (str/join "." (map #(format "\"%s\"" %) parts))
+  (let [quote-name (fn [n] (str "\"" (str/replace (str n) "\"" "\"\"") "\""))
+        parts (str/split qualified-table #"\.")
+        quoted-table (str/join "." (map quote-name parts))
         col-defs (for [{:keys [name trexsql-type nullable? precision scale]} columns]
                    (let [type-str (if (and (= trexsql-type "DECIMAL") precision (pos? precision))
                                     (format "DECIMAL(%d,%d)" precision (or scale 0))
                                     trexsql-type)
                          null-str (if nullable? "" " NOT NULL")]
-                     (format "\"%s\" %s%s" name type-str null-str)))]
+                     (format "%s %s%s" (quote-name name) type-str null-str)))]
     (format "CREATE TABLE IF NOT EXISTS %s (%s)"
             quoted-table
             (str/join ", " col-defs))))
