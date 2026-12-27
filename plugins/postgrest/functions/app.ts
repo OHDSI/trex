@@ -86,7 +86,7 @@ export async function handle(req: Request): Promise<Response> {
     }
 
     if (path.startsWith("/admin")) {
-      const adminResponse = await handleAdmin(path, req.method);
+      const adminResponse = await handleAdmin(path, req.method, req.headers.get("Authorization"));
       if (adminResponse) return adminResponse;
     }
 
