@@ -1,4 +1,5 @@
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -24,7 +25,6 @@ pub(crate) fn ensure_crypto_provider() {
 
 use duckdb::arrow::datatypes::Schema;
 use duckdb::arrow::record_batch::RecordBatch;
-use duckdb::params;
 use async_trait::async_trait;
 use futures::{stream, Sink};
 use serde_json;
@@ -35,11 +35,10 @@ use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth};
 use pgwire::api::auth::{AuthSource, DefaultServerParameterProvider, LoginInfo, Password};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
-use pgwire::api::stmt::NoopQueryParser;
-use pgwire::api::results::{Response, Tag, QueryResponse, DescribeStatementResponse, DescribePortalResponse, FieldInfo};
+use pgwire::api::results::{FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::{PgWireConnectionState, PgWireServerHandlers, ClientInfo, Type};
-use pgwire::api::portal::{Portal, Format};
-use pgwire::api::stmt::StoredStatement;
+use pgwire::api::portal::Format;
+use pgwire::messages::response::TransactionStatus;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
@@ -47,10 +46,13 @@ use pgwire::tokio::process_socket;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
-use arrow_pg::datatypes::{encode_recordbatch, into_pg_type};
+use arrow_pg::datatypes::encode_recordbatch;
 
-use crate::get_describe_connection;
+use crate::sql_text::{self, Transaction};
 use crate::server_registry::{ServerHandle, ServerRegistry};
+
+mod extended;
+use extended::{guarded, transaction_response};
 
 const DEBUG_LOGGING: bool = false;
 
@@ -626,6 +628,8 @@ pub struct TrexQueryHandler {
     server_port: u16,
     worker_id: usize,
     connection: Arc<ConnectionState>,
+    /// Set once the client may have created temporary objects.
+    has_temp: Arc<AtomicBool>,
 }
 
 impl TrexQueryHandler {
@@ -635,6 +639,7 @@ impl TrexQueryHandler {
             server_port: port,
             worker_id,
             connection,
+            has_temp: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -647,6 +652,12 @@ impl TrexQueryHandler {
             .get()
             .map(|s| s.0)
             .ok_or_else(|| fatal("28000", "connection has no session".to_owned()))
+    }
+
+    fn note_temp_objects(&self, sql: &str) {
+        if sql.to_ascii_lowercase().contains("temp") {
+            self.has_temp.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -739,32 +750,6 @@ impl StartupHandler for TrexStartupHandler {
     }
 }
 
-/// Convert trexsql statement columns to pgwire field info (for describe operations)
-pub(crate) fn row_desc_from_stmt(stmt: &duckdb::Statement, format: &Format) -> PgWireResult<Vec<FieldInfo>> {
-    let columns = stmt.column_count();
-    if columns == 1 {
-        let name = stmt.column_name(0).cloned().unwrap_or_default();
-        let datatype = stmt.column_type(0);
-        let pg = into_pg_type(&datatype).unwrap_or(Type::TEXT);
-        if (name == "Success" && pg == Type::BOOL) || (name == "Count" && pg == Type::INT8) {
-            return Ok(Vec::new());
-        }
-    }
-    (0..columns)
-        .map(|idx| {
-            let datatype = stmt.column_type(idx);
-            let name = stmt.column_name(idx).map_or("unknown".to_string(), |v| v.clone());
-            Ok(FieldInfo::new(
-                name.to_string(),
-                None,
-                None,
-                into_pg_type(&datatype).unwrap_or(Type::TEXT),
-                format.format_for(idx),
-            ))
-        })
-        .collect()
-}
-
 /// Detects DuckDB's synthetic result schemas for statements that have no
 /// user-visible output. DuckDB returns `Success: bool` for control statements
 /// (BEGIN/COMMIT/ROLLBACK/USE/SET) and `Count: int64` for DDL/DML, while real
@@ -784,6 +769,14 @@ pub(crate) fn is_duckdb_non_query_schema(schema: &duckdb::arrow::datatypes::Sche
     )
 }
 
+/// Format of column `idx`; `Format::format_for` panics past the client's list.
+pub(crate) fn format_for(format: &Format, idx: usize) -> FieldFormat {
+    match format {
+        Format::Individual(codes) => codes.get(idx).map_or(FieldFormat::Text, |c| FieldFormat::from(*c)),
+        other => other.format_for(idx),
+    }
+}
+
 /// Convert Arrow schema to pgwire field info.
 ///
 /// The pg type is derived from the *original* Arrow data type (so TIMESTAMPTZ
@@ -797,7 +790,7 @@ pub(crate) fn schema_to_field_info(schema: &duckdb::arrow::datatypes::Schema, fo
             None,
             None,
             pg_type,
-            format.format_for(idx),
+            format_for(format, idx),
         ))
     }).collect()
 }
@@ -1385,6 +1378,15 @@ impl SimpleQueryHandler for TrexQueryHandler {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
+        guarded(self.simple_query(_client, query)).await
+    }
+}
+
+impl TrexQueryHandler {
+    async fn simple_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
         log_debug(&format!("SimpleQuery: {}", query));
         let session_id = self.session_id()?;
 
@@ -1447,6 +1449,20 @@ impl SimpleQueryHandler for TrexQueryHandler {
             }
 
             log_debug(&format!("Submitting query: {}", sql));
+            self.note_temp_objects(&sql);
+            // The session rolls a transaction back as soon as a statement fails, so
+            // the client's own ROLLBACK may find none.
+            if sql_text::transaction(&sql) == Some(Transaction::Rollback)
+                && _client.transaction_status() == TransactionStatus::Error
+            {
+                self.roll_back().await;
+                responses.push(Response::TransactionEnd(Tag::new("ROLLBACK")));
+                continue;
+            }
+            if sql_text::is_deallocate_all(&sql) {
+                responses.push(self.deallocate_all().await?);
+                continue;
+            }
             let (actual_sql, fallback_sql) = match &hana_credentials {
                 Some(creds) if !is_local_session_statement(&sql) => {
                     (wrap_query_for_hana(&sql, creds, session_id), Some(sql.clone()))
@@ -1469,7 +1485,15 @@ impl SimpleQueryHandler for TrexQueryHandler {
                 || is_duckdb_non_query_schema(&schema)
             {
                 log_debug("Got EXECUTE result");
-                responses.push(Response::Execution(Tag::new("OK").with_rows(0)));
+                responses.push(transaction_response(&sql).unwrap_or_else(|| {
+                    let tag = Tag::new("OK").with_rows(0);
+                    // A `BEGIN; ...` text stays in one piece, see `split_sql_statements`.
+                    match sql_text::last_transaction(&sql) {
+                        Some(Transaction::Begin) => Response::TransactionStart(tag),
+                        Some(_) => Response::TransactionEnd(tag),
+                        None => Response::Execution(tag),
+                    }
+                }));
             } else {
                 log_debug(&format!("Got SELECT result: {} batches", batches.len()));
                 let header = Arc::new(schema_to_field_info(&schema, &Format::UnifiedText)?);
@@ -1487,229 +1511,6 @@ impl SimpleQueryHandler for TrexQueryHandler {
         }
 
         Ok(responses)
-    }
-}
-
-#[async_trait]
-impl ExtendedQueryHandler for TrexQueryHandler {
-    type Statement = String;
-    type QueryParser = NoopQueryParser;
-
-    fn query_parser(&self) -> Arc<Self::QueryParser> {
-        Arc::new(NoopQueryParser::new())
-    }
-
-    async fn do_query<C>(
-        &self,
-        _client: &mut C,
-        portal: &Portal<Self::Statement>,
-        _max_rows: usize,
-    ) -> PgWireResult<Response>
-    where
-        C: ClientInfo + Unpin + Send + Sync,
-    {
-        let query = portal.statement.statement.clone();
-        log_debug(&format!("ExtendedQuery: {}", query));
-        let session_id = self.session_id()?;
-
-        // See SimpleQueryHandler::do_query for context.
-        if is_postgres_only_set(&query) {
-            log_debug(&format!("Intercepting pg-compat SET: {}", query));
-            return Ok(Response::Execution(Tag::new("SET").with_rows(0)));
-        }
-
-        let login_info = LoginInfo::from_client_info(_client);
-        if let Some(db) = login_info.database() {
-            if let Some(db_credentials) = ServerRegistry::instance().get_db_credentials(&self.server_host, self.server_port) {
-                if matches!(check_database_action(db, &db_credentials), DatabaseAction::SetDatabase) {
-                    let use_sql = format!("USE \"{}\"", db.replace('"', "\"\""));
-                    let result = tokio::task::spawn_blocking(move || {
-                        trex_pool_client::session_execute(session_id, &use_sql).map(|_| ())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("spawn error: {e}")));
-                    if let Err(err) = result {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".to_owned(),
-                            "XX000".to_owned(),
-                            format!("Failed to set database context: {}", err),
-                        ))));
-                    }
-                }
-            }
-        }
-
-        // HANA passthrough (see SimpleQueryHandler::do_query): wrap for HANA when the
-        // connection database resolves to a HANA credential, else run as-is on DuckDB.
-        let database = login_info.database().map(|s| s.to_string());
-        let hana_credentials =
-            get_hana_credentials_if_available(&database, &self.server_host, self.server_port);
-        let (actual_query, fallback_query) = match &hana_credentials {
-            Some(creds) if !is_local_session_statement(&query) => {
-                (wrap_query_for_hana(&query, creds, session_id), Some(query.clone()))
-            }
-            _ => (query.clone(), None),
-        };
-        let (schema, batches): (Arc<Schema>, Vec<RecordBatch>) = tokio::task::spawn_blocking(move || {
-            execute_with_fallback(&actual_query, fallback_query.as_deref(), |q| {
-                trex_pool_client::session_execute(session_id, q)
-            })
-        }).await.map_err(|e| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "XX000".to_owned(),
-                format!("Query execution failed: {}", e),
-            )))
-        })?.map_err(exec_error)?;
-
-        if (schema.fields().is_empty() && batches.is_empty())
-            || is_duckdb_non_query_schema(&schema)
-        {
-            Ok(Response::Execution(Tag::new("OK").with_rows(0)))
-        } else {
-            let header = Arc::new(schema_to_field_info(&schema, &Format::UnifiedText)?);
-            let data = encode_batches_safely(header.clone(), batches);
-
-            Ok(Response::Query(QueryResponse::new(
-                header,
-                stream::iter(data.into_iter()),
-            )))
-        }
-    }
-
-    async fn do_describe_statement<C>(
-        &self,
-        _client: &mut C,
-        stmt: &StoredStatement<Self::Statement>,
-    ) -> PgWireResult<DescribeStatementResponse>
-    where
-        C: ClientInfo + Unpin + Send + Sync,
-    {
-        let login_info = LoginInfo::from_client_info(_client);
-        let database = login_info.database().map(|s| s.to_string());
-
-        // Use the per-worker describe connection so USE DATABASE state is isolated
-        // per session and doesn't leak between concurrent clients.
-        let connection = get_describe_connection(self.worker_id).ok_or_else(|| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "XX000".to_owned(),
-                "No describe connection available".to_owned(),
-            )))
-        })?;
-        let statement = stmt.statement.clone();
-        let param_types = stmt.parameter_types.clone();
-        let server_host = self.server_host.clone();
-        let server_port = self.server_port;
-        let session_id = self.session_id()?;
-
-        tokio::task::spawn_blocking(move || -> PgWireResult<DescribeStatementResponse> {
-            let guard = connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let conn = &*guard;
-
-            if let Some(db) = &database {
-                if let Some(db_credentials) = ServerRegistry::instance().get_db_credentials(&server_host, server_port) {
-                    match check_database_action(db, &db_credentials) {
-                        DatabaseAction::SetDatabase => {
-                            let _ = conn.execute(&format!("USE \"{}\"", db.replace('"', "\"\"")), params![]);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let hana_credentials = get_hana_credentials_if_available(&database, &server_host, server_port);
-
-            let (actual_statement, fallback_statement) = if let Some(hana_creds) = &hana_credentials {
-                (wrap_query_for_hana(&statement, hana_creds, session_id), Some(statement.clone()))
-            } else {
-                (statement.clone(), None)
-            };
-
-            let fallback_ref = fallback_statement.as_deref();
-            let stmt = execute_with_fallback(&actual_statement, fallback_ref, |query_str| {
-                conn.prepare(query_str)
-            }).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-
-            let fields = row_desc_from_stmt(&stmt, &Format::UnifiedBinary)?;
-            let param_types_unwrapped: Vec<Type> = param_types.into_iter().filter_map(|t| t).collect();
-            Ok(DescribeStatementResponse::new(param_types_unwrapped, fields))
-        })
-        .await
-        .map_err(|e| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "XX000".to_owned(),
-                format!("Task execution failed: {}", e),
-            )))
-        })?
-    }
-
-    async fn do_describe_portal<C>(
-        &self,
-        _client: &mut C,
-        portal: &Portal<Self::Statement>,
-    ) -> PgWireResult<DescribePortalResponse>
-    where
-        C: ClientInfo + Unpin + Send + Sync,
-    {
-        let login_info = LoginInfo::from_client_info(_client);
-        let database = login_info.database().map(|s| s.to_string());
-
-        // Use the per-worker describe connection so USE DATABASE state is isolated
-        // per session and doesn't leak between concurrent clients.
-        let connection = get_describe_connection(self.worker_id).ok_or_else(|| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "XX000".to_owned(),
-                "No describe connection available".to_owned(),
-            )))
-        })?;
-        let statement = portal.statement.statement.clone();
-        let format = portal.result_column_format.clone();
-        let server_host = self.server_host.clone();
-        let server_port = self.server_port;
-        let session_id = self.session_id()?;
-
-        tokio::task::spawn_blocking(move || -> PgWireResult<DescribePortalResponse> {
-            let guard = connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let conn = &*guard;
-
-            if let Some(db) = &database {
-                if let Some(db_credentials) = ServerRegistry::instance().get_db_credentials(&server_host, server_port) {
-                    match check_database_action(db, &db_credentials) {
-                        DatabaseAction::SetDatabase => {
-                            let _ = conn.execute(&format!("USE \"{}\"", db.replace('"', "\"\"")), params![]);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let hana_credentials = get_hana_credentials_if_available(&database, &server_host, server_port);
-
-            let (actual_statement, fallback_statement) = if let Some(hana_creds) = &hana_credentials {
-                (wrap_query_for_hana(&statement, hana_creds, session_id), Some(statement.clone()))
-            } else {
-                (statement.clone(), None)
-            };
-
-            let fallback_ref = fallback_statement.as_deref();
-            let stmt = execute_with_fallback(&actual_statement, fallback_ref, |query_str| {
-                conn.prepare(query_str)
-            }).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-
-            let fields = row_desc_from_stmt(&stmt, &format)?;
-            Ok(DescribePortalResponse::new(fields))
-        })
-        .await
-        .map_err(|e| {
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_owned(),
-                "XX000".to_owned(),
-                format!("Task execution failed: {}", e),
-            )))
-        })?
     }
 }
 

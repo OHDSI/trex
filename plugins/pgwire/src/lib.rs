@@ -2,8 +2,11 @@ extern crate duckdb;
 extern crate duckdb_loadable_macros;
 extern crate libduckdb_sys;
 
+mod describe;
 mod pgwire_server;
 mod server_registry;
+mod sql_text;
+mod wire_values;
 
 // Re-exports for integration tests in `tests/*.rs`. No `#[cfg(test)]` guard:
 // the integration test crate compiles the library without `--cfg test`, so a
@@ -22,39 +25,8 @@ use libduckdb_sys as ffi;
 use std::{
     error::Error,
     ffi::CString,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock as OnceCell},
+    sync::atomic::{AtomicBool, Ordering},
 };
-
-static DESCRIBE_CONNECTIONS: OnceCell<Vec<Arc<Mutex<Connection>>>> = OnceCell::new();
-
-const DESCRIBE_POOL_SIZE: usize = 4;
-
-fn store_shared_connection(connection: &Connection) -> Result<(), Box<dyn Error>> {
-    // Create one describe connection per worker so each pgwire session gets its
-    // own connection for DESCRIBE operations, preventing USE DATABASE state from
-    // leaking between sessions that share the same worker_id.
-    let mut describe_conns = Vec::with_capacity(DESCRIBE_POOL_SIZE);
-    for i in 0..DESCRIBE_POOL_SIZE {
-        let cloned = connection
-            .try_clone()
-            .map_err(|e| format!("describe connection clone {i}: {e}"))?;
-        describe_conns.push(Arc::new(Mutex::new(cloned)));
-    }
-
-    DESCRIBE_CONNECTIONS
-        .set(describe_conns)
-        .map_err(|_| "describe connections already stored")?;
-
-    Ok(())
-}
-
-/// Returns the describe connection for the given worker_id, ensuring USE DATABASE
-/// state is isolated per worker (and thus per pgwire session).
-pub fn get_describe_connection(worker_id: usize) -> Option<Arc<Mutex<Connection>>> {
-    DESCRIBE_CONNECTIONS.get().and_then(|conns| {
-        conns.get(worker_id % conns.len()).cloned()
-    })
-}
 
 struct PgwireVersionScalar;
 
@@ -305,7 +277,7 @@ impl VTab for PgWireServerStatusTable {
 
 #[duckdb_entrypoint_c_api(min_duckdb_version = "v1.5.6")]
 pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>> {
-    store_shared_connection(&con)?;
+    describe::init(&con)?;
 
     con.register_scalar_function::<PgwireVersionScalar>("trex_pgwire_version")
         .expect("Failed to register trex_pgwire_version scalar function");
