@@ -22,8 +22,21 @@ export async function secrets(r: Repo): Promise<Secrets> {
   return JSON.parse(await decryptWithDek(r.credentials));
 }
 const encode = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+// Installation credentials must only reach the fixed GitHub API origin.
+// Assign path and query separately so neither can replace the authority.
+export function githubApiUrl(path: string): URL {
+  ensure(/^\/(?:app|repos|search)\//.test(path) && !/[\\#\s]/.test(path), "Invalid GitHub endpoint");
+  const url = new URL("https://api.github.com/");
+  const query = path.indexOf("?");
+  const pathname = query === -1 ? path : path.slice(0, query);
+  url.pathname = pathname;
+  ensure(url.pathname === pathname, "Invalid GitHub path");
+  if (query !== -1) url.search = path.slice(query);
+  return url;
+}
+
 async function request(token: string, path: string, body?: unknown, method = body ? "POST" : "GET") {
-  const res = await fetch("https://api.github.com" + path, {
+  const res = await fetch(githubApiUrl(path), {
     method,
     redirect: "manual",
     signal: AbortSignal.timeout(20000),

@@ -11,7 +11,7 @@ import { mountTriage } from "./routes.ts";
 import { assessment, type Config, digest, hold, validate } from "./policy.ts";
 import { claim, run } from "./worker.ts";
 import { safePath, validateEdits } from "./agent.ts";
-import { GitHub } from "./github.ts";
+import { GitHub, githubApiUrl } from "./github.ts";
 const owner = crypto.randomUUID();
 const c: Config = {
   repo: "example/test",
@@ -306,4 +306,15 @@ Deno.test({
       await db.end();
     }
   },
+});
+
+Deno.test("GitHub credentials stay on the fixed API origin", () => {
+  const path = "/search/issues?q=repo%3Aexample%2Ftest%20%237";
+  const url = githubApiUrl(path);
+  assert.equal(url.origin, "https://api.github.com");
+  assert.equal(url.pathname + url.search, path);
+  assert.equal(githubApiUrl("/repos/example/test/commits/feature%2Fbranch").hostname, "api.github.com");
+  for (const invalid of ["//example.org", "/repos/../outside", "https://example.org", "/repos/a#fragment"]) {
+    assert.throws(() => githubApiUrl(invalid));
+  }
 });
