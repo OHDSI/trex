@@ -96,6 +96,8 @@ export interface AgentEngine {
 }
 
 export interface AgentConfig {
+  /** Require a trusted user on creation and bind every session route to its owner. */
+  requireSessionOwner?: boolean;
   model?: string; // eve/AI-Gateway format: "provider/model-id"
   maxSteps?: number;
   // Cap on output tokens per model call. A model that degenerates into

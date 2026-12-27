@@ -93,7 +93,7 @@ export function agentInfo(agent: LoadedAgent, agentName: string) {
       name: agentName,
       nodeId: "root",
     },
-    capabilities: { devRoutes: false },
+    capabilities: { devRoutes: false, ...(agent.config.requireSessionOwner ? { ownerBoundSessions: true } : {}) },
     channels: { routes: [], shadowed: [] },
     composition: { disabled: [], shadowed: [] },
     connections: [],

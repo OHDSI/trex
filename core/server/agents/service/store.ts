@@ -144,7 +144,7 @@ export function createStore(query: QueryFn) {
     // whether that parent should be woken.
     async getSession(id: string) {
       const r = await query(
-        `SELECT id, status, created_by, parent_session_id, detached, nickname FROM agents.sessions WHERE id = $1`,
+        `SELECT id, status, created_by, plugin, agent, parent_session_id, detached, nickname FROM agents.sessions WHERE id = $1`,
         [id],
       );
       return r.rows[0] ?? null;

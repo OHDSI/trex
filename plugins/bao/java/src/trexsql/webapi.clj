@@ -1797,10 +1797,21 @@
             ;; instead of handing to the JSON encoder.
             body (normalize-proxy-body (:body request))
             remainder (or (get-in request [:path-params :path]) "")
+            headless? (str/starts-with? remainder "headless/")
+            headless-base (System/getenv "BAO_HEADLESS_UPSTREAM_BASE")
             upstream (assoc request :body body :uri (str "/" remainder))]
-        (if vouching?
+        (cond
+          headless?
+          (if (and vouching? (not (str/blank? headless-base))
+                   (re-matches #"headless/eve/v1/(info|health|session(/[a-zA-Z0-9_-]+(/(stream|cancel))?)?)" remainder))
+            (vouched-forward (assoc upstream :uri (subs remainder 8))
+                             headless-base key login {:relay-authorization? true})
+            (response 404 {:error "NOT_FOUND"}))
+
+          vouching?
           (vouched-forward upstream @agent-upstream-base key login
                            {:relay-authorization? true})
+          :else
           (let [auth (get-in request [:headers "authorization"])
                 extra (cond-> {"apikey" key}
                         (not (str/blank? auth)) (assoc "authorization" auth))]
