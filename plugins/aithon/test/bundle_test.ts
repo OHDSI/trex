@@ -528,8 +528,57 @@ Deno.test("batch: malformed-resourceType entry becomes batch-error; valid siblin
   // First entry is a batch-error wrapping the validation failure
   assertEquals(body.entry[0].response.status, "400 Bad Request");
   assertEquals(body.entry[0].response.outcome.resourceType, "OperationOutcome");
-  assertStringIncludes(body.entry[0].response.outcome.issue[0].diagnostics, "Invalid resourceType");
+  assertStringIncludes(body.entry[0].response.outcome.issue[0].diagnostics, "Invalid resource type");
 
   // Second entry succeeded (201 Created)
   assertEquals(body.entry[1].response.status, "201 Created");
+});
+
+Deno.test("every entry method validates resource type and id before running SQL", async () => {
+  const state = makeState(["Patient"]);
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    for (const [resourceType, url] of [["Unknown", "Unknown/1"], ['Patient" x', "Patient/1"], ["Patient", "Patient/a b"]]) {
+      if (method === "POST" && resourceType === "Patient") continue; // POST ids are generated
+      const { conn, calls } = makeFakeConn();
+      const bundle = { resourceType: "Bundle", type: "transaction", entry: [{ resource: { resourceType }, request: { method, url } }] };
+      let status = 0;
+      try {
+        await processBundle("ds1", bundle, conn, state);
+      } catch (e) {
+        status = (e as FhirError).status;
+      }
+      assertEquals(status, 400, `${method} ${resourceType} ${url}`);
+      assertEquals(calls.map((c) => c.sql), ["BEGIN TRANSACTION", "ROLLBACK"]);
+    }
+  }
+});
+
+Deno.test("DELETE entry: a failed history write rolls back", async () => {
+  const state = makeState(["Patient"]);
+  const responses = () =>
+    new Map<string | RegExp, any[] | Error>([
+      ["_history", new Error("constraint violation")],
+      ["SELECT _version_id", [{ _version_id: "1", _raw: "{}" }]],
+    ]);
+  const entry = [{ resource: { resourceType: "Patient" }, request: { method: "DELETE", url: "Patient/p1" } }];
+
+  const tx = makeFakeConn(responses());
+  let message = "";
+  try {
+    await processBundle("ds1", { resourceType: "Bundle", type: "transaction", entry }, tx.conn, state);
+  } catch (e) {
+    message = (e as FhirError).diagnostics;
+  }
+  assertStringIncludes(message, "History write failed");
+
+  const batch = makeFakeConn(responses());
+  const res = await processBundle("ds1", { resourceType: "Bundle", type: "batch", entry }, batch.conn, state);
+  assertEquals((await res.json()).entry[0].response.status, "400 Bad Request");
+
+  for (const { calls } of [tx, batch]) {
+    const sqls = calls.map((c) => c.sql);
+    assertEquals(sqls[0], "BEGIN TRANSACTION");
+    assertEquals(sqls.at(-1), "ROLLBACK");
+    assertEquals(sqls.some((s) => s.startsWith("UPDATE")), false);
+  }
 });

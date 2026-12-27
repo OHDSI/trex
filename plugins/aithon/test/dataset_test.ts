@@ -1,7 +1,7 @@
 // @ts-nocheck
 // Port of dataset.rs #[cfg(test)] — all 27 pure-helper tests + handler tests.
 
-import { assertEquals, assertRejects } from "std/assert/mod.ts";
+import { assertEquals, assertRejects, assertThrows } from "std/assert/mod.ts";
 import {
   validateCreateDatasetId,
   buildHistoryDdl,
@@ -26,6 +26,7 @@ import {
   getDataset,
   updateDataset,
   deleteDataset,
+  ensureHistoryKey,
 } from "../functions/handlers/dataset.ts";
 import { FhirError } from "../functions/error.ts";
 import { ResourceRegistry } from "../functions/fhir/resource_registry.ts";
@@ -717,4 +718,105 @@ Deno.test("updateDataset happy path: 200 with list_concat UPDATE", async () => {
     (s) => s.includes("list_concat") && s.includes("resource_types"),
   );
   assertEquals(hasUpdate, true, `Expected list_concat UPDATE in: ${sqlLog.join(" | ")}`);
+});
+
+// ---------------------------------------------------------------------------
+// Schema ownership
+// ---------------------------------------------------------------------------
+
+const onePatientRegistry = {
+  resourceTypeNames() { return ["Patient"]; },
+  generateAllDdl() { return [{ resourceType: "Patient", ddl: "CREATE TABLE patient_ddl", error: null }]; },
+  isKnownResourceType() { return true; },
+} as any;
+
+async function createLog(handler: (sql: string) => unknown[]) {
+  const sqlLog: string[] = [];
+  const conn = makeFakeConn((sql) => { sqlLog.push(sql); return handler(sql); });
+  let error: FhirError | undefined;
+  try {
+    await createDataset({ id: "My-Data", name: "n" }, conn, { ...makeState(), registry: onePatientRegistry });
+  } catch (e) {
+    error = e as FhirError;
+  }
+  return { sqlLog, error };
+}
+
+Deno.test("createDataset refuses an id that shares a schema with a registered dataset", async () => {
+  const { sqlLog, error } = await createLog((sql) => sql.includes("lower(replace(id") ? [{ id: "my-data" }] : []);
+  assertEquals(error?.status, 400);
+  assertEquals(sqlLog.some((s) => s.includes("= 'my_data'")), true);
+  assertEquals(sqlLog.some((s) => s.startsWith('CREATE SCHEMA "') || s.startsWith("DROP")), false);
+});
+
+Deno.test("createDataset refuses an existing schema and leaves it in place", async () => {
+  const { sqlLog, error } = await createLog((sql) => {
+    if (sql.startsWith("CREATE SCHEMA") && sql.includes("My_Data")) throw new Error('Schema with name "My_Data" already exists!');
+    return [];
+  });
+  assertEquals(error?.status, 409);
+  assertEquals(sqlLog.some((s) => s.startsWith("DROP")), false);
+});
+
+Deno.test("createDataset drops the schema it created when a later step fails", async () => {
+  for (const step of ["_history", "patient_ddl", "INSERT INTO"]) {
+    const { sqlLog, error } = await createLog((sql) => {
+      if (sql.includes(step)) throw new Error("boom");
+      return [];
+    });
+    assertEquals(error?.status, 500, step);
+    assertEquals(sqlLog.at(-1)?.startsWith("DROP SCHEMA"), true, step);
+  }
+});
+
+Deno.test("deleteDataset keeps a schema that another dataset uses", async () => {
+  const sqlLog: string[] = [];
+  const conn = makeFakeConn((sql) => {
+    sqlLog.push(sql);
+    if (sql.includes("lower(replace(id")) return [{ id: "ds-1" }, { id: "DS-1" }];
+    return sql.includes("SELECT status") ? [{ status: "active" }] : [];
+  });
+  assertEquals((await deleteDataset("ds-1", conn, makeState())).status, 204);
+  assertEquals(sqlLog.some((s) => s.startsWith("DROP")), false);
+  assertEquals(sqlLog.some((s) => s.startsWith("DELETE FROM")), true);
+});
+
+Deno.test("parseCustomDefinitions rejects a resource type that is not alphanumeric", () => {
+  assertThrows(() => parseCustomDefinitions(makeCustomSdBundle('My"Type')), FhirError, "Invalid resource type");
+});
+
+// ---------------------------------------------------------------------------
+// History key
+// ---------------------------------------------------------------------------
+
+Deno.test("history key includes the resource type", () => {
+  assertEquals(buildHistoryDdl("s").includes("PRIMARY KEY (_resource_type, _id, _version_id)"), true);
+});
+
+Deno.test("ensureHistoryKey rebuilds an earlier table once, in a transaction", async () => {
+  const sqlLog: string[] = [];
+  const conn = makeFakeConn((sql) => {
+    sqlLog.push(sql);
+    return sql.includes("duckdb_constraints") ? [{ is_current: "false" }] : [];
+  });
+  await ensureHistoryKey("rebuild-1", conn, makeState());
+  await ensureHistoryKey("rebuild-1", conn, makeState());
+  assertEquals(sqlLog.map((s) => s.split(" ").slice(0, 2).join(" ")), [
+    "SELECT list_contains(constraint_column_names,", "BEGIN TRANSACTION", "CREATE TABLE", "INSERT INTO", "DROP TABLE", "ALTER TABLE", "COMMIT",
+  ]);
+});
+
+Deno.test("ensureHistoryKey reports a failed rebuild and tries again on the next write", async () => {
+  let fail = true;
+  const sqlLog: string[] = [];
+  const conn = makeFakeConn((sql) => {
+    sqlLog.push(sql);
+    if (sql.startsWith("INSERT") && fail) throw new Error("boom");
+    return sql.includes("duckdb_constraints") ? [{ is_current: "false" }] : [];
+  });
+  await assertRejects(() => ensureHistoryKey("rebuild-2", conn, makeState()), FhirError);
+  assertEquals(sqlLog.includes("ROLLBACK"), true);
+  fail = false;
+  await ensureHistoryKey("rebuild-2", conn, makeState());
+  assertEquals(sqlLog.at(-1), "COMMIT");
 });

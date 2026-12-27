@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 use crate::fhir::resource_registry::ResourceRegistry;
 use crate::fhir::search_parameter::SearchParamRegistry;
 use crate::fhir::structure_definition::DefinitionRegistry;
+use crate::handlers::dataset::rebuild_outdated_history;
 use crate::query_executor::RequestConn;
 use crate::router::build_router;
 use crate::server_registry::{ServerHandle, ServerRegistry};
@@ -76,6 +77,7 @@ pub fn start_fhir_server(host: String, port: u16, db_name: String, _db_path: Str
                         std::io::Error::new(std::io::ErrorKind::Other, e)
                     })?;
                     init_fhir_meta(&init_conn, &db_name).await;
+                    rebuild_outdated_history(&init_conn, &db_name).await;
                 }
 
                 eprintln!("[fhir] Loading FHIR R4 StructureDefinitions...");

@@ -74,8 +74,13 @@ one lowercase table per resource type plus `_history` and
 `_version_id`, `_last_updated`, `_raw` (the resource JSON) and `_is_deleted`;
 updates push the prior version into `_history`. Load data with a transaction
 Bundle (`POST /{dataset_id}`), NDJSON via `$import`, or individual `POST`
-requests. See `integration-tests/test_fhir_standalone.py` for the end-to-end
+requests. `_history` is keyed by resource type, id and version; a table created
+by an earlier version without the type in its key is rebuilt, with all its
+rows, when the server starts. See `integration-tests/test_fhir_standalone.py` for the end-to-end
 flows.
+
+Search parameters, dataset ids and `meta` handling are described in
+[FHIR REST API → Search](../apis/fhir#search) and the sections after it.
 
 ## Deleting resources
 
@@ -95,7 +100,9 @@ The FHIR server compiles CQL (as ELM) to SQL and runs it against the dataset:
   JSON), `cql` (CQL text, translated with `trex_fhir_cql_translate` from the
   [cql2elm extension](cql2elm), which must be loaded), or `libraryUrl` (the
   URL of a stored `Library` resource). It returns a `Parameters` resource with
-  the results of the library's definitions.
+  the results of the library's definitions. A library that calls a function
+  other than the CQL conversions and common string and math functions is
+  rejected.
 - `$evaluate-measure` loads the `Measure` (by id in the path, or by the
   `measure` query/body parameter), follows its first `library` reference to a
   stored `Library`, takes the ELM from its `application/elm+json` content and
