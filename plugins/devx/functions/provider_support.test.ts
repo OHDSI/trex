@@ -179,7 +179,7 @@ Deno.test("assertProviderAllowedForAgent: claude-code is rejected for claw and d
 });
 
 Deno.test("assertProviderAllowedForAgent: every other provider is allowed for every agent", () => {
-  for (const agent of ["devx", "claw", "d2esupport"] as const) {
+  for (const agent of ["devx", "claw", "d2esupport", "triage"] as const) {
     for (const provider of ["anthropic", "openai", "google", "bedrock", null, undefined]) {
       assertProviderAllowedForAgent(provider, agent);
     }
@@ -196,6 +196,7 @@ Deno.test("the agent provider allowlists agree with devx's assignment gate", asy
   const files = {
     claw: new URL("../../claw/agent/lib/agent-model-override.ts", import.meta.url),
     d2esupport: new URL("../../d2esupport/agent/lib/agent-model-override.ts", import.meta.url),
+    triage: new URL("../../triage/agent/agent.ts", import.meta.url),
   };
   for (const [agent, url] of Object.entries(files)) {
     const src = await Deno.readTextFile(url);

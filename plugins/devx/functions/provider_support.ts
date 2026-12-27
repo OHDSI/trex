@@ -75,8 +75,8 @@ export function isNoKeyProvider(provider: string | null | undefined): boolean {
   return typeof provider === "string" && NO_KEY_PROVIDERS.has(provider);
 }
 
-export type AgentName = "devx" | "claw" | "d2esupport";
-export const AGENT_NAMES: readonly AgentName[] = Object.freeze(["devx", "claw", "d2esupport"]);
+export type AgentName = "devx" | "claw" | "d2esupport" | "triage";
+export const AGENT_NAMES: readonly AgentName[] = Object.freeze(["devx", "claw", "d2esupport", "triage"]);
 
 // Providers whose dispatch path only exists for devx's own coder (the
 // claude-code CLI sidecar). ModelSpec.provider (core/server/agents/eve-shim/
