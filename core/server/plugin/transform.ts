@@ -1,7 +1,7 @@
 import type { Express, Request, Response } from "express";
 import { Pool } from "pg";
 import { authContext } from "../middleware/auth-context.ts";
-import { pluginAuthz } from "../middleware/plugin-authz.ts";
+import { hasScope, pluginAuthz } from "../middleware/plugin-authz.ts";
 import { ROLE_SCOPES, REQUIRED_URL_SCOPES } from "./function.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
 import { apiLimiter } from "../middleware/rate-limit.ts";
@@ -22,12 +22,19 @@ interface RegisteredEndpoint {
   roles: string[];
   formats: string[];
   scope: string;
+  urlPattern: string;
   destDb: string;
   destSchema: string;
 }
 
 interface TransformPluginEntry extends TransformPluginInfo {
   endpoints: Map<string, RegisteredEndpoint>;
+}
+
+/** Matches one endpoint's URL, with an optional trailing slash, and nothing longer. */
+export function endpointUrlPattern(pluginName: string, endpointPath: string): string {
+  const url = `${PLUGINS_BASE_PATH}/transform/${pluginName}${endpointPath}`;
+  return `^${url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?$`;
 }
 
 const transformRegistry: Map<string, TransformPluginEntry> = new Map();
@@ -79,6 +86,11 @@ export function addTransformPlugin(
     const endpoint = plugin.endpoints.get(subPath);
     if (!endpoint) {
       res.status(404).json({ error: "Endpoint not found" });
+      return;
+    }
+
+    if (!hasScope(req, endpoint.scope)) {
+      res.status(403).json({ error: "Forbidden: insufficient scopes" });
       return;
     }
 
@@ -213,10 +225,8 @@ export async function registerTransformEndpoints(
       if (!ROLE_SCOPES[role].includes(scope)) ROLE_SCOPES[role].push(scope);
     }
 
-    REQUIRED_URL_SCOPES.push({
-      path: `^${PLUGINS_BASE_PATH}/transform/${pluginName}${endpointPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
-      scopes: [scope],
-    });
+    const urlPattern = endpointUrlPattern(pluginName, endpointPath);
+    REQUIRED_URL_SCOPES.push({ path: urlPattern, scopes: [scope] });
 
     newEndpoints.set(endpointPath, {
       modelName,
@@ -224,6 +234,7 @@ export async function registerTransformEndpoints(
       roles,
       formats,
       scope,
+      urlPattern,
       destDb,
       destSchema,
     });
@@ -261,8 +272,7 @@ function clearEndpointScopes(plugin: TransformPluginEntry) {
       }
     }
 
-    const pathPattern = `^${PLUGINS_BASE_PATH}/transform/${plugin.pluginName}${ep.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
-    const idx = REQUIRED_URL_SCOPES.findIndex((e) => e.path === pathPattern);
+    const idx = REQUIRED_URL_SCOPES.findIndex((e) => e.path === ep.urlPattern);
     if (idx !== -1) REQUIRED_URL_SCOPES.splice(idx, 1);
   }
   plugin.endpoints.clear();

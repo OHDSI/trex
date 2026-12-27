@@ -808,6 +808,17 @@ export async function addPlugin(
   name: string,
   runtimeRegistered: boolean
 ) {
+  // The gates compile every registered pattern on each request, so one that does
+  // not compile would fail all plugin routes. Skip the plugin that declares it.
+  for (const { path } of value.scopes ?? []) {
+    try {
+      new RegExp(path);
+    } catch (e) {
+      console.error(`plugins: functions of ${name} skipped, invalid scope path: ${(e as Error).message}`);
+      return;
+    }
+  }
+
   const xenv = substituteEnvVarsInObject(value.env || {});
 
   if (value.init) {
