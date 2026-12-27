@@ -1,7 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-
-declare const Trex: any;
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerTrexdbTools(server: McpServer) {
   server.tool(
@@ -10,11 +9,10 @@ export function registerTrexdbTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(
+        const result = await withTrexDb("memory", (conn) => conn.execute(
           "SELECT database_name, database_oid, path, internal, type FROM duckdb_databases()",
           [],
-        );
+        ));
         const rows = result?.rows || result || [];
         const dbs = rows.map((r: any) => ({
           databaseName: r.database_name || r[0] || "",
@@ -36,8 +34,7 @@ export function registerTrexdbTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM duckdb_schemas()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_schemas()", []));
         const rows = result?.rows || result || [];
         const schemas = rows.map((r: any) => ({
           databaseName: r.database_name || r[0] || "",
@@ -61,8 +58,7 @@ export function registerTrexdbTools(server: McpServer) {
     },
     async ({ databaseName, schemaName }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM duckdb_tables()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_tables()", []));
         const rows = result?.rows || result || [];
         let tables = rows.map((r: any) => ({
           databaseName: r.database_name || r[0] || "",
@@ -97,8 +93,7 @@ export function registerTrexdbTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM duckdb_extensions()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_extensions()", []));
         const rows = result?.rows || result || [];
         const extensions = rows.map((r: any) => ({
           extensionName: r.extension_name || r[0] || "",
@@ -123,8 +118,7 @@ export function registerTrexdbTools(server: McpServer) {
     },
     async ({ sql }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         return { content: [{ type: "text", text: JSON.stringify(rows, null, 2) }] };
       } catch (err: any) {

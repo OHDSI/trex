@@ -4,10 +4,10 @@ import { Plugins } from "../../plugin/plugin.ts";
 import { scanPluginDirectory } from "../../plugin/utils.ts";
 import { scanDiskPlugins } from "../../routes/plugin.ts";
 
-declare const Trex: any;
 declare const Deno: any;
 
 import { escapeSql } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerPluginTools(server: McpServer) {
   server.tool(
@@ -66,8 +66,7 @@ export function registerPluginTools(server: McpServer) {
       try {
         const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
         const sql = `SELECT install_results FROM trex_plugin_install('${escapeSql(packageSpec)}', '${escapeSql(dir)}')`;
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const parsed = rows.map((r: any) => {
           try {
@@ -100,8 +99,7 @@ export function registerPluginTools(server: McpServer) {
       try {
         const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
         const sql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const parsed = rows.map((r: any) => {
           try {
@@ -127,14 +125,13 @@ export function registerPluginTools(server: McpServer) {
     async ({ packageName, version }) => {
       try {
         const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
-        const conn = new Trex.TrexDB("memory");
 
         const delSql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-        await conn.execute(delSql, []);
+        await withTrexDb("memory", (conn) => conn.execute(delSql, []));
 
         const spec = version ? `${packageName}@${escapeSql(version)}` : packageName;
         const installSql = `SELECT install_results FROM trex_plugin_install('${escapeSql(spec)}', '${escapeSql(dir)}')`;
-        const result = await conn.execute(installSql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(installSql, []));
         const rows = result?.rows || result || [];
         const parsed = rows.map((r: any) => {
           try {

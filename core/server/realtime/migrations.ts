@@ -1,7 +1,6 @@
 import { escapeSql } from "../lib/sql.ts";
 import { waitForAttachedDatabase } from "../lib/db-wait.ts";
-
-declare const Trex: any;
+import { withTrexDb } from "../lib/trex-db.ts";
 
 // import.meta.url points into the eszip's compile dir in the packaged image,
 // so fall back to the on-disk copy (same as resolveAgentsRuntimeDir).
@@ -30,14 +29,13 @@ async function resolveMigrationsDir(): Promise<string> {
  */
 export async function applyRealtimeMigrations(): Promise<void> {
   const dir = await resolveMigrationsDir();
-  const conn = new Trex.TrexDB("memory");
-  const ready = await waitForAttachedDatabase(conn, "_config");
+  const ready = await withTrexDb("memory", (conn) => waitForAttachedDatabase(conn, "_config"));
   if (!ready) {
     throw new Error("realtime migrations: _config catalog not attached");
   }
   const sql =
     `SELECT version, name, status FROM trex_migration_run_schema('${escapeSql(dir)}', 'realtime', '_config')`;
-  const result = await conn.execute(sql, []);
+  const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
   const rows = result?.rows || result || [];
   const failed = rows.filter((r: any) => (r.status ?? r[2]) === "failed");
   if (failed.length > 0) {
