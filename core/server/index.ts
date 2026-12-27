@@ -20,6 +20,7 @@ import {
 } from "./auth/sb-keys.ts";
 import { verifyAccessToken } from "./auth/jwt.ts";
 import { initDek } from "./auth/dek.ts";
+import { applyAuthenticatorPassword } from "./auth/authenticator-role.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
 import { canonicalRequest, isStudioApiPath, requireAdmin } from "./middleware/canonical-url.ts";
@@ -876,6 +877,8 @@ app.all(`${BASE_PATH}/pg/v1/*`, express.json({ limit: "5mb" }), async (req, res)
 try {
   await initDek(pool);
   console.log("[boot] DEK initialized");
+  // After initDek, which waits for V1, and before GraphQL and REST connect.
+  await applyAuthenticatorPassword(pool);
   // Carry trex's existing RS256 key into the jwt plugin's table before anything
   // can ask for the key set. The jwks row id IS the kid in every JWS header, so
   // reusing it keeps id_tokens already in browsers verifiable; let the plugin
@@ -900,9 +903,9 @@ try {
     await importOidcSigningKey();
   }
 } catch (err) {
-  // Covers the DEK init AND the OIDC signing-key import above, which is why it
-  // does not name either: a "DEK init failed" line for a key-import failure
-  // would send the reader to the wrong half of this block.
+  // Covers the DEK init, the authenticator password AND the OIDC signing-key
+  // import above, which is why it names none of them: a "DEK init failed" line
+  // for a key-import failure would send the reader to the wrong part.
   console.error("[boot] FATAL: startup key setup failed:", err);
   // This service runs inside the trex host's embedded edge runtime, which does
   // not implement Deno.exit — calling it threw "Deno.exit is not a function",

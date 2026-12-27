@@ -70,6 +70,7 @@ services:
     entrypoint: /usr/local/bin/trex-init
     environment:
       TREX_SECRETS_DIR: /shared
+      TREX_DERIVE_AUTHENTICATOR_PASSWORD: "true"
     volumes:
       - ./secrets:/shared
     restart: "no"
@@ -78,7 +79,8 @@ services:
     image: postgres:16
     # No container_name — avoids clashing with the default compose's postgres.
     ports:
-      - 65443:5432
+      # Loopback only; set POSTGRES_BIND_ADDRESS=0.0.0.0 to publish it wider.
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:65443:5432"
     command:
       - postgres
       - -c
@@ -173,6 +175,9 @@ services:
       # Bound the lease wait so an exhausted pool fails the request instead of
       # blocking forever (requires the @trex/pool recv_timeout build to take effect).
       TREX_POOL_LEASE_TIMEOUT_MS: ${TREX_POOL_LEASE_TIMEOUT_MS:-30000}
+      # Clients connect directly, so X-Forwarded-For is not trusted. Set this to
+      # the number of proxies when running behind one.
+      TREX_TRUST_PROXY: ${TREX_TRUST_PROXY:-0}
       BASE_PATH: /trex
       BETTER_AUTH_URL: http://localhost:9001/trex
       # GitHub integration (devx → Connect GitHub) uses the OAuth Device Flow.
@@ -209,6 +214,8 @@ services:
       # REST is served in-process by the @trex/postgrest plugin, which
       # consumes these PGRST_* values; PGRST_JWT_SECRET comes from
       # ./secrets/derived.env (see env_file above).
+      # The server puts TREX_AUTHENTICATOR_PASSWORD (./secrets/derived.env) in
+      # place of the password below, once that file has one.
       PGRST_DB_URI: postgres://authenticator:authenticator_pass@postgres:5432/testdb
       PGRST_DB_SCHEMAS: public
       PGRST_DB_ANON_ROLE: anon

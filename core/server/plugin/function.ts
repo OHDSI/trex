@@ -5,6 +5,7 @@ import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
 import { requireAdmin } from "../middleware/canonical-url.ts";
+import { withAuthenticatorPassword } from "../lib/db-url.ts";
 import { scopeUrlPrefix, waitfor } from "./utils.ts";
 import { buildWorkerHeaders } from "./worker-headers.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
@@ -202,11 +203,17 @@ function processVariables(input: string): string {
   return result;
 }
 
+// REST connects as the role GraphQL does, so it follows the same password.
+function pluginEnv(name: string): string | undefined {
+  const value = Deno.env.get(name);
+  return name === "PGRST_DB_URI" && value ? withAuthenticatorPassword(value) : value;
+}
+
 function substituteVariable(varExpression: string): string {
   const operatorMatch = varExpression.match(/^([^:?+-]+)([:+-]?[?+-])(.*)$/);
   if (operatorMatch) {
     const [, varName, operator, operand] = operatorMatch;
-    const envValue = Deno.env.get(varName);
+    const envValue = pluginEnv(varName);
     const isSet = envValue !== undefined;
     const isNonEmpty = isSet && envValue !== "";
     switch (operator) {
@@ -230,7 +237,7 @@ function substituteVariable(varExpression: string): string {
         return "${" + varExpression + "}";
     }
   }
-  const envValue = Deno.env.get(varExpression);
+  const envValue = pluginEnv(varExpression);
   return envValue !== undefined ? envValue : "";
 }
 

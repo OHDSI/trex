@@ -7,7 +7,7 @@ import { canonicalRequest, canonicalUrl, isStudioApiPath, requireAdmin } from ".
 if (!Deno.env.get("DATABASE_URL")) Deno.env.set("DATABASE_URL", "postgres://u:p@127.0.0.1:1/none");
 const { applyD2eCompatEarly } = await import("../d2e-compat/index.ts");
 const { pluginAuthz } = await import("../middleware/plugin-authz.ts");
-const { _addFunction, fnmap, REQUIRED_URL_SCOPES, ROLE_SCOPES } = await import("./function.ts");
+const { _addFunction, fnmap, REQUIRED_URL_SCOPES, ROLE_SCOPES, substituteEnvVarsInObject } = await import("./function.ts");
 
 Deno.test("canonicalUrl resolves equivalent spellings to one path", () => {
   const cases: [string, string][] = [
@@ -163,5 +163,21 @@ Deno.test("requireAdmin", () => {
     // deno-lint-ignore no-explicit-any
     requireAdmin("x")({ pgSettings: { "app.user_role": role } } as any, res, () => status = 200);
     assertEquals(status, want);
+  }
+});
+
+Deno.test("a plugin's PGRST_DB_URI carries TREX_AUTHENTICATOR_PASSWORD", () => {
+  const names = ["PGRST_DB_URI", "TREX_AUTHENTICATOR_PASSWORD"];
+  const before = names.map((n) => Deno.env.get(n));
+  const declared = { _shared: { PGRST_DB_URI: "${PGRST_DB_URI}", OTHER: "${PGRST_DB_URI:-none}" } };
+  const uri = (password: string) => `postgres://authenticator:${password}@db:5432/x`;
+  try {
+    Deno.env.set("PGRST_DB_URI", uri("authenticator_pass"));
+    Deno.env.delete("TREX_AUTHENTICATOR_PASSWORD");
+    assertEquals(substituteEnvVarsInObject(declared)._shared.PGRST_DB_URI, uri("authenticator_pass"));
+    Deno.env.set("TREX_AUTHENTICATOR_PASSWORD", "configured");
+    assertEquals(substituteEnvVarsInObject(declared)._shared, { PGRST_DB_URI: uri("configured"), OTHER: uri("configured") });
+  } finally {
+    names.forEach((n, i) => before[i] === undefined ? Deno.env.delete(n) : Deno.env.set(n, before[i]!));
   }
 });
