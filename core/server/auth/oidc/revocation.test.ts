@@ -493,9 +493,10 @@ test("D2E uses a live user access token and stops on logout even with a warm ses
   for (const [k, v] of Object.entries(settings)) Deno.env.set(k, v);
   const { mountBrowserAuth } = await import("../../d2e-compat/browser.ts");
   const { authContext } = await import("../../middleware/auth-context.ts");
+  const { apiLimiter } = await import("../../middleware/rate-limit.ts");
   const app = express();
   const stop = mountBrowserAuth(app);
-  app.post("/trex/graphql", authContext, (req, res) => {
+  app.post("/trex/graphql", apiLimiter, authContext, (req, res) => {
     const pg = (req as any).pgSettings;
     res.json({ subject: pg["app.user_id"], role: pg.role });
   });
