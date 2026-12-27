@@ -68,6 +68,33 @@ def test_pg_trex_extension_installed(pg_conn):
     assert row[0] == "pg_trex"
 
 
+def test_pg_trex_functions_need_a_grant(pg_conn):
+    """Only superusers and roles with EXECUTE may call the functions."""
+    _wait_for_worker(pg_conn)
+    cur = pg_conn.cursor()
+    cur.execute("CREATE ROLE pg_trex_reader")
+    try:
+        cur.execute("SET ROLE pg_trex_reader")
+        for call in (
+            "pg_trex_query('SELECT 1')",
+            "pg_trex_distributed_query('SELECT 1')",
+            "pg_trex_status()",
+        ):
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                cur.execute(f"SELECT * FROM {call}")
+
+        cur.execute("RESET ROLE")
+        cur.execute("GRANT EXECUTE ON FUNCTION pg_trex_query(text) TO pg_trex_reader")
+        cur.execute("SET ROLE pg_trex_reader")
+        cur.execute("SELECT result FROM pg_trex_query('SELECT 42')")
+        assert cur.fetchone()[0] == "42"
+    finally:
+        cur.execute("RESET ROLE")
+        cur.execute("DROP OWNED BY pg_trex_reader")
+        cur.execute("DROP ROLE pg_trex_reader")
+        cur.close()
+
+
 def test_pg_trex_status(pg_conn):
     """Verify pg_trex_status() returns state=running."""
     _wait_for_worker(pg_conn)
