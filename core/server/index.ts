@@ -6,6 +6,8 @@ import { grafserv } from "postgraphile/grafserv/express/v4";
 import cors from "cors";
 import { BASE_PATH } from "./config.ts";
 import { pool } from "./db.ts";
+import { mountReleases } from "./releases/routes.ts";
+import { AGENT_MOUNTS } from "./plugin/agents.ts";
 import { authRouter } from "./auth/auth-router.ts";
 import { ensureAuthKeys, invalidateAuthKeysCache } from "./auth/api-keys.ts";
 import {
@@ -131,6 +133,14 @@ app.use(["/plugins/trex/studio/api", "/plugins/trex/studio/api/*"], async (req, 
   }
   next();
 });
+
+// The mounted Claw worker owns the current Discord allowlist and gateway
+// verification key. Release credentials never enter the worker environment.
+const stopReleases = mountReleases(app, pool, () => {
+  const live = AGENT_MOUNTS.get("@trex/claw/claw")?.live;
+  return (live?.xenv as { _shared?: Record<string, string> })?._shared ?? {};
+});
+server.once("close", stopReleases);
 
 // Public settings endpoint — no auth required, only whitelisted keys
 const PUBLIC_SETTING_KEYS = ["auth.selfRegistration", "auth.anonKey"];
