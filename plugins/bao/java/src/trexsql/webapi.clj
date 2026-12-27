@@ -406,19 +406,25 @@
                 cache-file (File. ^String (get-cache-path cache-path database-code))
                 exists? (.exists cache-file)
                 ;; Auto-attach if the cache file exists but isn't currently
-                ;; attached to the main trex handle. After a restart the
+                ;; attached to the trex instance. After a restart the
                 ;; cache is detached until first use; without auto-attach
                 ;; here the frontend sees `cacheAttached:false`, maps to
                 ;; status='error', and refuses to fire any count/inclusion
-                ;; calls.
-                _ (when (and exists?
-                             (not (try (datamart/is-attached? db database-code)
-                                       (catch Exception _ false))))
-                    (try (db/attach-cache-file! db database-code cache-path)
-                         (catch Exception e
-                           (log/warn (format "auto-attach %s failed: %s"
-                                             database-code (.getMessage e))))))
-                attached? (try (datamart/is-attached? db database-code) (catch Exception _ false))
+                ;; calls. Runs on its own session: a preview can hold the
+                ;; shared one for longer than the ATTACH retry waits. The job
+                ;; lookup below stays on `db`, whose jobs DDL is memoized per
+                ;; connection.
+                attached? (try
+                            (db/with-request-session db
+                              (fn [session-db]
+                                (when (and exists?
+                                           (not (datamart/is-attached? session-db database-code)))
+                                  (db/attach-cache-file! session-db database-code cache-path))
+                                (datamart/is-attached? session-db database-code)))
+                            (catch Exception e
+                              (log/warn (format "auto-attach %s failed: %s"
+                                                database-code (.getMessage e)))
+                              false))
                 job-status (try (jobs/get-job-status db database-code) (catch Exception _ nil))
                 terminal? (and job-status
                                (contains? local-terminal-statuses (:status job-status)))
