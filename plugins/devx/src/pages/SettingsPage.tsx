@@ -1,6 +1,8 @@
+import { TriageSettings } from "@/components/settings/TriageSettings";
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import {
+  ListChecks,
   ArrowLeft,
   Settings,
   Sparkles,
@@ -45,7 +47,7 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { getLanguage, setLanguage, getAvailableLanguages } from "@/lib/i18n";
 
-type Section = "general" | "ai" | "agent" | "integrations" | "support" | "releases";
+type Section = "general" | "ai" | "agent" | "integrations" | "support" | "releases" | "triage";
 
 const SECTIONS: { id: Section; label: string; icon: React.ElementType }[] = [
   { id: "general", label: "General", icon: Settings },
@@ -53,6 +55,7 @@ const SECTIONS: { id: Section; label: string; icon: React.ElementType }[] = [
   { id: "agent", label: "Agent", icon: Sparkles },
   { id: "integrations", label: "Integrations", icon: Plug },
   { id: "releases", label: "Claw releases", icon: Tags },
+  { id: "triage", label: "Issue automation", icon: ListChecks },
   { id: "support", label: "Support", icon: LifeBuoy },
 ];
 
@@ -216,7 +219,7 @@ export default function SettingsPage() {
         </Button>
         <h1 className="text-sm font-semibold">Settings</h1>
         <div className="flex-1" />
-        {activeSection !== "releases" && <Button size="sm" onClick={handleSave} disabled={saving}>
+        {activeSection !== "releases" && activeSection !== "triage" && <Button size="sm" onClick={handleSave} disabled={saving}>
           {saving ? "Saving..." : "Save"}
         </Button>}
       </header>
@@ -1228,6 +1231,7 @@ export default function SettingsPage() {
           )}
 
           {activeSection === "releases" && <ReleaseSettings />}
+          {activeSection === "triage" && <TriageSettings />}
           {activeSection === "support" && (
             <div className="space-y-6">
               <div>
