@@ -575,6 +575,7 @@ RUN ldconfig
 # their DISCORD_*/CLAW_* and SLACK_*/D2ESUPPORT_* env is set.
 COPY plugins/claw/ ./plugins-dev/claw/
 COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
+COPY plugins/triage/ ./plugins-dev/triage/
 # Studio (needs the trex-studio sidecar) and pg-meta, its /trex/pg/v1 backend.
 # Only studio's manifest, functions/, build/ and build_static/ are runtime
 # files; its supabase-studio submodule source (~790MB) must not be copied.
