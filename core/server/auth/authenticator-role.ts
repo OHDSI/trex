@@ -27,7 +27,7 @@ export async function applyAuthenticatorPassword(
     const { rows } = await client.query(`
       SELECT split_part(setting, '=', 2) AS version
         FROM pg_roles CROSS JOIN LATERAL unnest(rolconfig) AS setting
-       WHERE rolname = 'authenticator' AND setting LIKE 'trex.authenticator_version=%'
+       WHERE rolname = 'authenticator' AND split_part(setting, '=', 1) = 'trex.authenticator_version'
     `);
     const previous = Number(rows[0]?.version ?? 0);
     if (!Number.isSafeInteger(previous) || version < previous) throw new Error("Stale authenticator version");

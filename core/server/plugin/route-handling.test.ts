@@ -43,6 +43,23 @@ Deno.test("canonicalUrl leaves data in paths and queries alone", () => {
   ) assertEquals(canonicalUrl(url), url);
 });
 
+Deno.test("a plugin's PGRST_DB_URI carries TREX_AUTHENTICATOR_PASSWORD", async () => {
+  const { substituteEnvVarsInObject } = await import("./function.ts");
+  const names = ["PGRST_DB_URI", "TREX_AUTHENTICATOR_PASSWORD"];
+  const before = names.map((n) => Deno.env.get(n));
+  const declared = { _shared: { PGRST_DB_URI: "${PGRST_DB_URI}", OTHER: "${PGRST_DB_URI:-none}" } };
+  const uri = (password: string) => `postgres://authenticator:${password}@db:5432/x`;
+  try {
+    Deno.env.set("PGRST_DB_URI", uri("authenticator_pass"));
+    Deno.env.delete("TREX_AUTHENTICATOR_PASSWORD");
+    assertEquals(substituteEnvVarsInObject(declared)._shared.PGRST_DB_URI, uri("authenticator_pass"));
+    Deno.env.set("TREX_AUTHENTICATOR_PASSWORD", "configured");
+    assertEquals(substituteEnvVarsInObject(declared)._shared, { PGRST_DB_URI: uri("configured"), OTHER: uri("configured") });
+  } finally {
+    names.forEach((n, i) => before[i] === undefined ? Deno.env.delete(n) : Deno.env.set(n, before[i]!));
+  }
+});
+
 Deno.test("isStudioApiPath", () => {
   const s = "/plugins/trex/studio";
   for (const p of ["/api", "/api/x", "//api/x", "/API/x", "/a/..%2fapi/x", "/%2561pi/x", "/.//api/x", "/%5capi/x", "/%zz"]) {
@@ -152,23 +169,6 @@ Deno.test("pluginAuthz matches scope patterns against the path only", () => {
   } finally {
     REQUIRED_URL_SCOPES.splice(0, REQUIRED_URL_SCOPES.length, ...savedScopes);
     delete ROLE_SCOPES["route-test"];
-  }
-});
-
-Deno.test("a plugin's PGRST_DB_URI carries TREX_AUTHENTICATOR_PASSWORD", async () => {
-  const { substituteEnvVarsInObject } = await import("./function.ts");
-  const names = ["PGRST_DB_URI", "TREX_AUTHENTICATOR_PASSWORD"];
-  const before = names.map((n) => Deno.env.get(n));
-  const declared = { _shared: { PGRST_DB_URI: "${PGRST_DB_URI}", OTHER: "${PGRST_DB_URI:-none}" } };
-  const uri = (password: string) => `postgres://authenticator:${password}@db:5432/x`;
-  try {
-    Deno.env.set("PGRST_DB_URI", uri("authenticator_pass"));
-    Deno.env.delete("TREX_AUTHENTICATOR_PASSWORD");
-    assertEquals(substituteEnvVarsInObject(declared)._shared.PGRST_DB_URI, uri("authenticator_pass"));
-    Deno.env.set("TREX_AUTHENTICATOR_PASSWORD", "configured");
-    assertEquals(substituteEnvVarsInObject(declared)._shared, { PGRST_DB_URI: uri("configured"), OTHER: uri("configured") });
-  } finally {
-    names.forEach((n, i) => before[i] === undefined ? Deno.env.delete(n) : Deno.env.set(n, before[i]!));
   }
 });
 
