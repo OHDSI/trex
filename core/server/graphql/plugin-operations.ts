@@ -14,6 +14,7 @@ import { sessionsQuery, sessionDetailQueries } from "./agent-runs-sql.ts";
 declare const Trex: any;
 declare const Deno: any;
 
+import { loadDatabaseCredential } from "../lib/database-credential.ts";
 import { escapeSql, validateInt } from "../lib/sql.ts";
 
 function assertAdmin(context: any) {
@@ -1056,15 +1057,10 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
 
             const db = dbResult.rows[0];
 
-            const credResult = await mainPool.query(
-              `SELECT username, password FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-              [databaseId]
-            );
-            if (credResult.rows.length === 0) {
+            const cred = await loadDatabaseCredential(mainPool, databaseId);
+            if (!cred) {
               return { success: false, message: "No credentials configured" };
             }
-
-            const cred = credResult.rows[0];
 
             const testPool = new pg.Pool({
               host: db.host,
@@ -1242,21 +1238,17 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
             }
             const db = dbResult.rows[0];
 
-            const credResult = await mainPool.query(
-              `SELECT username, password FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-              [databaseId]
-            );
-            if (credResult.rows.length === 0) {
+            const cred = await loadDatabaseCredential(mainPool, databaseId);
+            if (!cred) {
               return { success: false, message: null, error: "No credentials configured for this database" };
             }
-            const cred = credResult.rows[0];
 
             const parts: string[] = [
               `host='${escapeSql(db.host)}'`,
               `port='${escapeSql(String(db.port))}'`,
               `dbname='${escapeSql(db.databaseName)}'`,
               `user='${escapeSql(cred.username)}'`,
-              `password='${escapeSql(cred.password)}'`,
+              `password='${escapeSql(cred.password ?? "")}'`,
             ];
 
             if (mode === "copy_and_cdc" || mode === "cdc_only") {

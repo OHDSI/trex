@@ -44,7 +44,8 @@ import { pool } from "../db.ts";
 import { getPluginsJson } from "../plugin/ui.ts";
 import { getTrexPublications, syncTrexDatabaseManager } from "./dbm-sync.ts";
 import { syncPrefectDatabaseCredentials } from "./prefect-sync.ts";
-import { upsertDatabaseCredential } from "./db-credential.ts";
+import { inTransaction, saveDatabaseCredentials } from "../lib/database-credential.ts";
+import { CredentialDecryptError, readD2eCredential } from "./db-credential.ts";
 import { decryptSecret } from "../auth/crypto.ts";
 import { type IdpConfig, resolveIdpConfig } from "./idp.ts";
 import { postToIdpToken } from "./lib/idp-token.ts";
@@ -821,8 +822,10 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
+      const credentials = await Promise.all(
+        (Array.isArray(body.credentials) ? body.credentials : []).map(readD2eCredential),
+      );
+      await inTransaction(pool, async (client) => {
         await client.query(
           `INSERT INTO trexdb.database
              (id, host, port, "databaseName", dialect, "vocabSchemas", extra, description)
@@ -847,22 +850,21 @@ export function mountD2eRoutes(app: Express): void {
             body.description ?? null,
           ]
         );
-        if (Array.isArray(body.credentials)) {
-          for (const cred of body.credentials) {
-            await upsertDatabaseCredential(client, code, cred);
-          }
-        }
-        // Push the updated registry into the trex-native DatabaseManager so the
-        // source DB is attached/queryable (the d2e main did this on every write).
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so flows can resolve this
-        // database by code (the d2e main did this too; the port had skipped it).
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: code });
-      } finally {
-        client.release();
-      }
+        await saveDatabaseCredentials(client, code, credentials, { replace: true });
+      });
+      // Push the updated registry into the trex-native DatabaseManager so the
+      // source DB is attached/queryable (the d2e main did this on every write).
+      await syncTrexDatabaseManager();
+      // Re-seed the Prefect `database-credentials` block so flows can resolve this
+      // database by code (the d2e main did this too; the port had skipped it).
+      await syncPrefectDatabaseCredentials();
+      (res as any).json({ id: code });
     } catch (e) {
+      if (e instanceof CredentialDecryptError) {
+        console.error(`[d2e-compat] POST /trex/db/ ${code}: ${e.message}`);
+        (res as any).status(400).json({ error: e.message, message: e.message });
+        return;
+      }
       console.error(`[d2e-compat] POST /trex/db/: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });
     }
@@ -877,8 +879,10 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
+      const credentials = await Promise.all(
+        (Array.isArray(body.credentials) ? body.credentials : []).map(readD2eCredential),
+      );
+      await inTransaction(pool, async (client) => {
         await client.query(
           `UPDATE trexdb.database SET
              host = COALESCE($2, host),
@@ -901,22 +905,21 @@ export function mountD2eRoutes(app: Express): void {
             body.description ?? null,
           ]
         );
-        if (Array.isArray(body.credentials)) {
-          for (const cred of body.credentials) {
-            await upsertDatabaseCredential(client, code, cred);
-          }
-        }
-        // Push the updated registry into the trex-native DatabaseManager so the
-        // source DB is attached/queryable (the d2e main did this on every write).
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so flows can resolve this
-        // database by code (the d2e main did this too; the port had skipped it).
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: code });
-      } finally {
-        client.release();
-      }
+        await saveDatabaseCredentials(client, code, credentials, { replace: true });
+      });
+      // Push the updated registry into the trex-native DatabaseManager so the
+      // source DB is attached/queryable (the d2e main did this on every write).
+      await syncTrexDatabaseManager();
+      // Re-seed the Prefect `database-credentials` block so flows can resolve this
+      // database by code (the d2e main did this too; the port had skipped it).
+      await syncPrefectDatabaseCredentials();
+      (res as any).json({ id: code });
     } catch (e) {
+      if (e instanceof CredentialDecryptError) {
+        console.error(`[d2e-compat] PUT /trex/db/ ${code}: ${e.message}`);
+        (res as any).status(400).json({ error: e.message, message: e.message });
+        return;
+      }
       console.error(`[d2e-compat] PUT /trex/db/: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });
     }
