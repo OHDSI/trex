@@ -1347,3 +1347,19 @@ def test_export_download_is_a_snapshot(fhir):
     assert headers["content-type"].startswith("application/fhir+ndjson")
     assert sorted(json.loads(line)["name"][0]["family"] for line in body.splitlines()) == ["First", "Second"]
     assert fhir.get(entry["url"].replace(dataset, _uid(), 1))[0] == 404
+
+
+def test_d2e_gateway_repeated_parameters(fhir):
+    """Express and Axios encode repeated gateway filters with a [] suffix."""
+    did = _create_dataset(fhir)
+    for date in ["1970-01-01", "1985-01-01", "2000-01-01"]:
+        status, _, _ = fhir.post(f"/{did}/Patient", {"resourceType": "Patient", "birthDate": date})
+        assert status == 201
+    path = f"/{did}/Patient"
+    status, body, _ = fhir.get(path + "?birthdate%5B%5D=ge1980-01-01&birthdate%5B%5D=lt1990-01-01")
+    assert status == 200
+    assert body["total"] == 1
+    assert body["entry"][0]["resource"]["birthDate"] == "1985-01-01"
+    status, body, _ = fhir.get(path + "?_text=unknown")
+    assert status == 400
+    assert body["resourceType"] == "OperationOutcome"
