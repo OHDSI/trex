@@ -46,7 +46,10 @@ SELECT trex_pgwire_start('0.0.0.0', 5432, 'mypassword', '');
 When a client connects with a database name that matches an entry's `id`,
 statements are routed through the [hana extension](hana) for `dialect: "hana"`
 entries (using the `Admin` credential), and the session switches to that
-database for any other dialect.
+database for any other dialect. If HANA rejects a statement the client gets the
+HANA error; only catalog queries (`pg_catalog`, `information_schema`, …) and
+`SELECT`s that read no table, such as `SELECT 1` or `SELECT version()`, are
+answered by the engine instead.
 
 :::note
 `start_pgwire_server` is a deprecated alias for this function.
@@ -131,8 +134,11 @@ SCRAM-SHA-256 against the single password passed to `trex_pgwire_start`.
 ## Connection Pool & Session Pinning
 
 The pgwire server backs every client connection with a session from the shared
-pool extension. Three behaviors are worth knowing:
+pool extension. A few behaviors are worth knowing:
 
+- **Leased at login.** A connection gets its session once it has logged in. If the
+  pool has none within `TREX_POOL_LEASE_TIMEOUT_MS`, the first statement fails
+  with SQLSTATE `53300` and the connection closes.
 - **Default database.** Sessions inherit the pgwire process's default catalog at
   pool initialization time. With the default compose stack that catalog is
   `memory`. You can switch with `SET search_path` / `USE <db>` mid-session, or

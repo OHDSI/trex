@@ -31,6 +31,33 @@ fn random_salt_entropy_two_calls_differ() {
     assert_ne!(a, b, "two salts should not be identical (entropy sanity)");
 }
 
+// ---------- connection startup ----------
+
+#[test]
+fn a_connection_has_no_session_before_startup_completes() {
+    let handler = TrexQueryHandler::new("h".into(), 1, 0, Arc::new(ConnectionState::new()));
+    let info: ErrorInfo = handler.session_id().unwrap_err().into();
+    assert!(info.is_fatal());
+    assert_eq!(info.code, "28000");
+}
+
+#[test]
+fn max_unauthenticated_falls_back_to_the_default() {
+    assert_eq!(parse_max_unauthenticated(Some(" 7 ".into())), 7);
+    for raw in [None, Some("0"), Some("x"), Some("99999999999999999999")] {
+        assert_eq!(parse_max_unauthenticated(raw.map(str::to_string)), 512);
+    }
+}
+
+#[test]
+fn only_an_expired_session_ends_the_connection() {
+    let expired: ErrorInfo = exec_error("x: session expired after being idle; y".into()).into();
+    assert!(expired.is_fatal());
+    assert_eq!(expired.code, "57P05");
+    let other: ErrorInfo = exec_error("Parser Error".into()).into();
+    assert!(!other.is_fatal());
+}
+
 // ---------- SimpleAuthSource ----------
 
 #[test]

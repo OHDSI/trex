@@ -257,7 +257,7 @@ jobs:
 
           - name: pgwire
             exts: pool db pgwire
-            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py
+            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py test_pgwire_sessions.py
 
           - name: atlas
             exts: pool atlas
