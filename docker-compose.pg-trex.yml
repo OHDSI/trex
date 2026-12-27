@@ -8,8 +8,9 @@ services:
       dockerfile: plugins/pg_trex/Dockerfile
     ports:
       - 443:443
-      - 5432:5432
-      - 65433:5432
+      # Loopback only; set POSTGRES_BIND_ADDRESS=0.0.0.0 to publish it wider.
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:5432:5432"
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:65433:5432"
       - 8001:8001
       - 50051:50051
       - 7946:7946
@@ -31,6 +32,10 @@ services:
       DATABASE_URL: postgres://postgres:mypass@localhost:5432/testdb
       EXTERNAL_DB_URL: postgres://postgres:mypass@trex.local:5432/testdb?sslmode=disable
       BETTER_AUTH_SECRET: dev-secret-at-least-32-characters-long!!
+      # Clients connect directly, so X-Forwarded-For is not trusted. Set this to
+      # the number of proxies when running behind one.
+      TREX_AUTHENTICATOR_VERSION: ${TREX_AUTHENTICATOR_VERSION:-}
+      TREX_TRUST_PROXY: ${TREX_TRUST_PROXY:-0}
       BASE_PATH: /trex
       BETTER_AUTH_URL: http://localhost:8001/trex
       PLUGINS_INFORMATION_URL: "https://feeds.dev.azure.com/data2evidence/d2e/_apis/packaging/Feeds/d2e/packages?api-version=7.1&includeDescription=true"

@@ -46,8 +46,10 @@ The `trex-init` compose service (one-shot, runs before everything else):
    missing; otherwise reuses the existing value.
 2. Derives all per-service env vars into `./secrets/derived.env` using
    exactly the names each downstream container expects — today
-   `PGRST_JWT_SECRET`, `PG_META_CRYPTO_KEY`, `AUTH_JWT_SECRET` and
-   `DEVX_ENCRYPTION_KEY` (see `scripts/derive-secrets.ts`, which is the
+   `PGRST_JWT_SECRET`, `PG_META_CRYPTO_KEY`, `AUTH_JWT_SECRET`,
+   `DEVX_ENCRYPTION_KEY`, `TREX_PGWIRE_PASSWORD` and, when
+   `TREX_DERIVE_AUTHENTICATOR_PASSWORD` is `true`,
+   `TREX_AUTHENTICATOR_PASSWORD` (see `scripts/derive-secrets.ts`, which is the
    authority). Labels derived in-process by `core/server` — the federation and
    agents `state` keys, the Better Auth engine secret — are never written to a
    file and need no distribution.

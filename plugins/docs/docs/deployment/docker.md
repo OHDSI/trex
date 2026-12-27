@@ -45,7 +45,7 @@ This starts:
   and exits, gating every other service.
 - **postgres** (`postgres:16`) — application metadata + the auth schema. Started
   with `wal_level=logical` (and bumped replication-slot / WAL-sender limits) for
-  Realtime. Published on host port `65433`.
+  Realtime. Published on `127.0.0.1:65433`.
 - **trex-data** — the data node. Holds the analytical pool and serves Arrow
   Flight SQL on `50051` (internal only). Runs the schema migrations.
 - **trex-server** — the non-data node. Serves the web/MCP/REST/GraphQL/Realtime
@@ -83,6 +83,26 @@ comes up healthy). Add a `password` to that entry in `SWARM_CONFIG`:
 
 Clients then authenticate with that password; the user name is not checked.
 
+### The `authenticator` password
+
+GraphQL and REST connect to Postgres as the `authenticator` role. The core schema
+creates it with a built-in password; `trex-init` derives one for the installation
+into `./secrets/derived.env` as `TREX_AUTHENTICATOR_PASSWORD`, and the server
+applies it once per authenticator version. An installation created before this has no
+such value yet: the first `docker compose up` with the new image and compose
+file writes it and the next one, which recreates the containers, applies it.
+Until then the built-in password stays in use. See
+[Environment → Core Server](environment#core-server) for clients that connect as
+the role themselves, and for going back to an older image.
+
+### Running behind a reverse proxy
+
+The shipped compose files publish the server directly and set
+`TREX_TRUST_PROXY=0`, so the rate limiters ignore `X-Forwarded-For`. Direct
+clients share one limit, because the engine does not pass their address on. With
+a proxy in front, set `TREX_TRUST_PROXY` in the shell or `.env` to the number of proxies
+(usually `1`); otherwise all users share the proxy's limit.
+
 ## Published Ports
 
 | Host | Container | Service |
@@ -90,7 +110,7 @@ Clients then authenticate with that password; the user name is not checked.
 | `8001` | `8001` | HTTP — Web UI, GraphQL, REST, MCP, edge functions, auth (on `trex-server`). |
 | `8000` | `8000` | HTTPS — TLS-terminated variant of the same surface. |
 | `5433` | `5432` | pgwire — Postgres-compatible wire protocol into the analytical engine. |
-| `65433` | `5432` | Postgres metadata DB. |
+| `127.0.0.1:65433` | `5432` | Postgres metadata DB. Loopback only; set `POSTGRES_BIND_ADDRESS=0.0.0.0` in the shell or `.env` to publish it on every interface. |
 
 Arrow Flight SQL (`50051`) and gossip cluster membership (default `4200`) are
 **not** published by the default compose file — they are cluster-internal. The
@@ -125,7 +145,7 @@ services:
   postgres:
     image: postgres:16
     ports:
-      - 65433:5432
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:65433:5432"
     command:
       - postgres
       - -c
@@ -153,7 +173,8 @@ services:
       SWARM_NODE: server
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-mypass}@postgres:5432/testdb
       # Consumed by the in-process @trex/postgrest plugin;
-      # PGRST_JWT_SECRET comes from derived.env.
+      # PGRST_JWT_SECRET comes from derived.env, and so does the password the
+      # server puts in place of the one below.
       PGRST_DB_URI: postgres://authenticator:authenticator_pass@postgres:5432/testdb
       PGRST_DB_SCHEMAS: public
       PGRST_DB_ANON_ROLE: anon
