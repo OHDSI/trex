@@ -226,6 +226,37 @@
     (let [stream (java.io.ByteArrayInputStream. (.getBytes "{\"x\":1}"))]
       (is (= "{\"x\":1}" (#'webapi/normalize-proxy-body stream))))))
 
+;; cache/status must not depend on the shared session, which a running preview
+;; can hold for longer than the ATTACH retry waits.
+(deftest cache-status-attaches-on-own-session-test
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                       "cache-status" (make-array java.nio.file.attribute.FileAttribute 0)))
+        cache-file (java.io.File. dir "src.db")
+        attached (atom #{})
+        busy! (fn [d] (when (= :shared d)
+                        (throw (ex-info "session 58 busy" {}))))
+        status #(:body (#'webapi/handle-get-cache-status :shared "src" {:cachePath (.getPath dir)}))]
+    (try
+      (with-redefs [webapi/find-source-by-key (fn [_] {:source-key "src"})
+                    trexsql.db/with-request-session (fn [_db f] (f :own-session))
+                    trexsql.datamart/is-attached? (fn [d code] (busy! d) (contains? @attached code))
+                    trexsql.db/attach-cache-file! (fn [d code _] (busy! d) (swap! attached conj code))
+                    trexsql.jobs/get-job-status (fn [_ _] nil)]
+        (testing "no cache file: nothing is attached"
+          (is (false? (:cacheAttached (status))))
+          (is (empty? @attached)))
+        (spit cache-file "x")
+        (testing "an existing cache is attached while the shared session is busy"
+          (is (true? (:cacheAttached (status))))
+          (is (= #{"src"} @attached)))
+        (testing "a failed attach is reported as not attached"
+          (reset! attached #{})
+          (with-redefs [trexsql.db/attach-cache-file! (fn [& _] (throw (ex-info "locked" {})))]
+            (is (false? (:cacheAttached (status)))))))
+      (finally
+        (.delete cache-file)
+        (.delete dir)))))
+
 ;; Live-preview queue (cache/count, cache/inclusion): overlapping previews
 ;; wait for a slot instead of failing with `session <n> busy`.
 
