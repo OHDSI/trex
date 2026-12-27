@@ -19,6 +19,23 @@ services. The repository ships several compose files for different scenarios.
 | `docker-compose.dx.yml` | Standalone devx stack: a single-node trex (data node running Flight, `trexas` and `pgwire`) with the devx plugin and `devx_ext` extension activated via `TREX_DX_ENABLED=true`. The devx payload is baked into the standard image (`ghcr.io/ohdsi/trexsql:latest`) in gated folders and ignored unless that variable is set. Runs alongside the default stack under the project name `trex-dx`, on host ports `9000`/`9001` (HTTPS/HTTP), `5453` (pgwire) and `65443` (Postgres). |
 | `docker-compose.pg-trex.yml` | Standalone single-container stack built from `plugins/pg_trex/Dockerfile`: Postgres with the `pg_trex` extension loading the Trex extensions in-process (`shared_preload_libraries=pg_trex`). Uses gossip port `7946`. |
 
+### pg_trex functions
+
+`pg_trex_query(text)`, `pg_trex_distributed_query(text)` and `pg_trex_status()`
+run in the engine with the server's access to files, the network and the
+cluster. Superusers can call them; any other role needs a grant:
+
+```sql
+GRANT EXECUTE ON FUNCTION pg_trex_query(text) TO analyst;
+```
+
+Up to version 0.1.0 every role could call them. An existing database keeps that
+until it is upgraded, once per database, after which only explicit grants apply:
+
+```sql
+ALTER EXTENSION pg_trex UPDATE;
+```
+
 ## Secrets
 
 The only secret operators set directly is `POSTGRES_PASSWORD`. All cryptographic
