@@ -611,3 +611,21 @@
   (let [router (r/router webapi/routes {:conflicts nil})]
     (is (= "api/ready" (get-in (r/match-by-path router "/trex-proxy/api/ready")
                                [:path-params :path])))))
+
+(deftest headless-mount-requires-a-configured-upstream-and-vouched-user
+  (let [call (fn [enabled base path]
+               (with-redefs [webapi/headless-upstream (constantly base)]
+                 (with-proxy-env {:enabled enabled :permissions #{"trex:pythia"}}
+                   #(#'webapi/agent-proxy-handler
+                     (assoc-in (agent-request "jane") [:path-params :path] path)))))
+        base "http://trex:8001/plugins/ohdsi/pythia-headless"
+        path "headless/eve/v1/session/test-id/stream"
+        [response calls] (call true base path)]
+    (is (= 200 (:status response)))
+    (is (= base (:base (first calls))))
+    (is (= "/eve/v1/session/test-id/stream" (get-in calls [0 :request :uri])))
+    (is (= "jane" (get (sent-headers (first calls)) "x-trex-vouched-login")))
+    (doseq [[resp requests] [(call false base path) (call true nil path)
+                            (call true base "headless/chat")]]
+      (is (= 404 (:status resp)))
+      (is (empty? requests)))))

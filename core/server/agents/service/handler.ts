@@ -1775,6 +1775,20 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     // as NULL.
     const createdBy = req.headers.get("x-user-id") || undefined;
 
+    // All routes into a session must agree on its host, including when a
+    // caller presents a private session to another (less restrictive) agent.
+    const owned = agent.config.requireSessionOwner === true;
+    if (owned && !createdBy) return json({ error: "agent requires an authenticated user" }, 401);
+    const target = path.match(/^\/eve\/v1\/session\/([^/]+)/);
+    if (target) {
+      const row = await store.getSession(target[1]);
+      if ((row?.plugin != null && row.plugin !== deps.plugin) ||
+        (row?.agent != null && row.agent !== deps.agentName) ||
+        (owned && (!row?.created_by || row.created_by !== createdBy))) {
+        return json({ error: "session not found" }, 404);
+      }
+    }
+
     // Pre-eve alias, kept for back-compat with existing callers/tests —
     // /eve/v1/health below is the eve-documented route (Targets: "the
     // runner polls /eve/v1/health, verifies /eve/v1/info").

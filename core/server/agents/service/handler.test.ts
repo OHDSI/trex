@@ -6587,3 +6587,21 @@ Deno.test("GET /stream?turnId= makes the cross-worker fallback wait for that tur
   assertEquals(events.map((e) => e.type), ["message.completed", "turn.completed", "session.waiting"]);
   for (const e of events) assertEquals(turnIdOf(e), nextTurnId);
 });
+
+Deno.test("owner-bound agent isolates session reads, replay, continuation and cancellation", async () => {
+  const { handler } = await makeHandler({ mutate(agent) { agent.config.requireSessionOwner = true; } });
+  const call = (path: string, user?: string, method = "POST") =>
+    handler(new Request(BASE + "/eve/v1/session" + path, {
+      method, headers: user ? { "x-user-id": user } : {},
+      body: method === "POST" ? "{}" : undefined,
+    }));
+  assertEquals((await call("")).status, 401);
+  const { sessionId } = await (await call("", "alice")).json();
+  for (const suffix of ["", "/cancel", "/stream?follow=false", "/stream?startIndex=0&follow=false"]) {
+    const method = suffix.startsWith("/stream") ? "GET" : "POST";
+    assertEquals((await call("/" + sessionId + suffix, "bob", method)).status, 404);
+  }
+  const response = await call("/" + sessionId + "/stream?follow=false", "alice", "GET");
+  assertEquals(response.status, 200);
+  await response.text();
+});
