@@ -1758,6 +1758,8 @@
 (defn- forbidden [message]
   (response 403 {:error "FORBIDDEN" :message message}))
 
+(defn- headless-upstream [] (System/getenv "BAO_HEADLESS_UPSTREAM_BASE"))
+
 (defn- agent-proxy-handler
   "Reverse-proxy the Pythia agent-proxy prefixes → the Pythia function on the
    trex node. Injects the service_role apikey, relays the incoming
@@ -1798,7 +1800,7 @@
             body (normalize-proxy-body (:body request))
             remainder (or (get-in request [:path-params :path]) "")
             headless? (str/starts-with? remainder "headless/")
-            headless-base (System/getenv "BAO_HEADLESS_UPSTREAM_BASE")
+            headless-base (headless-upstream)
             upstream (assoc request :body body :uri (str "/" remainder))]
         (cond
           headless?
