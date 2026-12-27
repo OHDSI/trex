@@ -37,6 +37,7 @@ volumes:
   core-pgdata:
   claude-config:
   gh-config:
+  storage-data:
   studio-snippets:
   studio-edge-functions:
 
@@ -128,6 +129,8 @@ services:
       # the image; not bind-mounting host source over them (that shadowed the
       # built artifacts and broke the UIs). Use docker-compose.dev.yml for
       # live development against host source.
+      # Files uploaded through the storage API.
+      - storage-data:/usr/src/data/storage
       # Shared with the studio sidecar: Studio's deploy writes here, trex reads.
       - studio-edge-functions:/app/edge-functions
     depends_on:
@@ -153,6 +156,7 @@ services:
       TPM_REGISTRY_URL: "https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/d2e/npm/registry"
       PLUGINS_PATH: /usr/src/plugins
       PLUGINS_DEV_PATH: /usr/src/plugins-dev
+      STORAGE_FILE_BACKEND_PATH: /usr/src/data/storage
       # REST is served in-process by the @trex/postgrest plugin, which
       # consumes these PGRST_* values; PGRST_JWT_SECRET comes from
       # ./secrets/derived.env (see env_file above).

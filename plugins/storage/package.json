@@ -8,7 +8,7 @@
         "_shared": {
           "DATABASE_URL": "${DATABASE_URL}",
           "DATABASE_SEARCH_PATH": "storage,public",
-          "STORAGE_BACKEND": "file",
+          "STORAGE_BACKEND": "${STORAGE_BACKEND:-file}",
           "FILE_STORAGE_BACKEND_PATH": "${STORAGE_FILE_BACKEND_PATH:-/tmp/storage}",
           "FILE_SIZE_LIMIT": "${STORAGE_FILE_SIZE_LIMIT:-52428800}",
           "IS_MULTITENANT": "false",
@@ -16,14 +16,25 @@
           "SERVICE_KEY": "${STORAGE_JWT_SECRET:-${PGRST_JWT_SECRET}}",
           "REGION": "local",
           "GLOBAL_S3_BUCKET": "${STORAGE_S3_BUCKET:-local}",
+          "STORAGE_S3_REGION": "${STORAGE_S3_REGION:-local}",
+          "STORAGE_S3_ENDPOINT": "${STORAGE_S3_ENDPOINT:-}",
+          "STORAGE_S3_FORCE_PATH_STYLE": "${STORAGE_S3_FORCE_PATH_STYLE:-false}",
+          "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID:-}",
+          "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY:-}",
+          "AWS_SESSION_TOKEN": "${AWS_SESSION_TOKEN:-}",
+          "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}",
+          "AWS_CONTAINER_CREDENTIALS_FULL_URI": "${AWS_CONTAINER_CREDENTIALS_FULL_URI:-}",
+          "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "${AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:-}",
+          "AWS_ROLE_ARN": "${AWS_ROLE_ARN:-}",
+          "AWS_WEB_IDENTITY_TOKEN_FILE": "${AWS_WEB_IDENTITY_TOKEN_FILE:-}",
+          "AWS_REGION": "${AWS_REGION:-}",
           "TENANT_ID": "${STORAGE_TENANT_ID:-storage-single-tenant}",
           "PGRST_JWT_SECRET": "${STORAGE_JWT_SECRET:-${PGRST_JWT_SECRET}}",
           "AUTH_JWT_SECRET": "${STORAGE_JWT_SECRET:-${PGRST_JWT_SECRET}}",
           "AUTH_JWT_ALGORITHM": "HS256",
           "ENABLE_IMAGE_TRANSFORMATION": "false",
           "PG_QUEUE_ENABLE": "false",
-          "HOME": "/tmp",
-          "STORAGE_INSTALL_ROLES": "true"
+          "HOME": "/tmp"
         }
       },
       "api": [
