@@ -41,6 +41,9 @@ and Supabase use). The `trexdb` RLS policies — keyed on
 
 - `authenticated` users see only rows their RLS policies allow (e.g. their own
   `user` / `session` / `account` rows).
+  Tables without RLS, such as the OIDC provider's, are not granted to them, and a
+  new `trexdb` table is granted only to `service_role`: a migration that adds one
+  for signed-in users enables RLS and grants it to `authenticated` explicitly.
 - `service_role` (admins, service-role apikey) has `BYPASSRLS` and sees all rows.
 - `anon` has schema usage but no table privileges, so unauthenticated requests
   reach the endpoint but read no data.
