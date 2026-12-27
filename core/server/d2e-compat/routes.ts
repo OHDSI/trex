@@ -42,9 +42,9 @@ import { recordWebApiMetric } from "./lib/token-exchange.ts";
 import { logtoAuthn, requireAdmin } from "./auth.ts";
 import { pool } from "../db.ts";
 import { getPluginsJson } from "../plugin/ui.ts";
-import { getTrexPublications, syncTrexDatabaseManager } from "./dbm-sync.ts";
-import { syncPrefectDatabaseCredentials } from "./prefect-sync.ts";
-import { inTransaction, saveDatabaseCredentials } from "../lib/database-credential.ts";
+import { getTrexPublications } from "./dbm-sync.ts";
+import { publishRegistry } from "./credential-sync.ts";
+import { CredentialInputError, inTransaction, saveDatabaseCredentials } from "../lib/database-credential.ts";
 import { CredentialDecryptError, readD2eCredential } from "./db-credential.ts";
 import { decryptSecret } from "../auth/crypto.ts";
 import { type IdpConfig, resolveIdpConfig } from "./idp.ts";
@@ -852,15 +852,13 @@ export function mountD2eRoutes(app: Express): void {
         );
         await saveDatabaseCredentials(client, code, credentials, { replace: true });
       });
-      // Push the updated registry into the trex-native DatabaseManager so the
-      // source DB is attached/queryable (the d2e main did this on every write).
-      await syncTrexDatabaseManager();
-      // Re-seed the Prefect `database-credentials` block so flows can resolve this
-      // database by code (the d2e main did this too; the port had skipped it).
-      await syncPrefectDatabaseCredentials();
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: code, saved: true, message: "Database saved, synchronization pending" });
+        return;
+      }
       (res as any).json({ id: code });
     } catch (e) {
-      if (e instanceof CredentialDecryptError) {
+      if (e instanceof CredentialDecryptError || e instanceof CredentialInputError) {
         console.error(`[d2e-compat] POST /trex/db/ ${code}: ${e.message}`);
         (res as any).status(400).json({ error: e.message, message: e.message });
         return;
@@ -907,15 +905,13 @@ export function mountD2eRoutes(app: Express): void {
         );
         await saveDatabaseCredentials(client, code, credentials, { replace: true });
       });
-      // Push the updated registry into the trex-native DatabaseManager so the
-      // source DB is attached/queryable (the d2e main did this on every write).
-      await syncTrexDatabaseManager();
-      // Re-seed the Prefect `database-credentials` block so flows can resolve this
-      // database by code (the d2e main did this too; the port had skipped it).
-      await syncPrefectDatabaseCredentials();
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: code, saved: true, message: "Database saved, synchronization pending" });
+        return;
+      }
       (res as any).json({ id: code });
     } catch (e) {
-      if (e instanceof CredentialDecryptError) {
+      if (e instanceof CredentialDecryptError || e instanceof CredentialInputError) {
         console.error(`[d2e-compat] PUT /trex/db/ ${code}: ${e.message}`);
         (res as any).status(400).json({ error: e.message, message: e.message });
         return;
@@ -933,17 +929,12 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
-        await client.query("DELETE FROM trexdb.database WHERE id = $1", [name]);
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so the removed database is
-        // dropped from what flows resolve.
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: name });
-      } finally {
-        client.release();
+      await pool.query("DELETE FROM trexdb.database WHERE id = $1", [name]);
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: name, saved: true, message: "Database removed, synchronization pending" });
+        return;
       }
+      (res as any).json({ id: name });
     } catch (e) {
       console.error(`[d2e-compat] DELETE /trex/db/${name}: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });

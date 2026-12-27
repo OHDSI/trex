@@ -51,6 +51,17 @@ export async function loadDatabaseCredential(
   };
 }
 
+export class CredentialInputError extends Error {}
+
+export async function recoverPassword(
+  plain: string | null | undefined,
+  encrypted: string | null | undefined,
+): Promise<string> {
+  // Legacy rows can be plaintext only. Never substitute another value when
+  // an existing encrypted credential cannot be read.
+  return encrypted == null ? plain ?? "" : await decryptSecret(encrypted);
+}
+
 export interface CredentialInput {
   username: string;
   /** Empty or missing keeps the password that is stored already. */
@@ -95,7 +106,10 @@ export async function saveDatabaseCredentials(
 
     let password: string | null = null;
     let passwordEncrypted: string | null = null;
-    const kept = current ?? replaced[0];
+    const kept = current && serviceScopeOf(current) === serviceScopeOf(cred) ? current : undefined;
+    if (!cred.password && !kept && (current || replaced.length || opts.replace)) {
+      throw new CredentialInputError("Provide a password for a new account or scope");
+    }
     if (cred.password || (cred.password === "" && !kept)) {
       passwordEncrypted = await encryptSecret(cred.password);
     } else if (kept) {

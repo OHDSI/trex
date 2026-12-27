@@ -128,8 +128,14 @@ dbTest("a save without a password keeps the stored one", async ({ stored, save }
   await save([{ username: "u", userScope: "Admin" }], { replace: true });
   await save([{ username: "u", password: "", userScope: "Admin" }], { replace: true });
   assertEquals(await stored(), [["u", "Admin", "keep"]]);
-  await save([{ username: "renamed", userScope: "Admin" }], { replace: true });
-  assertEquals(await stored(), [["renamed", "Admin", "keep"]]);
+  for (const change of [
+    { username: "renamed", userScope: "Admin" },
+    { username: "u", userScope: "Admin", serviceScope: "DataPlatform" },
+    { username: "u", userScope: "Read" },
+  ]) {
+    await assertRejects(() => save([change], { replace: true }), Error, "Provide a password");
+    assertEquals(await stored(), [["u", "Admin", "keep"]]);
+  }
 });
 
 dbTest("replace takes over the same scopes and nothing else", async ({ stored, save }) => {
@@ -219,5 +225,77 @@ dbTest("the legacy registry migration skips only the unreadable credential", asy
   } finally {
     await pool.query(`DROP SCHEMA trex CASCADE`);
     await pool.query(`DELETE FROM trexdb.setting WHERE key = 'd2e_compat.legacyDbMigrated'`);
+  }
+});
+
+dbTest("registry retries use fresh data and cannot downgrade unreadable ciphertext", async ({ lib }) => {
+  await assertRejects(() => lib.recoverPassword("stale", "invalid"));
+  assertEquals(await lib.recoverPassword("legacy", null), "legacy");
+  const { registryPublisher } = await import("../d2e-compat/credential-sync.ts");
+  const retries: (() => void)[] = [];
+  const seen: number[] = [];
+  let generation = 1;
+  const publish = registryPublisher(
+    () => Promise.resolve("written"),
+    () => {
+      seen.push(generation);
+      return Promise.resolve(generation === 1 ? "failed" : "written");
+    },
+    (fn) => retries.push(fn),
+  );
+  assertEquals(await publish(), false);
+  assertEquals(await publish(), false);
+  assertEquals(retries.length, 1);
+  generation++;
+  retries[0]();
+  assertEquals(await publish(), true);
+  assertEquals(seen, [1, 1, 2, 2]);
+});
+
+dbTest("rotate Read independently and republish after restart", async ({ pool, id, save }) => {
+  const { syncTrexDatabaseManager, getRegistrationEpoch } = await import("../d2e-compat/dbm-sync.ts");
+  const { syncPrefectDatabaseCredentials } = await import("../d2e-compat/prefect-sync.ts");
+  const { registryPublisher } = await import("../d2e-compat/credential-sync.ts");
+  const host = globalThis as any;
+  const before = host.Trex;
+  const base = Deno.env.get("PREFECT_API_URL");
+  const originalFetch = globalThis.fetch;
+  let native: any;
+  let flow: any;
+  try {
+    const manager = { setCredentials: (all: any[]) => native = all.find((d) => d.code === id) };
+    host.Trex = { DatabaseManager: { getDatabaseManager: () => manager } };
+    Deno.env.set("PREFECT_API_URL", "http://prefect.invalid");
+    globalThis.fetch = (url, init) => {
+      if (String(url).endsWith("/block_documents/")) {
+        flow = JSON.parse(String(init?.body)).data.value.find((d: any) => d.databaseCode === id);
+      }
+      return Promise.resolve(Response.json(String(url).endsWith("/filter") ? [{ id: "schema" }] : { id: "type" }));
+    };
+    const publish = registryPublisher(syncTrexDatabaseManager, syncPrefectDatabaseCredentials, () => {});
+    const epoch = getRegistrationEpoch();
+    const read = { username: "both", userScope: "Read", serviceScope: "Internal" };
+    await save([{ ...read, password: "first" }, { ...read, userScope: "Admin", password: "admin" }]);
+    assertEquals(await publish(), true);
+    assertEquals(flow.readPassword, "first");
+    await save([{ ...read, password: "second" }], { replace: true });
+    assertEquals(await publish(), true);
+    assertEquals(getRegistrationEpoch(), epoch + 2);
+    assertEquals(native.credentials.find((c: any) => c.userScope === "Read").password, "second");
+    assertEquals([flow.readPassword, flow.adminPassword], ["second", "admin"]);
+    native = flow = undefined;
+    assertEquals(await registryPublisher(syncTrexDatabaseManager, syncPrefectDatabaseCredentials)(), true);
+    assertEquals(flow.readPassword, "second");
+    await pool.query(`UPDATE trexdb.database_credential SET password_encrypted = 'invalid'
+      WHERE "databaseId" = $1 AND "userScope" = 'Read'`, [id]);
+    assertEquals(await publish(), false);
+    assertEquals(getRegistrationEpoch(), epoch + 3);
+    assertEquals(flow.readPassword, "second");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (before === undefined) delete host.Trex;
+    else host.Trex = before;
+    if (base === undefined) Deno.env.delete("PREFECT_API_URL");
+    else Deno.env.set("PREFECT_API_URL", base);
   }
 });
