@@ -3,10 +3,10 @@ import { z } from "zod";
 import { pool } from "../../db.ts";
 import { decryptSecret } from "../../auth/crypto.ts";
 
-declare const Trex: any;
 declare const Deno: any;
 
 import { escapeSql, validateInt } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerEtlTools(server: McpServer) {
   server.tool(
@@ -15,8 +15,7 @@ export function registerEtlTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM trex_etl_status()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_etl_status()", []));
         const rows = result?.rows || result || [];
         const pipelines = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -103,8 +102,7 @@ export function registerEtlTools(server: McpServer) {
           sql = `SELECT trex_etl_start('${escapeSql(name)}', '${escapeSql(connStr)}', '${escapeSql(mode)}')`;
         }
 
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_etl_start || "Pipeline started";
         return { content: [{ type: "text", text: message }] };
@@ -122,9 +120,8 @@ export function registerEtlTools(server: McpServer) {
     },
     async ({ name }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT trex_etl_stop('${escapeSql(name)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_etl_stop || "Pipeline stopped";
         return { content: [{ type: "text", text: message }] };
