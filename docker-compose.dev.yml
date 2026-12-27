@@ -9,6 +9,7 @@ volumes:
   core-pgdata:
   claude-config:
   gh-config:
+  storage-data:
 
 services:
   trex-init:
@@ -74,6 +75,8 @@ services:
       - ./plugins-dev/toy-agent:/usr/src/plugins-dev/toy-agent
       - claude-config:/home/node/.claude
       - gh-config:/home/node/.config/gh
+      # Files uploaded through the storage API.
+      - storage-data:/usr/src/data/storage
     depends_on:
       trex-init:
         condition: service_completed_successfully
@@ -100,6 +103,7 @@ services:
       PLUGINS_PATH: /usr/src/plugins
       PLUGINS_DEV_PATH: /usr/src/plugins-dev
       SCHEMA_DIR: /usr/src/core/schema
+      STORAGE_FILE_BACKEND_PATH: /usr/src/data/storage
       # pgwire's password comes from TREX_PGWIRE_PASSWORD in ./secrets/derived.env.
       SWARM_CONFIG: >-
         {"cluster_id":"local","nodes":{"local":{"gossip_addr":"0.0.0.0:4200","extensions":[{"name":"trexas","config":{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server","event_worker_path":"/usr/src/core/event","tls_port":8000,"tls_cert_path":"/usr/src/server.crt","tls_key_path":"/usr/src/server.key"}},{"name":"pgwire","config":{"host":"0.0.0.0","port":5432}}]}}}
