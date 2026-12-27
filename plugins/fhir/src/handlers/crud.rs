@@ -2,7 +2,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::Arc;
 
 use crate::error::AppError;
@@ -12,18 +12,39 @@ use crate::schema::sql_builder;
 use crate::sql_safety::{validate_dataset_id, validate_fhir_id, validate_resource_type};
 use crate::state::AppState;
 
-/// Stamp `id` and `meta` (`versionId`, `lastUpdated`) onto a FHIR resource JSON object.
+/// Stamp `id` and the server-managed `meta` fields (`versionId`, `lastUpdated`) onto a FHIR
+/// resource JSON object, keeping the other submitted `meta` elements.
 /// No-op if `resource` is not a JSON object.
 pub fn stamp_resource_meta(resource: &mut Value, id: &str, version: i64, now: &str) {
     if let Some(obj) = resource.as_object_mut() {
         obj.insert("id".to_string(), Value::String(id.to_string()));
-        obj.insert(
-            "meta".to_string(),
-            serde_json::json!({
-                "versionId": version.to_string(),
-                "lastUpdated": now
-            }),
-        );
+        let meta = meta_object(obj);
+        meta.insert("versionId".to_string(), Value::String(version.to_string()));
+        meta.insert("lastUpdated".to_string(), Value::String(now.to_string()));
+    }
+}
+
+/// The resource's `meta` object, replacing a missing or malformed one.
+fn meta_object(resource: &mut Map<String, Value>) -> &mut Map<String, Value> {
+    let meta = resource.entry("meta").or_insert_with(|| Value::Object(Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(Map::new());
+    }
+    meta.as_object_mut().expect("meta is an object")
+}
+
+/// Keep the stored `meta.security`, `meta.tag` and `meta.profile` on an update that omits them.
+pub fn retain_stored_meta(resource: &mut Value, stored_raw: &str) {
+    let Ok(stored) = serde_json::from_str::<Value>(stored_raw) else {
+        return;
+    };
+    if let Some(obj) = resource.as_object_mut() {
+        let meta = meta_object(obj);
+        for key in ["security", "tag", "profile"] {
+            if let Some(value) = stored.get("meta").and_then(|m| m.get(key)) {
+                meta.entry(key).or_insert_with(|| value.clone());
+            }
+        }
     }
 }
 
@@ -334,6 +355,9 @@ pub async fn update_resource(
         .to_string();
 
     let mut resource = body.clone();
+    if !is_new {
+        retain_stored_meta(&mut resource, &current_raw);
+    }
     stamp_resource_meta(&mut resource, &resource_id, new_version, &now);
 
     let raw_json = match serde_json::to_string(&resource) {
@@ -631,5 +655,30 @@ mod tests {
         let (v, raw) = parse_check_row(&row);
         assert_eq!(v, 1);
         assert_eq!(raw, "{}");
+    }
+
+    #[test]
+    fn stamp_resource_meta_keeps_submitted_meta_elements() {
+        let mut resource = serde_json::json!({"meta": {
+            "versionId": "9", "security": [{"code": "R"}], "tag": [{"code": "t"}], "profile": ["http://x/p"]
+        }});
+        stamp_resource_meta(&mut resource, "p1", 2, "2024-01-01T00:00:00Z");
+        assert_eq!(
+            resource["meta"],
+            serde_json::json!({
+                "versionId": "2", "lastUpdated": "2024-01-01T00:00:00Z",
+                "security": [{"code": "R"}], "tag": [{"code": "t"}], "profile": ["http://x/p"]
+            })
+        );
+    }
+
+    #[test]
+    fn retain_stored_meta_only_fills_omitted_elements() {
+        let mut resource = serde_json::json!({"meta": {"tag": []}});
+        retain_stored_meta(
+            &mut resource,
+            r#"{"meta": {"versionId": "1", "security": [{"code": "R"}], "tag": [{"code": "t"}]}}"#,
+        );
+        assert_eq!(resource["meta"], serde_json::json!({"tag": [], "security": [{"code": "R"}]}));
     }
 }

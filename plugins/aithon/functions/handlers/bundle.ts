@@ -1,15 +1,15 @@
 // @ts-nocheck - Deno edge function
 // Port of plugins/fhir/src/handlers/bundle.rs
 
-import { Conn } from "../db.ts";
+import { Conn, inTransaction } from "../db.ts";
 import { FhirError } from "../error.ts";
 import { AppState } from "../state.ts";
-import { validateDatasetId } from "../sql_safety.ts";
+import { validateDatasetId, validateFhirId, validateResourceType } from "../sql_safety.ts";
 import { toQualifiedSchema } from "../sql_safety.ts";
 import { ResourceRegistry } from "../fhir/resource_registry.ts";
 import { processBundleEntries, ProcessedEntry } from "../fhir/bundle_processor.ts";
 import { buildInsertSql } from "../schema/sql_builder.ts";
-import { buildHistoryInsertSql } from "./crud.ts";
+import { buildHistoryInsertSql, stampResourceMeta } from "./crud.ts";
 import { upsertResource } from "./upsert.ts";
 
 // ---------------------------------------------------------------------------
@@ -139,13 +139,7 @@ export function stampPostResourceMeta(
   serverId: string,
   now: string,
 ): void {
-  if (resource !== null && typeof resource === "object" && !Array.isArray(resource)) {
-    resource.id = serverId;
-    resource.meta = {
-      versionId: "1",
-      lastUpdated: now,
-    };
-  }
+  stampResourceMeta(resource, serverId, 1, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,9 +175,8 @@ async function processSingleEntry(
   entry: ProcessedEntry,
   conn: Conn,
 ): Promise<any> {
-  if (entry.resourceType !== undefined && !/^[A-Za-z0-9]+$/.test(entry.resourceType)) {
-    throw FhirError.badRequest(`Invalid resourceType '${entry.resourceType}'`);
-  }
+  validateResourceType(entry.resourceType, state.registry);
+  validateFhirId(entry.serverId);
 
   const tableName = ResourceRegistry.tableName(entry.resourceType);
 
@@ -286,8 +279,8 @@ async function processSingleEntry(
           currentRaw,
         ]);
       } catch (e) {
-        console.error(
-          `[fhir] WARNING: history write failed for ${entry.resourceType}/${entry.serverId}: ${e}`,
+        throw new Error(
+          `History write failed for ${entry.resourceType}/${entry.serverId}: ${e}`,
         );
       }
 
@@ -401,13 +394,9 @@ async function processBatch(
 
   for (const entry of entries) {
     try {
-      const respEntry = await processSingleEntry(
-        state,
-        schemaName,
-        datasetId,
-        entry,
-        conn,
-      );
+      const run = () => processSingleEntry(state, schemaName, datasetId, entry, conn);
+      // PUT and DELETE write the resource and its history together; POST is one statement.
+      const respEntry = await (entry.method === "POST" ? run() : inTransaction(conn, run));
       responseEntries.push(respEntry);
     } catch (e) {
       responseEntries.push(

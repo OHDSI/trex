@@ -333,3 +333,12 @@ Deno.test("max_entries_exceeded", () => {
     "exceeds maximum",
   );
 });
+
+Deno.test("absolute and conditional request urls", () => {
+  const idFor = (url: string) =>
+    processBundleEntries({
+      entry: [{ resource: { resourceType: "Patient", id: "own" }, request: { method: "PUT", url } }],
+    }, 10)[0].serverId;
+  assertEquals(idFor("http://host/fhir/ds1/Patient/p1"), "p1");
+  assertEquals(idFor("Patient?identifier=http://a/b"), "own");
+});

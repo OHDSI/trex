@@ -1,4 +1,5 @@
 use crate::fhir::structure_definition::{DefinitionRegistry, ElementInfo};
+use crate::sql_safety::escape_identifier;
 use crate::schema::type_mapping::{fhir_to_duckdb_type, is_primitive_type};
 
 const MAX_RECURSION_DEPTH: usize = 4;
@@ -12,7 +13,7 @@ pub fn generate_ddl(
         .get_resource(resource_type)
         .ok_or_else(|| format!("Unknown resource type: {}", resource_type))?;
 
-    let table_name = resource_type.to_lowercase();
+    let table_name = escape_identifier(&resource_type.to_lowercase());
     let mut columns = Vec::new();
 
     columns.push("    _id VARCHAR NOT NULL".to_string());
@@ -30,7 +31,7 @@ pub fn generate_ddl(
     columns.push("    PRIMARY KEY (_id)".to_string());
 
     Ok(format!(
-        "CREATE TABLE IF NOT EXISTS {}.\"{}\"\n(\n{}\n)",
+        "CREATE TABLE IF NOT EXISTS {}.{}\n(\n{}\n)",
         schema_name,
         table_name,
         columns.join(",\n")
@@ -181,7 +182,7 @@ fn quote_column_name(name: &str) -> String {
     // Strip FHIR choice type suffix [x] — not valid in SQL identifiers
     let clean = name.trim_end_matches("[x]");
     // Always quote to avoid SQL reserved word conflicts (when, for, end, etc.)
-    format!("\"{}\"", clean)
+    escape_identifier(clean)
 }
 
 fn capitalize(s: &str) -> String {
@@ -221,5 +222,22 @@ mod tests {
             "DDL contains [x]:\n{}",
             &ddl[..ddl.len().min(2000)]
         );
+    }
+
+    #[test]
+    fn custom_element_names_are_quoted() {
+        let bundle = serde_json::json!({"resourceType": "Bundle", "entry": [{"resource": {
+            "resourceType": "StructureDefinition", "kind": "resource", "type": "Custom",
+            "snapshot": {"element": [
+                {"path": "Custom"},
+                {"path": "Custom.a\"b", "type": [{"code": "string"}]},
+                {"path": "Custom.v[x]", "type": [{"code": "string"}, {"code": "c\"d"}]}
+            ]}
+        }}]});
+        let empty = r#"{"resourceType": "Bundle", "entry": []}"#;
+        let defs = DefinitionRegistry::load_from_json(&bundle.to_string(), empty).unwrap();
+        let ddl = generate_ddl(&defs, "Custom", "s").unwrap();
+        assert!(ddl.contains("\"a\"\"b\" VARCHAR"), "{ddl}");
+        assert!(ddl.contains("UNION(\"vString\" VARCHAR, \"vC\"\"d\" VARCHAR)"), "{ddl}");
     }
 }

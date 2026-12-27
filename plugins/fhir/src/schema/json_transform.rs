@@ -46,7 +46,7 @@ fn element_to_transform_field(
     let name = &element.name;
     let type_str = element_to_transform_type(registry, element, depth)?;
 
-    Some(format!("\"{}\": {}", name, type_str))
+    Some(format!("{}: {}", serde_json::Value::from(name.as_str()), type_str))
 }
 
 fn element_to_transform_type(

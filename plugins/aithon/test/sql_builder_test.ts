@@ -1,7 +1,7 @@
 // @ts-nocheck - Deno edge function
 // Port of plugins/fhir/src/schema/sql_builder.rs #[cfg(test)] mod tests
 
-import { assertEquals, assert } from "std/assert/mod.ts";
+import { assertEquals, assert, assertStringIncludes } from "std/assert/mod.ts";
 import { DefinitionRegistry } from "../functions/fhir/structure_definition.ts";
 import {
   buildInsertSql,
@@ -141,4 +141,10 @@ Deno.test("buildInsertSql - empty columns produces no suffix", () => {
     sql,
     `INSERT INTO "s"."tbl" (_id, _version_id, _last_updated, _is_deleted, _raw) SELECT $1, 1, CURRENT_TIMESTAMP, false, $2::JSON FROM (SELECT UNNEST(json_transform($2::JSON, '{}'))) AS t`,
   );
+});
+
+Deno.test("sql builders quote table and column names", () => {
+  const cols = ['a"b'];
+  assertStringIncludes(buildInsertSql("s", 't"x', 1, "{}", cols), 'INTO s."t""x" (_id, _version_id, _last_updated, _is_deleted, _raw, "a""b") SELECT');
+  assertStringIncludes(buildUpdateSql("s", "t", 1, "{}", cols), '"a""b" = t."a""b"');
 });

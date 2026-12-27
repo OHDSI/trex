@@ -3,7 +3,7 @@
 import { Conn } from "../db.ts";
 import { FhirError } from "../error.ts";
 import { AppState } from "../state.ts";
-import { validateDatasetId, toQualifiedSchema, toQualifiedMetaSchema, escapeString } from "../sql_safety.ts";
+import { validateDatasetId, toQualifiedSchema, toQualifiedMetaSchema, escapeIdentifier, escapeString } from "../sql_safety.ts";
 
 /**
  * Build the SQL that lists non-internal table names in a dataset's schema.
@@ -13,14 +13,14 @@ import { validateDatasetId, toQualifiedSchema, toQualifiedMetaSchema, escapeStri
 export function buildListTablesSql(dbName: string, datasetId: string): string {
   // The schema name is derived by replacing hyphens with underscores (mirrors toQualifiedSchema logic).
   const schemaName = datasetId.replaceAll("-", "_");
-  return `SELECT table_name FROM information_schema.tables WHERE table_schema = '${escapeString(schemaName)}' AND table_name NOT LIKE '\\_%'`;
+  return `SELECT table_name FROM information_schema.tables WHERE table_catalog = '${escapeString(dbName)}' AND table_schema = '${escapeString(schemaName)}' AND table_name NOT LIKE '\\_%'`;
 }
 
 /**
  * Build a COUNT query for non-deleted rows in a resource table.
  */
 export function buildCountSql(schema: string, tableName: string): string {
-  return `SELECT COUNT(*)::VARCHAR AS cnt FROM ${schema}."${tableName}" WHERE NOT _is_deleted`;
+  return `SELECT COUNT(*)::VARCHAR AS cnt FROM ${schema}.${escapeIdentifier(tableName)} WHERE NOT _is_deleted`;
 }
 
 /**

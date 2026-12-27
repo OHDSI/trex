@@ -2,7 +2,7 @@
 
 import { FhirError } from "./error.ts";
 import { AppState, externalBase, stripMount } from "./state.ts";
-import { withConnection } from "./db.ts";
+import { Conn, withConnection } from "./db.ts";
 import { getMetadata } from "./handlers/metadata.ts";
 import { handleStructureDefinitionList, handleStructureDefinitionRead } from "./handlers/structure_definition.ts";
 import {
@@ -11,6 +11,7 @@ import {
   getDataset,
   updateDataset,
   deleteDataset,
+  ensureHistoryKey,
 } from "./handlers/dataset.ts";
 import {
   createResource,
@@ -375,6 +376,14 @@ export async function route(req: Request, state: AppState): Promise<Response> {
   return postProcess(res, externalBase(req), datasetId);
 }
 
+/** withConnection for handlers that write to `_history`. */
+function withHistory<T>(datasetId: string, state: AppState, fn: (conn: Conn) => Promise<T>): Promise<T> {
+  return withConnection(async (conn) => {
+    await ensureHistoryKey(datasetId, conn, state);
+    return await fn(conn);
+  });
+}
+
 async function dispatch(
   req: Request,
   parsed: Route,
@@ -441,15 +450,14 @@ async function dispatch(
     case "update": {
       const body = await req.json().catch(() => ({}));
       const ifMatch = req.headers.get("if-match");
-      return await withConnection((conn) => updateResource(parsed.datasetId, parsed.resourceType, parsed.id, body, ifMatch, conn, state));
+      return await withHistory(parsed.datasetId, state, (conn) => updateResource(parsed.datasetId, parsed.resourceType, parsed.id, body, ifMatch, conn, state));
     }
 
     case "delete":
-      return await withConnection((conn) => deleteResource(parsed.datasetId, parsed.resourceType, parsed.id, conn, state));
+      return await withHistory(parsed.datasetId, state, (conn) => deleteResource(parsed.datasetId, parsed.resourceType, parsed.id, conn, state));
 
     case "search": {
-      const u = new URL(req.url);
-      const params = Object.fromEntries(u.searchParams.entries());
+      const params = [...new URL(req.url).searchParams.entries()];
       return await withConnection((conn) => searchResources(parsed.datasetId, parsed.resourceType, params, conn, state));
     }
 
@@ -466,12 +474,12 @@ async function dispatch(
 
     case "bundle": {
       const body = await req.json().catch(() => ({}));
-      return await withConnection((conn) => processBundle(parsed.datasetId, body, conn, state));
+      return await withHistory(parsed.datasetId, state, (conn) => processBundle(parsed.datasetId, body, conn, state));
     }
 
     case "import": {
       const bodyText = await req.text();
-      return await withConnection((conn) => importNdjson(parsed.datasetId, bodyText, conn, state));
+      return await withHistory(parsed.datasetId, state, (conn) => importNdjson(parsed.datasetId, bodyText, conn, state));
     }
 
     case "export": {

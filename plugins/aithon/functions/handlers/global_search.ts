@@ -3,7 +3,8 @@
 import { Conn } from "../db.ts";
 import { FhirError } from "../error.ts";
 import { AppState } from "../state.ts";
-import { validateDatasetId, toQualifiedSchema, toQualifiedMetaSchema, escapeString } from "../sql_safety.ts";
+import { buildListTablesSql } from "./counts.ts";
+import { validateDatasetId, toQualifiedSchema, toQualifiedMetaSchema, escapeIdentifier, escapeString } from "../sql_safety.ts";
 
 const MAX_PER_TABLE = 20;
 const MAX_TOTAL = 100;
@@ -15,7 +16,7 @@ const MAX_TOTAL = 100;
  */
 export function buildGlobalSearchSql(schema: string, tableName: string, q: string): string {
   const escaped = escapeString(q);
-  return `SELECT _raw FROM ${schema}."${tableName}" WHERE CAST(_raw AS VARCHAR) ILIKE '%${escaped}%' AND _is_deleted = false LIMIT ${MAX_PER_TABLE}`;
+  return `SELECT _raw FROM ${schema}.${escapeIdentifier(tableName)} WHERE CAST(_raw AS VARCHAR) ILIKE '%${escaped}%' AND _is_deleted = false LIMIT ${MAX_PER_TABLE}`;
 }
 
 /**
@@ -49,8 +50,7 @@ export async function globalSearch(
   const schema = toQualifiedSchema(state.dbName, datasetId);
 
   // List all non-internal tables in this dataset's schema (same as counts)
-  const schemaName = datasetId.replaceAll("-", "_");
-  const listSql = `SELECT table_name FROM information_schema.tables WHERE table_schema = '${escapeString(schemaName)}' AND table_name NOT LIKE '\\_%'`;
+  const listSql = buildListTablesSql(state.dbName, datasetId);
   let tableRows: any[];
   try {
     tableRows = await conn.query(listSql);
