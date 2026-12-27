@@ -6605,3 +6605,25 @@ Deno.test("owner-bound agent isolates session reads, replay, continuation and ca
   assertEquals(response.status, 200);
   await response.text();
 });
+
+Deno.test("session routes refuse a caller-chosen delivery channel on agents with channels", async () => {
+  const post = (path: string, body: unknown) =>
+    new Request(`${BASE}${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+  const metadata = { channelId: "123" };
+  const withChannel = await makeHandler({ mutate: (a) => { a.channels = { discord: {} as never }; } });
+  const created = await (await withChannel.handler(post("/eve/v1/session", {}))).json();
+  for (const [path, body] of [
+    ["/eve/v1/session", { message: "hi", metadata }],
+    [`/eve/v1/session/${created.sessionId}`, { message: "hi", metadata }],
+    ["/chat", { messages: [{ role: "user", parts: [] }], metadata }],
+  ] as const) {
+    assertEquals((await withChannel.handler(post(path, body))).status, 400, path);
+  }
+  assertEquals(withChannel.db.turns.length, 0);
+
+  const plain = await makeHandler({ mutate: (a) => { a.channels = {}; } });
+  assertEquals((await plain.handler(post("/eve/v1/session", { message: "hi", metadata }))).status, 200);
+  await until(() => settled(plain.db));
+});

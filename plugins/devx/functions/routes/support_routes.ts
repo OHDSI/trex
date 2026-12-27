@@ -1,8 +1,16 @@
 // @ts-nocheck - Deno edge function
 // Instance-global support settings: Discord<->GitHub user map + Slack allowlist.
 // Unlike the other route modules these tables are NOT user-scoped — they are
-// deployment-level config consumed by the claw/d2esupport agents.
+// deployment-level config consumed by the claw/d2esupport agents, so only an
+// admin edits them. x-user-role is set by the proxy from the verified session.
 export async function handleSupportRoutes(path, method, req, userId, sql, corsHeaders) {
+  if (
+    /\/support\/(user-map|slack-allowlist)(\/[^/]+)?$/.test(path) && method !== "GET" &&
+    req.headers.get("x-user-role") !== "admin"
+  ) {
+    return Response.json({ error: "Only an admin can change support settings" }, { status: 403, headers: corsHeaders });
+  }
+
   // GET /support/user-map
   if (path.endsWith("/support/user-map") && method === "GET") {
     const result = await sql(

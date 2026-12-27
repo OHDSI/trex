@@ -23,7 +23,7 @@ import { resolveSharedChange } from "./task_review.ts";
 import { parseSecurityFindings } from "./security_review_prompt.ts";
 import { parseQaFindings } from "./qa_review_prompt.ts";
 import { parseDesignFindings } from "./design_review_prompt.ts";
-import { TEMPLATES, scaffoldTemplate, injectComponentTagger } from "./templates.ts";
+import { TEMPLATES, scaffoldTemplate, injectComponentTagger, registerAppFunctions } from "./templates.ts";
 import { relative } from "node:path";
 import { gitOps } from "./git.ts";
 import { ensureGitConfig, refreshUserGitConfigs } from "./git_identity.ts";
@@ -1635,7 +1635,7 @@ Deno.serve(async (req: Request) => {
 
       // Scaffold template files and inject component tagger for inspect support
       try {
-        await scaffoldTemplate(templateId, wsPath, app.id);
+        await scaffoldTemplate(templateId, wsPath, app.id, req.headers.get("authorization"));
         await injectComponentTagger(wsPath);
       } catch (err) {
         console.error("Template scaffold error:", err);
@@ -1814,7 +1814,7 @@ Deno.serve(async (req: Request) => {
           const techStack = appCheck.rows[0].tech_stack;
           const templateId = TEMPLATES.find((t) => t.tech_stack === techStack)?.id || "blank";
           console.log(`[devx] Workspace missing for app ${appId}, re-scaffolding template ${templateId}...`);
-          await scaffoldTemplate(templateId, wsPath, appId);
+          await scaffoldTemplate(templateId, wsPath, appId, req.headers.get("authorization"));
         } catch (err) {
           console.error("[devx] Re-scaffold on file list failed:", err);
         }
@@ -1850,7 +1850,7 @@ Deno.serve(async (req: Request) => {
           await ensureAppWorkspace(userId, appId);
           const techStack = appCheck.rows[0].tech_stack;
           const templateId = TEMPLATES.find((t) => t.tech_stack === techStack)?.id || "blank";
-          await scaffoldTemplate(templateId, wsPath, appId);
+          await scaffoldTemplate(templateId, wsPath, appId, req.headers.get("authorization"));
           const content = await Deno.readTextFile(fullPath);
           return new Response(content, {
             headers: { ...corsHeaders, "Content-Type": "text/plain; charset=utf-8" },
@@ -2040,7 +2040,7 @@ Deno.serve(async (req: Request) => {
         try {
           await ensureAppWorkspace(userId, appId);
           const templateId = TEMPLATES.find((t) => t.tech_stack === app.tech_stack)?.id || "blank";
-          await scaffoldTemplate(templateId, wsPath, appId);
+          await scaffoldTemplate(templateId, wsPath, appId, req.headers.get("authorization"));
         } catch (err) {
           console.error("[devx] Re-scaffold failed:", err);
         }
@@ -2115,12 +2115,7 @@ Deno.serve(async (req: Request) => {
 
       // Register backend functions for this app (idempotent)
       try {
-        const registerUrl = `http://localhost:8000${Deno.env.get("BASE_PATH") || "/trex"}/api/plugins/register`;
-        await fetch(registerUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: wsPath }),
-        });
+        await registerAppFunctions(wsPath, req.headers.get("authorization"));
       } catch { /* best-effort */ }
 
       return Response.json(status, { headers: corsHeaders });
@@ -2156,12 +2151,7 @@ Deno.serve(async (req: Request) => {
 
       // Re-register backend functions after restart (picks up code changes)
       try {
-        const registerUrl = `http://localhost:8000${Deno.env.get("BASE_PATH") || "/trex"}/api/plugins/register`;
-        await fetch(registerUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: wsPath }),
-        });
+        await registerAppFunctions(wsPath, req.headers.get("authorization"));
       } catch { /* best-effort */ }
 
       return Response.json(status, { headers: corsHeaders });

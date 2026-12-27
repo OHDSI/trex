@@ -6,6 +6,7 @@ import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
 import { requireAdmin } from "../middleware/canonical-url.ts";
+import { requireRole } from "../middleware/require-role.ts";
 import { scopeUrlPrefix, waitfor } from "./utils.ts";
 import { buildWorkerHeaders } from "./worker-headers.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
@@ -69,17 +70,17 @@ export const SERVICE_CLIENT_ROLES: Record<string, string> = {};
 // A role name ending in _CLIENT_ID is an env reference, not a literal role. d2e
 // exports these ids with a doubled underscore after the prefix
 // (IDP_ALP_DATA_CLIENT_ID -> IDP__ALP_DATA_CLIENT_ID), so try that spelling too.
-function resolveServiceClientId(roleName: string): string | null {
-  if (roleName.includes("${")) return substituteEnvVars(roleName) || null;
+function resolveServiceClientId(roleName: string, get: EnvGet): string | null {
+  if (roleName.includes("${")) return substituteEnvVars(roleName, get) || null;
   if (!roleName.endsWith("_CLIENT_ID")) return null;
   for (const name of [roleName, roleName.replace(/^([A-Z0-9]+)_/, "$1__")]) {
-    const value = Deno.env.get(name);
+    const value = get(name);
     if (value) return value;
   }
   return null;
 }
 
-export function registerPluginRoles(roles: Record<string, string[]>) {
+export function registerPluginRoles(roles: Record<string, string[]>, get: EnvGet = hostEnv) {
   for (const [roleName, scopes] of Object.entries(roles)) {
     if (ROLE_SCOPES[roleName]) {
       ROLE_SCOPES[roleName] = ROLE_SCOPES[roleName]
@@ -88,10 +89,14 @@ export function registerPluginRoles(roles: Record<string, string[]>) {
     } else {
       ROLE_SCOPES[roleName] = scopes;
     }
-    const clientId = resolveServiceClientId(roleName);
+    const clientId = resolveServiceClientId(roleName, get);
     if (clientId) SERVICE_CLIENT_ROLES[clientId] = roleName;
   }
 }
+
+// Accounts that call role-gated plugins on their own behalf (the user an agent
+// mints tokens for). ensureRolesExist grants them the role at boot.
+export const SERVICE_USER_ROLES: Array<{ userId: string; role: string }> = [];
 
 export const REGISTERED_FUNCTIONS: Array<{
   name: string;
@@ -161,13 +166,39 @@ if (Trex?.createRequestListener) {
   );
 }
 
-function substituteEnvVars(input: string): string {
+type EnvGet = (name: string) => string | undefined;
+const hostEnv: EnvGet = (name) => Deno.env.get(name);
+
+// The host variables a plugin registered at runtime (a devx app) may read. Its
+// manifest is written by the app's author, not by whoever runs the server.
+// DEVX_APP_ENV_ALLOWLIST adds names (comma-separated).
+const RUNTIME_PLUGIN_ENV = [
+  "BASE_PATH", "PLUGINS_BASE_PATH", "BETTER_AUTH_URL", "PUBLIC_FQDN",
+  "NODE_ENV", "LOG_LEVEL", "TZ",
+];
+
+export function pluginEnv(runtimeRegistered: boolean): EnvGet {
+  if (!runtimeRegistered) return hostEnv;
+  const allowed = new Set([
+    ...RUNTIME_PLUGIN_ENV,
+    ...(hostEnv("DEVX_APP_ENV_ALLOWLIST") ?? "").split(",").map((n) => n.trim()).filter(Boolean),
+  ]);
+  return (name) => {
+    if (allowed.has(name)) return hostEnv(name);
+    if (hostEnv(name) !== undefined) {
+      console.warn(`plugin env: ${name} is not available to runtime-registered plugins (see DEVX_APP_ENV_ALLOWLIST)`);
+    }
+    return undefined;
+  };
+}
+
+function substituteEnvVars(input: string, get: EnvGet = hostEnv): string {
   let result = input;
   const maxIterations = 10;
   let iteration = 0;
   while (iteration < maxIterations) {
     const before = result;
-    result = processVariables(result);
+    result = processVariables(result, get);
     if (result === before) break;
     iteration++;
   }
@@ -179,7 +210,7 @@ function substituteEnvVars(input: string): string {
   return result;
 }
 
-function processVariables(input: string): string {
+function processVariables(input: string, get: EnvGet): string {
   let result = "";
   let i = 0;
   while (i < input.length) {
@@ -194,7 +225,7 @@ function processVariables(input: string): string {
       }
       if (braceCount === 0) {
         const varExpression = input.substring(varContentStart, j - 1);
-        result += substituteVariable(varExpression);
+        result += substituteVariable(varExpression, get);
         i = j;
       } else {
         result += input[i];
@@ -208,11 +239,11 @@ function processVariables(input: string): string {
   return result;
 }
 
-function substituteVariable(varExpression: string): string {
+function substituteVariable(varExpression: string, get: EnvGet): string {
   const operatorMatch = varExpression.match(/^([^:?+-]+)([:+-]?[?+-])(.*)$/);
   if (operatorMatch) {
     const [, varName, operator, operand] = operatorMatch;
-    const envValue = Deno.env.get(varName);
+    const envValue = get(varName);
     const isSet = envValue !== undefined;
     const isNonEmpty = isSet && envValue !== "";
     switch (operator) {
@@ -236,17 +267,17 @@ function substituteVariable(varExpression: string): string {
         return "${" + varExpression + "}";
     }
   }
-  const envValue = Deno.env.get(varExpression);
+  const envValue = get(varExpression);
   return envValue !== undefined ? envValue : "";
 }
 
-export function substituteEnvVarsInObject(obj: any): any {
-  if (typeof obj === "string") return substituteEnvVars(obj);
-  if (Array.isArray(obj)) return obj.map(substituteEnvVarsInObject);
+export function substituteEnvVarsInObject(obj: any, get: EnvGet = hostEnv): any {
+  if (typeof obj === "string") return substituteEnvVars(obj, get);
+  if (Array.isArray(obj)) return obj.map((v) => substituteEnvVarsInObject(v, get));
   if (obj !== null && typeof obj === "object") {
     const result: any = {};
     for (const [key, value] of Object.entries(obj)) {
-      result[key] = substituteEnvVarsInObject(value);
+      result[key] = substituteEnvVarsInObject(value, get);
     }
     return result;
   }
@@ -650,11 +681,20 @@ export function _addFunction(
   // adminOnly: for workers that act with the server's own database or service
   // credentials and leave checking the caller to the proxy (pg-meta, studio).
   const authz = fncfg.adminOnly ? requireAdmin(`${url} is admin-only`) : pluginAuthz;
+  // requiredRole: only users holding this application role (and admins) get in,
+  // on every path of the mount. Checked per mount, so URL spelling is irrelevant.
+  const role = fncfg.requiredRole as string | undefined;
+  if (role && !isTrustedPlugin) console.warn(`${name}: requiredRole on ${url} is ignored outside a trusted scope`);
+  if (role && isTrustedPlugin) registerPluginRoles({ [role]: [] });
+  const roleGate = role ? requireRole(role) : undefined;
   const trexAuth = (req: Request, res: Response, next: NextFunction) => {
     if (!fncfg.adminOnly && authExemptPattern && authExemptPattern.test(req.path)) return next();
     authContext(req, res, (err?: unknown) => {
       if (err) return next(err as Error);
-      authz(req, res, next);
+      authz(req, res, (authzErr?: unknown) => {
+        if (authzErr) return next(authzErr as Error);
+        return roleGate ? roleGate(req, res, next) : next();
+      });
     });
   };
   const authMw = isTrustedPlugin ? [trexAuth] : [d2eAuthn];
@@ -814,7 +854,8 @@ export async function addPlugin(
   name: string,
   runtimeRegistered: boolean
 ) {
-  const xenv = substituteEnvVarsInObject(value.env || {});
+  const env = pluginEnv(runtimeRegistered);
+  const xenv = substituteEnvVarsInObject(value.env || {}, env);
 
   // The gates check every registered pattern, so one that does
   // not compile would fail all plugin routes. Skip the plugin that declares it.
@@ -833,7 +874,7 @@ export async function addPlugin(
         const runInit = async () => {
           console.log(`add init fn @ ${dir}${r.function}`);
           const waitforUrl = r.waitfor ??
-            (r.waitforEnvVar ? Deno.env.get(r.waitforEnvVar) ?? "" : "");
+            (r.waitforEnvVar ? env(r.waitforEnvVar) ?? "" : "");
           if (waitforUrl) await waitfor(waitforUrl);
 
           await _callInit(
@@ -868,7 +909,7 @@ export async function addPlugin(
   }
 
   if (value.roles) {
-    registerPluginRoles(value.roles as Record<string, string[]>);
+    registerPluginRoles(value.roles as Record<string, string[]>, env);
   }
 
   if (value.scopes) {
@@ -921,6 +962,19 @@ export async function ensureRolesExist() {
           [id, name, "Auto-created from plugin registration"]
         );
         console.log(`Auto-created role: ${name}`);
+      }
+      for (const { userId, role } of SERVICE_USER_ROLES) {
+        const user = await pool.query('SELECT 1 FROM trexdb."user" WHERE id = $1', [userId]);
+        if (!user.rows.length) {
+          console.warn(`Service user ${userId} does not exist; role ${role} not granted`);
+          continue;
+        }
+        await pool.query(
+          `INSERT INTO trexdb.user_role ("userId", "roleId")
+           SELECT $1, id FROM trexdb.role WHERE name = $2
+           ON CONFLICT ("userId", "roleId") DO NOTHING`,
+          [userId, role],
+        );
       }
     } finally {
       await pool.end();

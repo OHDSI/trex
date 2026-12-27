@@ -1735,6 +1735,14 @@ function withDeliveryId(metadata: unknown, deliveryId: string | undefined): unkn
   return { ...base, eveDeliveryId: deliveryId };
 }
 
+// On an agent with platform channels, `metadata.channelId` is where tools post.
+// Only the channel layer sets it; a session route caller may not choose it.
+function setsDeliveryChannel(agent: LoadedAgent, metadata: unknown): boolean {
+  return Object.keys(agent.channels ?? {}).some((id) => id !== "eve") &&
+    !!metadata && typeof metadata === "object" && "channelId" in metadata;
+}
+const DELIVERY_CHANNEL_ERROR = "metadata.channelId is set by the agent's channels";
+
 export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
   const { agent, store, basePath } = deps;
 
@@ -1807,6 +1815,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
 
     if (req.method === "POST" && path === "/eve/v1/session") {
       const body = await req.json().catch(() => ({}));
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
       // Strict === true: a truthy string from a request body must never widen
       // an approval gate (functions/autonomy.ts states the same rule).
       const sessionId = await store.createSession(
@@ -1848,6 +1857,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
       const body = await req.json().catch(() => ({}));
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
       // In auto mode a message carries authorization (the reviewer trusts the
       // session's `user` messages), so only the owner may send one.
       if (
@@ -2184,6 +2194,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       // session per request for observability, but history comes from the client.
       const body = await req.json().catch(() => ({}));
       if (!Array.isArray(body.messages) || body.messages.length === 0) return json({ error: "messages[] required" }, 400);
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
       // Same strict === true as the session route: /chat is the SECOND live
       // session-creation route, and a flag wired on only one of them leaves
       // the other silently attended.

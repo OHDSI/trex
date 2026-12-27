@@ -43,6 +43,32 @@ export function getAuthToken(): string | null {
   return null;
 }
 
+/** Whether the signed-in user is a trex admin. Display only; the server decides. */
+export function isAdmin(): boolean {
+  try {
+    const payload = getAuthToken()?.split(".")[1];
+    if (!payload) return false;
+    const claims = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    return claims.app_metadata?.trex_role === "admin";
+  } catch {
+    return false;
+  }
+}
+
+/** False when the server refuses this user for lacking the devx role. */
+export async function hasDevxAccess(): Promise<boolean> {
+  const token = getAuthToken();
+  try {
+    const res = await fetch(`${API_BASE}/health`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "include",
+    });
+    return res.status !== 403;
+  } catch {
+    return true;
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getAuthToken();
   const res = await fetch(`${API_BASE}${path}`, {

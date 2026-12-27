@@ -28,6 +28,7 @@ import { mountBrowserAuth } from "./d2e-compat/browser.ts";
 import { authContext } from "./middleware/auth-context.ts";
 import { vouchExchange } from "./middleware/vouch-exchange.ts";
 import { Plugins } from "./plugin/plugin.ts";
+import { approveApp, registerApprovedApps, resolveAppDir } from "./plugin/app-registration.ts";
 import { addPluginRoutes } from "./routes/plugin.ts";
 import { functionsRouter } from "./routes/functions.ts";
 import { cliLoginRouter } from "./routes/cli-login.ts";
@@ -388,37 +389,20 @@ app.post(`${BASE_PATH}/api/plugins/register`, apiLimiter, express.json(), async 
       res.status(400).json({ error: "path is required" });
       return;
     }
-    const allowedPrefixes = [
-      Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces",
-      "/var/devx-workspaces",
-    ];
-    let canonical: string;
-    try {
-      canonical = await Deno.realPath(dirPath);
-    } catch {
+    const resolved = await resolveAppDir(dirPath);
+    if (!resolved) {
       res.status(400).json({ error: "Invalid path" });
       return;
     }
-    const resolvedPrefixes = (
-      await Promise.all(
-        allowedPrefixes.map(async (p) => {
-          try {
-            return await Deno.realPath(p);
-          } catch {
-            return null;
-          }
-        }),
-      )
-    ).filter((p): p is string => p !== null);
-    const contained = resolvedPrefixes.some(
-      (p) => canonical === p || canonical.startsWith(p + "/"),
-    );
-    if (!contained) {
+    if (!resolved.contained) {
       res.status(403).json({ error: "Path not in allowed workspace directory" });
       return;
     }
+    const canonical = resolved.dir;
     const result = await Plugins.registerFromPath(app, canonical);
     if (result.ok) {
+      await approveApp((sql, params) => pool.query(sql, params), canonical)
+        .catch((err) => console.warn("devx app approval not recorded:", err));
       res.json(result);
     } else {
       res.status(400).json(result);
@@ -717,21 +701,13 @@ app.all(
   addPluginRoutes(app);
   console.log("Plugin system initialized");
 
-  // Re-register devx app functions (dynamic plugins don't survive restarts)
-  const WORKSPACE_DIR = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
+  // Re-register the devx apps an administrator registered (dynamic plugins
+  // don't survive restarts)
   try {
-    const appsResult = await pool.query(
-      `SELECT path FROM devx.apps WHERE path IS NOT NULL AND path != ''`,
+    const count = await registerApprovedApps(
+      (sql, params) => pool.query(sql, params),
+      (dir) => Plugins.registerFromPath(app, dir),
     );
-    let count = 0;
-    for (const row of appsResult.rows) {
-      const appPath = `${WORKSPACE_DIR}/${row.path}`;
-      try {
-        await Deno.stat(`${appPath}/package.json`);
-        await Plugins.registerFromPath(app, appPath);
-        count++;
-      } catch { /* skip apps without package.json */ }
-    }
     if (count > 0) console.log(`Re-registered ${count} devx app functions`);
   } catch { /* devx schema may not exist yet */ }
 

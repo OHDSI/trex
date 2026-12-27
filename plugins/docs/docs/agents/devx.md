@@ -20,6 +20,35 @@ The coder's tools run through `@trex/devx-ext`, a Rust DuckDB extension that
 provides git, npm/tsc, command execution and background-process management
 (`trex_devx_*` table functions).
 
+## Access
+
+The devx UI's API, `devx-agent`, claw and d2esupport accept only users with the
+**`devx`** application role; trex admins always have access. Anyone else sees a
+page saying which role to ask for. Editing the support settings (Slack allowlist,
+GitHub-to-Discord map) needs an admin.
+
+**Upgrading:** Trex creates the role at boot and grants it to the accounts in
+`CLAW_CODE_USER_ID` and `D2ESUPPORT_USER_ID`. Give it to every other non-admin
+devx user yourself: in the admin UI under **Users → (user) → Roles**, with
+`POST /trex/admin/roles/assign` (`{"userId": "...", "role": "devx"}`), or for everyone who has
+used devx before:
+
+```sql
+INSERT INTO trexdb.user_role ("userId", "roleId")
+SELECT DISTINCT c.user_id::text, r.id
+  FROM devx.chats c
+  JOIN trexdb."user" u ON u.id = c.user_id::text
+  JOIN trexdb.role r ON r.name = 'devx'
+ON CONFLICT DO NOTHING;
+```
+
+**App functions.** Trex serves an app's own functions once an admin has
+registered the app: by starting its dev server as an admin, or with
+`POST /trex/api/plugins/register`. Registered apps are served again after a
+restart; apps owned by admins stay registered across the upgrade. App functions
+see only a short list of host variables, extended with `DEVX_APP_ENV_ALLOWLIST`
+(see [Function Plugins](../plugins/function-plugins#environment-variables)).
+
 ## Workspaces and worktrees
 
 Each user has a workspace directory, `<base>/<userId>`, and each app lives in

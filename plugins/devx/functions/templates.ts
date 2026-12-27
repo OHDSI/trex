@@ -43,7 +43,7 @@ export const TEMPLATES: AppTemplate[] = [
 /**
  * Scaffold a template into the given directory.
  */
-export async function scaffoldTemplate(templateId: string, targetDir: string, appId?: string): Promise<void> {
+export async function scaffoldTemplate(templateId: string, targetDir: string, appId?: string, authorization?: string | null): Promise<void> {
   const template = TEMPLATES.find((t) => t.id === templateId);
   if (!template) {
     // Fall back to blank
@@ -71,20 +71,24 @@ export async function scaffoldTemplate(templateId: string, targetDir: string, ap
 
   // Register D2E app functions with the trex plugin system
   if (template.tech_stack === "d2e-react" && appId) {
-    registerAppFunctions(targetDir).catch((err) =>
+    registerAppFunctions(targetDir, authorization).catch((err) =>
       console.warn("Function registration failed:", err.message)
     );
   }
 }
 
 /**
- * Register an app's functions directory with the trex plugin system.
+ * Register an app's functions directory with the trex plugin system. trex
+ * accepts this from admins only, so it runs with the caller's own token; for
+ * anyone else the app stays unregistered until an admin registers it.
  */
-async function registerAppFunctions(appDir: string): Promise<void> {
+export async function registerAppFunctions(appDir: string, authorization?: string | null): Promise<void> {
+  if (!authorization) return;
+  const root = (Deno.env.get("DEVX_EVE_LOOPBACK_URL")?.trim() || "http://127.0.0.1:33001").replace(/\/+$/, "");
   const basePath = Deno.env.get("BASE_PATH") || "/trex";
-  const res = await fetch(`http://localhost:8001${basePath}/api/plugins/register`, {
+  const res = await fetch(`${root}${basePath}/api/plugins/register`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Authorization: authorization },
     body: JSON.stringify({ path: appDir }),
   });
   if (!res.ok) {
