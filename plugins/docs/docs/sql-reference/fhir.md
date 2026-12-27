@@ -64,6 +64,23 @@ Request bodies are limited to 100 MB. JSON responses on resource paths carry
 `application/fhir+json`; `/health`, `/metrics` and `/datasets` stay
 `application/json`.
 
+## Shared API key
+
+Set `FHIR__API_KEY` in the engine environment to require a shared key on every
+route except `/health`. Clients send it in the `X-FHIR-API-Key` header;
+`Authorization` is neither read nor required, so a gateway can keep forwarding
+its user's token there. A missing or wrong key returns `401` with an
+`OperationOutcome`.
+
+```bash
+curl -H "X-FHIR-API-Key: $FHIR__API_KEY" http://localhost:8080/datasets
+```
+
+The key is read when `trex_fhir_start` runs and applies to servers started from
+then on; restart the server to change it. Use a long random ASCII value without
+spaces. If the variable is unset or blank, the server accepts requests without a
+key and logs a warning at start.
+
 ## Resource storage
 
 Everything lives in the catalog named by `trex_fhir_start`'s `db_name`
@@ -179,9 +196,9 @@ SELECT * FROM trex_fhir_status();
 - **TLS termination is upstream.** The extension does not currently terminate
   TLS — front it with a reverse proxy (nginx, Traefik, the `trexas` server's
   TLS port) for HTTPS.
-- **Authentication is not built in.** The FHIR HTTP server does not check any
-  token. Place it behind an auth proxy if exposing externally, or restrict it
-  to a private network. (The [FHIR REST API](../apis/fhir) gateway served by
+- **There is no per-user authentication.** The FHIR HTTP server only checks the
+  optional [shared API key](#shared-api-key) and no user token. Place it behind
+  an auth proxy if exposing externally, or restrict it to a private network. (The [FHIR REST API](../apis/fhir) gateway served by
   the core server does sit behind the platform auth.)
 - **Requires the `pool` extension.** Every request leases a session from the
   shared `trex_pool`, so `pool.trex` must be loaded.
