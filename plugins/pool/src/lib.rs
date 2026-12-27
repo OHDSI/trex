@@ -7,8 +7,8 @@
 //!
 //! The pool is a bounded set of cloned DuckDB Connections served through a
 //! crossbeam channel. A session leases a Connection on creation, runs queries
-//! directly against it, and returns it on destroy after a fixed cleanup
-//! sequence. There is no SQL routing, classification, or state replay.
+//! directly against it, and returns it on destroy after its session state has
+//! been reset (see `session_reset`). There is no SQL routing, classification, or state replay.
 //!
 //! Consumer extensions depend on the `trex-pool-client` rlib, which provides
 //! safe Rust wrappers around the C ABI.
@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::warn;
 
+use session_reset::{sql_may_create_temp, sql_may_dirty_session};
+
 mod hana_pushdown;
+mod session_reset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolBackend {
@@ -84,19 +87,38 @@ fn is_remote_id(id: u64) -> bool {
 struct SharedPool {
     sender: Sender<Connection>,
     receiver: Receiver<Connection>,
+    /// Connections whose reset failed. They are retried when the pool runs dry
+    /// rather than leased, since the cause may have passed (e.g. an attached
+    /// database that was unreachable while the catalog was read).
+    parked: Mutex<Vec<(Connection, Arc<Dirty>)>>,
+}
+
+/// What a session may have left on its connection.
+#[derive(Default)]
+struct Dirty {
+    /// Any session state; without it a ROLLBACK is all the cleanup needed.
+    state: AtomicBool,
+    /// Temporary tables, views, macros, sequences or types.
+    temp: AtomicBool,
+}
+
+impl Dirty {
+    fn note(&self, sql: &str) {
+        if sql_may_dirty_session(sql) {
+            self.state.store(true, Ordering::Relaxed);
+        }
+        if sql_may_create_temp(sql) {
+            self.temp.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
 
 struct SessionEntry {
-    /// Holds the Connection while the session is alive. `None` only between
-    /// `destroy_session` removing the entry from the map and the cleanup +
-    /// channel send returning the Connection to the pool.
+    /// `None` while a statement runs; its `Lease` then holds the Connection.
     conn: Option<Connection>,
-    /// Set when a query may have left non-replayable session state behind
-    /// (temp tables, prepared statements, SET, attached extensions, …).
-    /// Gates the expensive cleanup branch in `destroy_session`.
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<Dirty>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<u64, SessionEntry>>> = OnceLock::new();
@@ -133,7 +155,11 @@ pub fn init_from_connection(conn: &Connection, pool_size: usize) -> Result<(), S
             .send(c)
             .map_err(|e| format!("pool seed {i}: {e}"))?;
     }
-    POOL.set(Arc::new(SharedPool { sender, receiver }))
+    let reference = conn
+        .try_clone()
+        .map_err(|e| format!("pool reference clone: {e}"))?;
+    session_reset::init(reference)?;
+    POOL.set(Arc::new(SharedPool { sender, receiver, parked: Mutex::new(Vec::new()) }))
         .map_err(|_| "pool already initialised".to_string())?;
     Ok(())
 }
@@ -182,6 +208,9 @@ fn parse_lease_timeout(raw: Option<String>) -> std::time::Duration {
 pub fn create_local_session() -> Result<u64, String> {
     let pool = get_pool()?;
     let timeout = lease_timeout();
+    if pool.receiver.is_empty() {
+        retry_parked(pool);
+    }
     let conn = pool.receiver.recv_timeout(timeout).map_err(|e| match e {
         crossbeam_channel::RecvTimeoutError::Timeout => format!(
             "pool exhausted: no DuckDB connection available within {timeout:?}; \
@@ -199,7 +228,7 @@ pub fn create_local_session() -> Result<u64, String> {
             id,
             SessionEntry {
                 conn: Some(conn),
-                dirty: Arc::new(AtomicBool::new(false)),
+                dirty: Arc::default(),
             },
         );
     Ok(id)
@@ -221,10 +250,9 @@ pub fn session_execute_params_local(
     sql: &str,
     params: &[String],
 ) -> Result<(Arc<Schema>, Vec<RecordBatch>), String> {
-    let (conn, dirty) = take_conn(session_id)?;
-    if sql_may_dirty_session(sql) {
-        dirty.store(true, Ordering::Relaxed);
-    }
+    let lease = Lease::take(session_id)?;
+    let conn = lease.conn();
+    lease.dirty.note(sql);
     // With TREX_HANA_PUSHDOWN on (the default) or strict, a read over one attached HANA catalog
     // may run on HANA instead; otherwise this is run_query(&conn, sql, params).
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -234,7 +262,7 @@ pub fn session_execute_params_local(
         } else {
             hana_pushdown::rewriter()
         };
-        let session = hana_pushdown::DuckSession { conn: &conn, run: run_query };
+        let session = hana_pushdown::DuckSession { conn, run: run_query };
         hana_pushdown::execute(mode, rewriter, &hana_pushdown::STATS, &session, session_id, sql, params)
     }));
     // A failed statement can leave the leased DuckDB connection in an aborted
@@ -248,7 +276,7 @@ pub fn session_execute_params_local(
     if matches!(result, Ok(Err(_)) | Err(_)) {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    return_conn(session_id, conn);
+    drop(lease);
     match result {
         Ok(r) => r,
         Err(panic_err) => {
@@ -259,45 +287,47 @@ pub fn session_execute_params_local(
     }
 }
 
-/// Coarse substring check for SQL that may leave non-replayable session
-/// state behind. Exists because the catalog scan in `cleanup_connection`
-/// dominates per-request latency on the FHIR write hot path
-/// (BEGIN/INSERT/COMMIT, no temp tables, no PREPARE). False positives only
-/// re-run the existing cleanup; false negatives are acceptable.
-fn sql_may_dirty_session(sql: &str) -> bool {
-    let upper = sql.to_uppercase();
-    upper.contains("TEMP")
-        || upper.contains("PREPARE")
-        || upper.contains("DECLARE")
-        || upper.contains("ATTACH")
-        || upper.contains('#')
-        || upper.contains("PG_TEMP")
-        || upper.contains("SET ")
-        || upper.contains("USE ")
-        || upper.contains("INSTALL")
-        || upper.contains("LOAD")
+/// The Connection of a session while one of its statements runs. It is moved
+/// out of the SessionEntry so the SESSIONS lock is not held meanwhile, and
+/// goes back on drop: to the session, or to the pool if the session has been
+/// destroyed in the meantime.
+struct Lease {
+    session_id: u64,
+    conn: Option<Connection>,
+    dirty: Arc<Dirty>,
 }
 
-/// Briefly take the Connection out of the SessionEntry so the SESSIONS lock
-/// is not held across query execution. The Connection is `try_clone`-derived,
-/// so cloning it again here would cost a DuckDB call per query — instead we
-/// move the option in/out under the lock.
-fn take_conn(session_id: u64) -> Result<(Connection, Arc<AtomicBool>), String> {
-    let mut map = sessions().lock().expect("sessions lock poisoned");
-    let entry = map
-        .get_mut(&session_id)
-        .ok_or_else(|| format!("session {session_id} not found"))?;
-    let conn = entry
-        .conn
-        .take()
-        .ok_or_else(|| format!("session {session_id} busy"))?;
-    Ok((conn, Arc::clone(&entry.dirty)))
+impl Lease {
+    fn take(session_id: u64) -> Result<Self, String> {
+        let mut map = sessions().lock().expect("sessions lock poisoned");
+        let entry = map
+            .get_mut(&session_id)
+            .ok_or_else(|| format!("session {session_id} not found"))?;
+        let conn = entry
+            .conn
+            .take()
+            .ok_or_else(|| format!("session {session_id} busy"))?;
+        Ok(Self { session_id, conn: Some(conn), dirty: Arc::clone(&entry.dirty) })
+    }
+
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("held until drop")
+    }
 }
 
-fn return_conn(session_id: u64, conn: Connection) {
-    let mut map = sessions().lock().expect("sessions lock poisoned");
-    if let Some(entry) = map.get_mut(&session_id) {
-        entry.conn = Some(conn);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else { return };
+        {
+            let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&self.session_id) {
+                entry.conn = Some(conn);
+                return;
+            }
+        }
+        // The statement may have pooled HANA connections after the destroy.
+        hana_pushdown::release_session(self.session_id);
+        recycle(conn, Arc::clone(&self.dirty));
     }
 }
 
@@ -317,30 +347,53 @@ fn run_query(
     Ok((schema, batches))
 }
 
-/// Destroy a session: remove from the map, run the cleanup sequence on the
-/// leased Connection, then return it to the pool channel.
+/// Destroy a session: remove it from the map and give its Connection back to
+/// the pool. If a statement is still running, its `Lease` does that at the end.
 pub fn destroy_local_session(session_id: u64) {
-    let (conn, dirty) = {
+    let entry = {
         let mut map = sessions().lock().expect("sessions lock poisoned");
         match map.remove(&session_id) {
-            Some(entry) => (entry.conn, entry.dirty),
+            Some(entry) => entry,
             None => return,
         }
     };
     // Close the HANA connections the session's pushed reads left pooled.
     hana_pushdown::release_session(session_id);
-    let Some(conn) = conn else { return };
-
-    if dirty.load(Ordering::Relaxed) {
-        cleanup_connection(&conn);
-    } else if let Err(e) = conn.execute_batch("ROLLBACK") {
-        warn!(error = %e, "cleanup ROLLBACK failed");
+    if let Some(conn) = entry.conn {
+        recycle(conn, entry.dirty);
     }
+}
 
-    if let Ok(pool) = get_pool() {
-        if let Err(e) = pool.sender.send(conn) {
-            warn!(error = %e, session_id, "failed to return connection to pool");
+/// Clean a Connection and make it available again, or park it if that fails.
+fn recycle(conn: Connection, dirty: Arc<Dirty>) {
+    let Ok(pool) = get_pool() else { return };
+    let cleaned = panic::catch_unwind(AssertUnwindSafe(|| {
+        if dirty.state.load(Ordering::Relaxed) {
+            session_reset::reset(&conn, dirty.temp.load(Ordering::Relaxed))
+        } else {
+            // Fails when no transaction is open, which is the normal case.
+            let _ = conn.execute_batch("ROLLBACK");
+            Ok(())
         }
+    }))
+    .unwrap_or_else(|e| Err(extract_panic_message(e)));
+    match cleaned {
+        Ok(()) => {
+            if let Err(e) = pool.sender.send(conn) {
+                warn!(error = %e, "failed to return connection to pool");
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "session state could not be reset; connection set aside");
+            pool.parked.lock().unwrap_or_else(|e| e.into_inner()).push((conn, dirty));
+        }
+    }
+}
+
+fn retry_parked(pool: &SharedPool) {
+    let parked = std::mem::take(&mut *pool.parked.lock().unwrap_or_else(|e| e.into_inner()));
+    for (conn, dirty) in parked {
+        recycle(conn, dirty);
     }
 }
 
@@ -418,46 +471,6 @@ pub fn destroy_session(session_id: u64) {
         trex_db_client::destroy_remote_session(pool_id_to_remote_id(session_id));
     } else {
         destroy_local_session(session_id)
-    }
-}
-
-fn cleanup_connection(conn: &Connection) {
-    if let Err(e) = conn.execute_batch("ROLLBACK") {
-        warn!(error = %e, "cleanup ROLLBACK failed");
-    }
-    if let Err(e) = conn.execute_batch("RESET ALL") {
-        warn!(error = %e, "cleanup RESET ALL failed");
-    }
-    if let Err(e) = conn.execute_batch("DEALLOCATE ALL") {
-        warn!(error = %e, "cleanup DEALLOCATE ALL failed");
-    }
-    drop_temp_tables(conn);
-}
-
-fn drop_temp_tables(conn: &Connection) {
-    let names: Vec<String> = match conn.prepare(
-        "SELECT table_name FROM information_schema.tables \
-         WHERE table_schema='main' AND table_catalog='temp'",
-    ) {
-        Ok(mut stmt) => match stmt.query_map(duckdb::params![], |row| row.get::<_, String>(0)) {
-            Ok(rows) => rows.filter_map(Result::ok).collect(),
-            Err(e) => {
-                warn!(error = %e, "cleanup enumerate temp tables failed");
-                return;
-            }
-        },
-        Err(e) => {
-            warn!(error = %e, "cleanup prepare temp-table query failed");
-            return;
-        }
-    };
-
-    for name in names {
-        let escaped = name.replace('"', "\"\"");
-        let sql = format!("DROP TABLE IF EXISTS temp.main.\"{escaped}\"");
-        if let Err(e) = conn.execute_batch(&sql) {
-            warn!(error = %e, table = %name, "cleanup drop temp table failed");
-        }
     }
 }
 

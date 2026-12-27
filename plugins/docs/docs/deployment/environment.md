@@ -49,6 +49,7 @@ sessions.
 |----------|---------|-------------|
 | `TREX_POOL_SIZE` | `1024` | Shared DuckDB session pool size (pgwire + the function runtime's `sql()`). Must not exceed `TREX_PG_CONNECTION_LIMIT`. |
 | `TREX_POOL_LEASE_TIMEOUT_MS` | `30000` | Bounds the lease wait so an exhausted pool fails the request instead of blocking forever. Zero or a non-number falls back to the default. |
+| `TREX_PGWIRE_MAX_UNAUTHENTICATED` | `512` | Number of pgwire connections that may be open without having logged in yet. Further connections wait until one logs in or closes. |
 | `TREX_HANA_PUSHDOWN` | `on` | `off`, `on` or `strict`. Any other value turns pushdown off. See [SAP HANA → Query pushdown](../sql-reference/hana#query-pushdown). |
 
 ## Core Server
@@ -319,7 +320,7 @@ Other variables read by the `db` extension:
 | `SWARM_LOG_LEVEL` | `INFO` | `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE`. |
 | `SWARM_CATALOG_INTERVAL` | `30` | Seconds between catalog refreshes on data nodes. |
 | `SWARM_BROADCAST_THRESHOLD` | `100000` | Row-count threshold below which the shuffle optimizer broadcasts a join side instead of shuffling it. |
-| `TREX_FLIGHT_SESSION_TTL_SECS` | `900` | Idle lifetime of a remote Flight session before the sweeper drops it. |
+| `TREX_FLIGHT_SESSION_TTL_SECS` | `900` | Idle lifetime of a remote Flight session. A running query is not idle, and server-only nodes keep the sessions of connected clients alive (set the same value on all nodes). A request on an expired session is an error. |
 
 ## Flows (Prefect)
 
