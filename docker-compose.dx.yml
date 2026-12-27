@@ -141,6 +141,8 @@ services:
         required: false
       - path: ./secrets/derived.env
         required: false
+      # DEVX_ENCRYPTION_KEY: a value in ./.env wins over the derived one. Keep last.
+      - path: ./docker/devx-encryption-key.env
     volumes:
       - dx-claude-config:/home/node/.claude
       - dx-gh-config:/home/node/.config/gh
@@ -189,11 +191,6 @@ services:
       # — put GITHUB_CLIENT_ID=<id> in ./.env (compose auto-loads it). Unset
       # falls back to the bundled default in github_routes.ts.
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
-      # AES-256 key (64 hex chars) used to encrypt stored integration tokens
-      # (devx → Connect GitHub). Supplied via ./.env. Without it, token
-      # encrypt/decrypt is disabled and GitHub connect / private-repo clone fail
-      # (public clone still works — the token lookup is best-effort).
-      DEVX_ENCRYPTION_KEY: ${DEVX_ENCRYPTION_KEY:-}
       # Anthropic key for the devx agent (eve mount): agent workers receive it
       # via core's PASSTHROUGH_ENV (core/server/plugin/agents.ts) and the
       # default model resolution (anthropic/claude-sonnet-4) falls back to it

@@ -33,7 +33,7 @@ export async function handleClaudeCodeModelsRoutes(
     // here too, so the model list reflects the live subscription even before any
     // chat has run — otherwise the fetch below is refused and we fall back to seed.
     await ensureClaudeCodeServer();
-    const resp = await fetch(`http://localhost:${CLAUDE_PORT}/models`, {
+    const resp = await fetch(`http://127.0.0.1:${CLAUDE_PORT}/models`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ oauthToken }),

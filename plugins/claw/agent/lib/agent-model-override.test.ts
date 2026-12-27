@@ -112,3 +112,14 @@ Deno.test("fetchClawModelOverride: a genuinely unsupported provider still throws
     "unsupported provider",
   );
 });
+
+// The runtime refuses a base URL without a key of its own, so a missing key has
+// to reach it as missing rather than be filled in here.
+Deno.test("fetchClawModelOverride: a config with a base URL and no key is passed on without a key", async () => {
+  const fakeFetch = async () => new Response(
+    JSON.stringify({ configured: true, provider: "openai-compatible", model: "m", apiKey: null, baseUrl: "https://models.example/v1" }),
+    { status: 200 },
+  );
+  const result = await fetchClawModelOverride(env({ CLAW_API_KEY: "operator-key" }), "user-1", fakeFetch, async () => "token");
+  assertEquals(result, { provider: "openai", modelId: "m", apiKey: undefined, baseURL: "https://models.example/v1" });
+});

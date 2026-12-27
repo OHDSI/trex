@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
-import { bedrockSupportsPromptCaching, cacheProviderOptions, isAnthropicModel, isBedrockModel, isOpenAIModel, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModel, vertexSettings, withMessageCachePoints, withSystemCachePoint, withToolCachePoint } from "./model.ts";
+import { bedrockSupportsPromptCaching, cacheProviderOptions, isAnthropicModel, isBedrockModel, isOpenAIModel, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModel, resolveModelSpec, vertexSettings, withMessageCachePoints, withSystemCachePoint, withToolCachePoint } from "./model.ts";
 
 Deno.test("parseModelString splits on first slash only", () => {
   assertEquals(parseModelString("anthropic/claude-sonnet-5"), {
@@ -463,6 +463,83 @@ Deno.test("bedrock/ signs with AWS access keys when there is no Bedrock API key"
   assertEquals(req.url, "https://bedrock-runtime.us-west-2.amazonaws.com/model/minimax.minimax-m2.5/converse");
   assert(req.headers.get("authorization")?.startsWith("AWS4-HMAC-SHA256 Credential=AKIATEST/"));
   assertEquals(req.headers.get("x-amz-security-token"), "session");
+});
+
+// Every env credential a deployment can carry, each recognisable in a request.
+const OPERATOR_ENV = envOf({
+  ANTHROPIC_API_KEY: "operator-key",
+  OPENAI_API_KEY: "operator-key",
+  GOOGLE_GENERATIVE_AI_API_KEY: "operator-key",
+  AWS_BEARER_TOKEN_BEDROCK: "operator-key",
+  AZURE_API_KEY: "operator-key",
+  ANTHROPIC_FOUNDRY_API_KEY: "operator-key",
+  GOOGLE_VERTEX_API_KEY: "operator-key",
+  GOOGLE_VERTEX_PROJECT: "p",
+  GOOGLE_VERTEX_LOCATION: "us-central1",
+});
+
+for (
+  const provider of [
+    "anthropic", "openai", "google", "azure", "azure-anthropic", "bedrock-openai", "vertex", "vertex-anthropic", "vertex-maas",
+  ] as const
+) {
+  for (const apiKey of [undefined, ""]) {
+    Deno.test(`a spec with a base URL needs its own key: ${provider} (${apiKey === "" ? "empty" : "no"} key)`, () => {
+      assertThrows(
+        () => resolveModelSpec({ provider, modelId: "m", apiKey, baseURL: "https://models.example/v1" }, OPERATOR_ENV),
+        Error,
+        "no API key of its own",
+      );
+    });
+  }
+}
+
+for (const provider of ["anthropic", "openai", "google", "azure", "azure-anthropic", "bedrock-openai", "vertex"] as const) {
+  Deno.test(`a spec's own key goes to its base URL: ${provider}`, async () => {
+    const m = resolveModelSpec({ provider, modelId: "m", apiKey: "own-key", baseURL: "https://models.example/v1" }, OPERATOR_ENV);
+    const [req] = await captureRequests(m);
+    assertEquals(new URL(req.url).host, "models.example");
+    assert([...req.headers.values()].some((v) => v.includes("own-key")));
+    assert(![...req.headers.values()].some((v) => v.includes("operator-key")));
+  });
+}
+
+Deno.test("a keyless local OpenAI-compatible server works and is sent no env key", async () => {
+  for (
+    const base of [
+      "http://localhost:11434/v1", "http://127.0.0.1:11434/v1", "http://[::1]:11434/v1", "http://ollama:11434/v1",
+      "http://host.docker.internal:11434/v1", "http://192.168.1.20:11434/v1", "http://10.0.0.4/v1", "http://172.20.0.3/v1",
+    ]
+  ) {
+    const m = resolveModelSpec({ provider: "openai", modelId: "llama3", baseURL: base }, OPERATOR_ENV);
+    const [req] = await captureRequests(m);
+    assert(req.url.startsWith(base), req.url);
+    assert(!JSON.stringify([...req.headers]).includes("operator-key"));
+  }
+});
+
+Deno.test("a public host is not taken for a local server", () => {
+  for (const base of ["https://172.32.0.1/v1", "https://10.example.com/v1", "https://localhost.example.com/v1", "not a url"]) {
+    assertThrows(
+      () => resolveModelSpec({ provider: "openai", modelId: "m", baseURL: base }, OPERATOR_ENV),
+      Error,
+      "no API key of its own",
+    );
+  }
+});
+
+Deno.test("a base URL from the environment is still paired with the environment's key", async () => {
+  const env = envOf({ OPENAI_API_KEY: "operator-key", OPENAI_BASE_URL: "https://gateway.example/v1" });
+  for (const m of [resolveModel("openai/gpt", env), resolveModelSpec({ provider: "openai", modelId: "gpt" }, env)]) {
+    const [req] = await captureRequests(m);
+    assert(req.url.startsWith("https://gateway.example/v1"));
+    assertEquals(req.headers.get("authorization"), "Bearer operator-key");
+  }
+});
+
+Deno.test("bedrock takes no base URL, so a keyless spec keeps using the env token", () => {
+  const m = resolveModelSpec({ provider: "bedrock", modelId: "zai.glm-5", baseURL: "eu-west-1" }, OPERATOR_ENV);
+  assertEquals(m.provider, "amazon-bedrock");
 });
 
 Deno.test("vertex/ with an express-mode API key", async () => {
