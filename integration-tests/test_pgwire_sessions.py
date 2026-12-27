@@ -356,3 +356,18 @@ def test_an_expired_remote_session_ends_the_connection(server_only_node):
         _run(conn, "SELECT 1")
     conn.close()
     assert _once(server_only_node, "SELECT getvariable('kept')") == [(None,)]
+
+
+def test_cache_survives_pgwire_password_change(pool_node):
+    """A reconnect sees the shared cache and a clean session under the new password."""
+    node = pool_node()
+    _once(node, "ATTACH ':memory:' AS d2e_cache")
+    _once(node, "CREATE TABLE d2e_cache.main.person AS SELECT 10 AS person_id")
+    _once(node, "CREATE TEMP TABLE private_result AS SELECT 11 AS person_id")
+    node.execute(f"SELECT trex_pgwire_stop('127.0.0.1', {node.pgwire_port})")
+    node.execute(f"SELECT trex_pgwire_start('127.0.0.1', {node.pgwire_port}, 'rotated', '')")
+    assert _once(node, "SELECT person_id FROM d2e_cache.main.person", password="rotated") == [(10,)]
+    with pytest.raises(psycopg2.OperationalError):
+        _connect(node, password="test")
+    assert _once(node, "SELECT count(*) FROM duckdb_tables() WHERE table_name='private_result'",
+                 password="rotated") == [(0,)]
