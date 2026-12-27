@@ -30,7 +30,7 @@ export function registerClusterTools(server: McpServer) {
 
   server.tool(
     "cluster-list-services",
-    "List all services running across the trexsql cluster. Shows each service's node, name, host, port, status, uptime, and configuration. Services include Flight SQL servers, pgwire endpoints, ETL workers, and other extension-provided services.",
+    "List all services running across the trexsql cluster. Shows each service's node, name, host, port, status, uptime, and the published part of its configuration (credentials are not included). Services include Flight SQL servers, pgwire endpoints, ETL workers, and other extension-provided services.",
     {},
     async () => {
       try {
@@ -118,7 +118,7 @@ export function registerClusterTools(server: McpServer) {
 
   server.tool(
     "cluster-restart-service",
-    "Restart a service on the trexsql cluster: stops it (ignoring errors if it wasn't running) then starts it with the given config. Use this to apply a new configuration to a running service.",
+    "Restart a service on the trexsql cluster: stops it (ignoring errors if it wasn't running) then starts it with the given config. Use this to apply a new configuration to a running service. To keep the current configuration, pass the config from cluster-list-services unchanged; a changed config must be complete, including credentials.",
     {
       extension: z.string().describe("Extension name that provides the service (e.g. 'pgwire', 'flight')"),
       config: z.string().describe("JSON configuration string for the service"),
