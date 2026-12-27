@@ -5,14 +5,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
-use arrow::compute::concat_batches;
-use arrow::datatypes::SchemaRef;
+use arrow::compute::{cast, concat_batches};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use uuid::Uuid;
 
 use crate::aggregation::{self, DecomposedQuery};
 use crate::catalog;
 use crate::flight_client;
 use crate::logging::{LogLevel, SwarmLogger};
+use crate::partition;
+use crate::shard_layout::{self, Layout, Partitioning, Shards};
+use sqlparser::ast::{Query, Statement};
 
 pub struct QueryResult {
     pub schema: SchemaRef,
@@ -35,9 +38,19 @@ pub fn execute_distributed_query(
         &format!("Received query: {sql}"),
     );
 
-    let table_name = match extract_table_name(sql) {
-        Ok(name) => name,
-        Err(e) if e.contains("No table found") => {
+    let extracted = extract_table_name(sql);
+    let query = match &extracted {
+        Err(e) if !e.contains("No table found") => return Err(e.clone()),
+        _ => parse_query(sql)?,
+    };
+    let tables = shard_layout::base_tables(&query);
+    let table_name = match tables.first() {
+        // Prefer the FROM clause over subqueries that come before it.
+        Some(first) => match extracted {
+            Ok(name) if tables.contains(&name) => name,
+            _ => first.clone(),
+        },
+        None => {
             SwarmLogger::log_with_context(
                 LogLevel::Debug,
                 "coordinator",
@@ -46,7 +59,6 @@ pub fn execute_distributed_query(
             );
             return execute_local_query(sql);
         }
-        Err(e) => return Err(e),
     };
 
     SwarmLogger::log_with_context(
@@ -64,17 +76,14 @@ pub fn execute_distributed_query(
         ));
     }
 
-    let target_nodes: Vec<String> = catalog_entries
-        .iter()
-        .filter_map(|e| e.flight_endpoint.clone())
-        .collect();
-
-    if target_nodes.is_empty() {
-        return Err(format!(
-            "No Flight endpoints available for table '{table_name}' (found {} node(s) but none have Flight running)",
-            catalog_entries.len(),
-        ));
-    }
+    let target_nodes: Vec<String> = match catalog::shard_endpoints(&table_name, &catalog_entries) {
+        Ok(endpoints) => endpoints.into_iter().map(|(endpoint, _)| endpoint).collect(),
+        Err(e) if partial_results && catalog_entries.iter().any(|e| e.flight_endpoint.is_some()) => {
+            SwarmLogger::warn("coordinator", &format!("Partial results mode: {e}"));
+            catalog_entries.iter().filter_map(|e| e.flight_endpoint.clone()).collect()
+        }
+        Err(e) => return Err(e),
+    };
 
     let node_list = target_nodes.join(", ");
     SwarmLogger::log_with_context(
@@ -89,7 +98,14 @@ pub fn execute_distributed_query(
         ),
     );
 
-    let decomposed = aggregation::decompose_query(sql)?;
+    let layout = load_layout(&tables, partial_results)?;
+    shard_layout::check_coverage(&table_name, &layout)?;
+    let decomposed = if catalog_entries.len() == 1 {
+        aggregation::single_shard(&query)
+    } else {
+        let groups_are_local = shard_layout::check_shard_local(&query, &table_name, &layout)?;
+        aggregation::decompose(&query, groups_are_local)?
+    };
 
     SwarmLogger::log_with_context(
         LogLevel::Debug,
@@ -118,11 +134,11 @@ pub fn execute_distributed_query(
 
             handles.push(tokio::spawn(async move {
                 let node_start = Instant::now();
-                let result = flight_client::query_node(&ep, &node_sql).await;
+                let result = flight_client::query_node_with_schema(&ep, &node_sql).await;
                 let elapsed_ms = node_start.elapsed().as_millis();
 
                 match &result {
-                    Ok(batches) => {
+                    Ok((_, batches)) => {
                         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                         SwarmLogger::log_with_context(
                             LogLevel::Debug,
@@ -156,7 +172,11 @@ pub fn execute_distributed_query(
         for handle in handles {
             match handle.await {
                 Ok((endpoint, result)) => match result {
-                    Ok(batches) => {
+                    Ok((schema, mut batches)) => {
+                        // Keep the columns of a shard without rows.
+                        if batches.is_empty() && !schema.fields().is_empty() {
+                            batches.push(RecordBatch::new_empty(schema));
+                        }
                         all_node_batches.push(batches);
                     }
                     Err(e) => {
@@ -246,6 +266,45 @@ pub fn execute_distributed_query(
     Ok(result)
 }
 
+fn parse_query(sql: &str) -> Result<Query, String> {
+    let statements = aggregation::parse_statements(sql)
+        .map_err(|e| format!("SQL parse error: {e}"))?;
+    match <[Statement; 1]>::try_from(statements) {
+        Ok([Statement::Query(query)]) => Ok(*query),
+        _ => Err("Expected exactly one SELECT query for distributed execution".to_string()),
+    }
+}
+
+/// Where the shards of each table are, for tables known to the catalog.
+fn load_layout(tables: &[String], partial_results: bool) -> Result<Layout, String> {
+    let mut layout = Layout::new();
+    for table in tables {
+        let entries = catalog::resolve_table(table)?;
+        if entries.is_empty() {
+            continue;
+        }
+        let metadata = partition::get_partition_metadata(table)?;
+        if let Some(metadata) = &metadata {
+            let present = catalog::check_partitions_present(table, metadata, &entries);
+            if !partial_results {
+                present?;
+            }
+        }
+        let shards = Shards {
+            nodes: entries.iter().map(|e| e.node_name.clone()).collect(),
+            partitioning: metadata.map(|m| Partitioning {
+                column: m.column().to_string(),
+                scheme: m.scheme(),
+            }),
+            uniform: entries.iter().all(|e| {
+                e.approx_rows == entries[0].approx_rows && e.schema_hash == entries[0].schema_hash
+            }),
+        };
+        layout.insert(table.clone(), shards);
+    }
+    Ok(layout)
+}
+
 /// Execute locally for queries without a FROM clause.
 fn execute_local_query(sql: &str) -> Result<QueryResult, String> {
     let (_schema, batches) = crate::pool::read_arrow(sql)?;
@@ -265,9 +324,8 @@ pub fn extract_table_name(sql: &str) -> Result<String, String> {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
 
-    let dialect = GenericDialect {};
     let statements =
-        Parser::parse_sql(&dialect, sql).map_err(|e| format!("SQL parse error: {e}"))?;
+        aggregation::parse_statements(sql).map_err(|e| format!("SQL parse error: {e}"))?;
 
     if statements.is_empty() {
         return Err("Empty SQL statement".to_string());
@@ -333,8 +391,8 @@ fn extract_table_from_factor(factor: &sqlparser::ast::TableFactor) -> Option<Str
     }
 }
 
-/// Merge per-node batches: concatenate for non-aggregates, or load into
-/// DuckDB and run merge SQL for aggregates.
+/// Merge per-node batches: concatenate them, or run the merge SQL over them
+/// if there is any.
 pub fn merge_batches(
     node_batches: Vec<Vec<RecordBatch>>,
     decomposed: &DecomposedQuery,
@@ -354,20 +412,74 @@ pub fn merge_batches(
 
     let schema = all_batches[0].schema();
 
-    if !decomposed.has_aggregations {
+    if decomposed.merge_sql == aggregation::MERGE_ALL {
         return Ok(QueryResult {
             schema,
             batches: all_batches,
         });
     }
 
-    merge_with_duckdb(&schema, all_batches, &decomposed.merge_sql)
+    let (schema, all_batches) = mergeable_batches(&schema, all_batches)?;
+    crate::local_connections::with_connection(|conn| {
+        merge_with_duckdb(conn, &schema, all_batches, &decomposed.merge_sql)
+    })
+}
+
+/// Give all batches one schema with unique names and types the engine can scan.
+fn mergeable_batches(
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let data_type = match field.data_type() {
+            DataType::Dictionary(_, value) => value.as_ref().clone(),
+            DataType::Null => DataType::Utf8,
+            other => other.clone(),
+        };
+        let mut name = field.name().clone();
+        while fields.iter().any(|f| f.name().eq_ignore_ascii_case(&name)) {
+            name.push_str("_1");
+        }
+        let metadata = field.metadata().clone();
+        fields.push(Field::new(name, data_type, true).with_metadata(metadata));
+    }
+    let target: SchemaRef = Arc::new(Schema::new(fields));
+
+    let mut converted = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_columns() != target.fields().len() {
+            return Err("Shards returned different numbers of columns".to_string());
+        }
+        let mut columns = Vec::with_capacity(batch.num_columns());
+        for (column, field) in batch.columns().iter().zip(target.fields()) {
+            let from = column.data_type();
+            let convertible = matches!(from, DataType::Dictionary(_, _) | DataType::Null);
+            if from != field.data_type() && !convertible {
+                return Err(format!(
+                    "Column '{}' has different types on different shards: {} and {from}",
+                    field.name(),
+                    field.data_type(),
+                ));
+            }
+            columns.push(
+                cast(column, field.data_type())
+                    .map_err(|e| format!("Failed to convert column '{}': {e}", field.name()))?,
+            );
+        }
+        converted.push(
+            RecordBatch::try_new(target.clone(), columns)
+                .map_err(|e| format!("Failed to align shard results: {e}"))?,
+        );
+    }
+    Ok((target, converted))
 }
 
 /// Load batches into DuckDB via trex_db_arrow(?) and run merge SQL.
 /// Replaces `_merged` with an inline arrow subquery (DuckDB doesn't allow
 /// prepared params in DDL).
 fn merge_with_duckdb(
+    conn: &duckdb::Connection,
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
     merge_sql: &str,
@@ -382,31 +494,22 @@ fn merge_with_duckdb(
         "FROM (SELECT * FROM trex_db_arrow(?)) AS _merged",
     );
 
-    crate::local_connections::with_connection(|conn| {
-        // Re-registered on every call over pooled connections; "already exists" is expected.
-        let _ = conn.register_table_function::<ArrowVTab>("trex_db_arrow");
+    // Re-registered on every call over pooled connections; "already exists" is expected.
+    let _ = conn.register_table_function::<ArrowVTab>("trex_db_arrow");
 
-        let batch = ArrowBatchRegistration::new(merged_batch);
+    let batch = ArrowBatchRegistration::new(merged_batch);
 
-        let mut stmt = conn
-            .prepare(&rewritten_sql)
-            .map_err(|e| format!("Failed to prepare merge SQL: {e}"))?;
+    let mut stmt = conn
+        .prepare(&rewritten_sql)
+        .map_err(|e| format!("Failed to prepare merge SQL: {e}"))?;
 
-        let result_batches: Vec<RecordBatch> = stmt
-            .query_arrow([&batch])
-            .map_err(|e| format!("Failed to execute merge SQL: {e}"))?
-            .collect();
+    let result = stmt
+        .query_arrow([&batch])
+        .map_err(|e| format!("Failed to execute merge SQL: {e}"))?;
 
-        let result_schema = if let Some(first) = result_batches.first() {
-            first.schema()
-        } else {
-            Arc::new(arrow::datatypes::Schema::empty())
-        };
-
-        Ok(QueryResult {
-            schema: result_schema,
-            batches: result_batches,
-        })
+    Ok(QueryResult {
+        schema: result.get_schema(),
+        batches: result.collect(),
     })
 }
 
@@ -920,7 +1023,7 @@ mod tests {
         .unwrap();
         let decomposed = DecomposedQuery {
             node_sql: "x".to_string(),
-            merge_sql: "y".to_string(),
+            merge_sql: "SELECT * FROM _merged".to_string(),
             has_aggregations: false,
         };
         // First node empty, second has a batch.
@@ -991,5 +1094,52 @@ mod tests {
         // SELECT without FROM goes through local query path which needs pool.
         let result = execute_distributed_query("SELECT 'hello'", false);
         assert!(matches!(result, Err(_)));
+    }
+
+    #[test]
+    fn queries_that_need_all_rows_in_one_place_are_an_error() {
+        for sql in [
+            "SELECT median(x) FROM t",
+            "SELECT string_agg(g, ',') FROM t",
+            "SELECT row_number() OVER (ORDER BY id) FROM t",
+            "SELECT g, count(*) FROM t GROUP BY ROLLUP (g)",
+            "SELECT id FROM t EXCEPT SELECT x FROM t",
+        ] {
+            let err = aggregation::decompose_query(sql).unwrap_err();
+            assert!(err.contains("cannot be combined across shards"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn mergeable_batches_make_names_unique_and_unpack_dictionaries() {
+        use arrow::array::{Array, DictionaryArray, Int32Array, StringArray};
+        use arrow::datatypes::Int32Type;
+
+        let dictionary: DictionaryArray<Int32Type> = vec![Some("a"), None].into_iter().collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", dictionary.data_type().clone(), true),
+            Field::new("ID", DataType::Int32, true),
+        ]));
+        let ids = Arc::new(Int32Array::from(vec![1, 2]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(dictionary), ids]).unwrap();
+
+        let (merged, batches) = mergeable_batches(&schema, vec![batch]).unwrap();
+        let names: Vec<&str> = merged.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["id", "ID_1"]);
+        let column = batches[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(column.iter().collect::<Vec<_>>(), [Some("a"), None]);
+    }
+
+    #[test]
+    fn shards_with_different_column_types_are_an_error() {
+        use arrow::array::{Int32Array, StringArray};
+
+        let batch = |array: arrow::array::ArrayRef| {
+            RecordBatch::try_from_iter([("x", array)]).unwrap()
+        };
+        let ints = batch(Arc::new(Int32Array::from(vec![1])));
+        let texts = batch(Arc::new(StringArray::from(vec!["a"])));
+        let err = mergeable_batches(&ints.schema(), vec![ints, texts]).unwrap_err();
+        assert!(err.contains("Column 'x' has different types"), "{err}");
     }
 }

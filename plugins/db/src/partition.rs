@@ -47,6 +47,38 @@ pub struct PartitionMetadata {
     pub strategy: PartitionStrategy,
     pub assignments: Vec<PartitionAssignment>,
     pub create_sql: String,
+    /// Increases with each repartitioning, which any node may perform; the
+    /// highest version in the cluster is the current one.
+    #[serde(default)]
+    pub version: u64,
+}
+
+impl PartitionMetadata {
+    pub fn column(&self) -> &str {
+        match &self.strategy {
+            PartitionStrategy::Hash { column, .. } | PartitionStrategy::Range { column, .. } => {
+                column
+            }
+        }
+    }
+
+    /// Text that is equal for tables which keep equal partition values on the
+    /// same node. The column type matters because it determines the hash.
+    pub fn scheme(&self) -> String {
+        let split = match &self.strategy {
+            PartitionStrategy::Hash { num_partitions, .. } => format!("hash {num_partitions}"),
+            PartitionStrategy::Range { ranges, .. } => format!("range {ranges:?}"),
+        };
+        let column = format!("\"{}\" ", self.column().replace('"', "\"\""));
+        let column_type = self
+            .create_sql
+            .split_once(&column)
+            .map(|(_, rest)| rest.split(", \"").next().unwrap_or(rest).trim_end_matches(')'))
+            .unwrap_or_default();
+        let nodes: Vec<(usize, &str)> =
+            self.assignments.iter().map(|a| (a.partition_id, a.node_name.as_str())).collect();
+        format!("{split} {column_type} {nodes:?}")
+    }
 }
 
 /// User-facing JSON config parsed from the second argument.
@@ -75,16 +107,19 @@ pub fn publish_partition_metadata(
 pub fn get_partition_metadata(table_name: &str) -> Result<Option<PartitionMetadata>, String> {
     let nodes = GossipRegistry::instance().get_node_key_values()?;
     let key = format!("partition:{}", table_name);
+    let mut current: Option<PartitionMetadata> = None;
     for node in &nodes {
         for (k, v) in &node.key_values {
             if k == &key {
                 let meta: PartitionMetadata = serde_json::from_str(v)
                     .map_err(|e| format!("Failed to parse partition metadata: {e}"))?;
-                return Ok(Some(meta));
+                if current.as_ref().map_or(true, |c| meta.version > c.version) {
+                    current = Some(meta);
+                }
             }
         }
     }
-    Ok(None)
+    Ok(current)
 }
 
 pub fn remove_partition_metadata(table_name: &str) -> Result<(), String> {
@@ -95,17 +130,20 @@ pub fn remove_partition_metadata(table_name: &str) -> Result<(), String> {
 /// Return all partition metadata entries visible in gossip.
 pub fn get_all_partition_metadata() -> Result<Vec<(String, PartitionMetadata)>, String> {
     let nodes = GossipRegistry::instance().get_node_key_values()?;
-    let mut result = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut result: Vec<(String, PartitionMetadata)> = Vec::new();
 
     for node in &nodes {
         for (k, v) in &node.key_values {
-            if let Some(table_name) = k.strip_prefix("partition:") {
-                if seen.insert(table_name.to_string()) {
-                    if let Ok(meta) = serde_json::from_str::<PartitionMetadata>(v) {
-                        result.push((table_name.to_string(), meta));
-                    }
-                }
+            let Some(table_name) = k.strip_prefix("partition:") else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<PartitionMetadata>(v) else {
+                continue;
+            };
+            match result.iter_mut().find(|(name, _)| name == table_name) {
+                Some((_, current)) if meta.version > current.version => *current = meta,
+                Some(_) => {}
+                None => result.push((table_name.to_string(), meta)),
             }
         }
     }
@@ -360,11 +398,23 @@ fn read_local_table(table_name: &str) -> Result<(SchemaRef, Vec<RecordBatch>), S
 }
 
 fn drop_local_table(table_name: &str) -> Result<(), String> {
-    let sql = format!(
-        "DROP TABLE IF EXISTS \"{}\"",
-        table_name.replace('"', "\"\"")
-    );
-    crate::pool::write(&sql)
+    crate::pool::execute(&drop_table_sql(table_name)).map(|_| ())
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", catalog::escape_identifier(name))
+}
+
+fn drop_table_sql(table_name: &str) -> String {
+    format!("DROP TABLE IF EXISTS {}", quote(table_name))
+}
+
+fn table_exists_sql(table_name: &str) -> String {
+    format!(
+        "SELECT 1 FROM duckdb_tables() WHERE lower(table_name) = lower('{}') \
+         AND schema_name = current_schema() AND database_name = current_database()",
+        table_name.replace('\'', "''")
+    )
 }
 
 fn with_runtime<F, T>(f: F) -> Result<T, String>
@@ -378,12 +428,168 @@ where
     f(&rt)
 }
 
+/// Parse the config and check everything that does not depend on the table.
+fn parse_config(config_json: &str) -> Result<(PartitionConfig, PartitionStrategy), String> {
+    let config: PartitionConfig = serde_json::from_str(config_json)
+        .map_err(|e| format!("Invalid partition config JSON: {e}"))?;
+    let column = config.column.clone();
+    let strategy = match config.strategy.as_str() {
+        "hash" => {
+            let num_partitions = config
+                .partitions
+                .ok_or("Hash strategy requires 'partitions' field")?;
+            if num_partitions == 0 {
+                return Err("Number of partitions must be > 0".to_string());
+            }
+            PartitionStrategy::Hash { column, num_partitions }
+        }
+        "range" => {
+            let ranges = config
+                .ranges
+                .clone()
+                .ok_or("Range strategy requires 'ranges' field")?;
+            if ranges.is_empty() {
+                return Err("At least one range is required".to_string());
+            }
+            PartitionStrategy::Range { column, ranges }
+        }
+        other => return Err(format!("Unknown partition strategy: '{}'", other)),
+    };
+    Ok((config, strategy))
+}
+
+fn plan_assignments(
+    config: &PartitionConfig,
+    strategy: &PartitionStrategy,
+) -> Result<Vec<PartitionAssignment>, String> {
+    let available_nodes = discover_target_nodes()?;
+    if available_nodes.is_empty() {
+        return Err("No active data nodes with Flight endpoints found in cluster".to_string());
+    }
+    let num_partitions = match strategy {
+        PartitionStrategy::Hash { num_partitions, .. } => *num_partitions,
+        PartitionStrategy::Range { ranges, .. } => ranges.len(),
+    };
+    assign_partitions(num_partitions, &available_nodes, config.nodes.as_deref())
+}
+
+/// Split the rows of a table into its partitions.
+fn split_rows(
+    table_name: &str,
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    strategy: &PartitionStrategy,
+) -> Result<Vec<Vec<RecordBatch>>, String> {
+    if schema.fields().is_empty() {
+        return Err(format!("Table '{}' has no columns", table_name));
+    }
+    let missing = |column: &str| format!("Column '{}' not found in table '{}'", column, table_name);
+    match strategy {
+        PartitionStrategy::Hash { column, num_partitions } => {
+            schema.index_of(column).map_err(|_| missing(column))?;
+            let key_indices = shuffle_partition::resolve_key_indices(schema, &[column.clone()])
+                .map_err(|e| format!("Failed to resolve partition column: {e}"))?;
+
+            let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); *num_partitions];
+            for batch in batches {
+                let parts = shuffle_partition::partition_batch(batch, &key_indices, *num_partitions)
+                    .map_err(|e| format!("Hash partitioning failed: {e}"))?;
+                for (i, part) in parts.into_iter().enumerate() {
+                    if part.num_rows() > 0 {
+                        partitions[i].push(part);
+                    }
+                }
+            }
+            Ok(partitions)
+        }
+        PartitionStrategy::Range { column, ranges } => {
+            schema.index_of(column).map_err(|_| missing(column))?;
+            range_partition_batches(batches, column, ranges)
+        }
+    }
+}
+
+/// Distribute the rows, publish the metadata and describe the outcome.
+fn store_partitions(
+    verb: &str,
+    table_name: &str,
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    strategy: PartitionStrategy,
+    assignments: Vec<PartitionAssignment>,
+    holders: &[(String, String)],
+) -> Result<String, String> {
+    let partitions = split_rows(table_name, schema, batches, &strategy)?;
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let num_partitions = partitions.len();
+
+    let mut warnings = with_runtime(|rt| {
+        rt.block_on(replace_shards(table_name, schema, &assignments, partitions, holders))
+    })?;
+
+    let version = get_partition_metadata(table_name)
+        .ok()
+        .flatten()
+        .map_or(1, |m| m.version + 1);
+    let metadata = PartitionMetadata {
+        strategy,
+        assignments: assignments.clone(),
+        create_sql: generate_create_table_sql(table_name, schema),
+        version,
+    };
+    publish_partition_metadata(table_name, &metadata)?;
+
+    // A coordinator without Flight is not among the holders.
+    if holders.is_empty() && get_local_flight_endpoint().is_none() {
+        if let Err(e) = drop_local_table(table_name) {
+            warnings.push(format!("Failed to drop the local source table: {e}"));
+        }
+    }
+
+    let _ = catalog::advertise_local_tables();
+    wait_for_catalog(table_name, &assignments);
+
+    let mut lines: Vec<String> = assignments
+        .iter()
+        .map(|a| format!("  partition {} -> {}", a.partition_id, a.node_name))
+        .collect();
+    lines.extend(warnings.iter().map(|w| format!("  Warning: {w}")));
+
+    Ok(format!(
+        "{} table '{}' ({} rows) into {} partition(s):\n{}",
+        verb,
+        table_name,
+        total_rows,
+        num_partitions,
+        lines.join("\n")
+    ))
+}
+
+/// Wait until the catalog lists the table on exactly the assigned nodes, so that
+/// it can be queried right away. Gossip needs a moment; give up after 5 s.
+fn wait_for_catalog(table_name: &str, assignments: &[PartitionAssignment]) {
+    let is_assigned = |node: &str| assignments.iter().any(|a| a.node_name == node);
+    for _ in 0..50 {
+        let entries = catalog::resolve_table(table_name).unwrap_or_default();
+        let is_listed = |node: &str| entries.iter().any(|e| e.node_name == node);
+        if entries.iter().all(|e| is_assigned(&e.node_name))
+            && assignments.iter().all(|a| is_listed(&a.node_name))
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    SwarmLogger::warn(
+        "partition",
+        &format!("Catalog does not list all partitions of '{table_name}' yet"),
+    );
+}
+
 pub fn swarm_partition_table_impl(
     table_name: &str,
     config_json: &str,
 ) -> Result<String, String> {
-    let config: PartitionConfig = serde_json::from_str(config_json)
-        .map_err(|e| format!("Invalid partition config JSON: {e}"))?;
+    let (config, strategy) = parse_config(config_json)?;
 
     SwarmLogger::info(
         "partition",
@@ -394,125 +600,21 @@ pub fn swarm_partition_table_impl(
     );
 
     let (schema, batches) = read_local_table(table_name)?;
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-
-    if schema.fields().is_empty() {
-        return Err(format!("Table '{}' has no columns", table_name));
-    }
-
-    schema
-        .index_of(&config.column)
-        .map_err(|_| format!("Column '{}' not found in table '{}'", config.column, table_name))?;
-
-    let available_nodes = discover_target_nodes()?;
-    if available_nodes.is_empty() {
-        return Err("No active data nodes with Flight endpoints found in cluster".to_string());
-    }
-
-    let (strategy, partitioned_data) = match config.strategy.as_str() {
-        "hash" => {
-            let num_partitions = config
-                .partitions
-                .ok_or("Hash strategy requires 'partitions' field")?;
-            if num_partitions == 0 {
-                return Err("Number of partitions must be > 0".to_string());
-            }
-
-            let key_indices = shuffle_partition::resolve_key_indices(
-                &schema,
-                &[config.column.clone()],
-            )
-            .map_err(|e| format!("Failed to resolve partition column: {e}"))?;
-
-            let mut all_partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); num_partitions];
-            for batch in &batches {
-                let parts = shuffle_partition::partition_batch(batch, &key_indices, num_partitions)
-                    .map_err(|e| format!("Hash partitioning failed: {e}"))?;
-                for (i, part) in parts.into_iter().enumerate() {
-                    if part.num_rows() > 0 {
-                        all_partitions[i].push(part);
-                    }
-                }
-            }
-
-            let strategy = PartitionStrategy::Hash {
-                column: config.column.clone(),
-                num_partitions,
-            };
-            (strategy, all_partitions)
-        }
-        "range" => {
-            let ranges = config
-                .ranges
-                .as_ref()
-                .ok_or("Range strategy requires 'ranges' field")?;
-            if ranges.is_empty() {
-                return Err("At least one range is required".to_string());
-            }
-
-            let partitioned = range_partition_batches(&batches, &config.column, ranges)?;
-
-            let strategy = PartitionStrategy::Range {
-                column: config.column.clone(),
-                ranges: ranges.clone(),
-            };
-            (strategy, partitioned)
-        }
-        other => return Err(format!("Unknown partition strategy: '{}'", other)),
-    };
-
-    let num_partitions = partitioned_data.len();
-
-    let assignments = assign_partitions(
-        num_partitions,
-        &available_nodes,
-        config.nodes.as_deref(),
-    )?;
-
-    let create_sql = generate_create_table_sql(table_name, &schema);
-
-    with_runtime(|rt| {
-        rt.block_on(async {
-            distribute_partitions(
-                table_name,
-                &schema,
-                &create_sql,
-                &assignments,
-                partitioned_data,
-            )
-            .await
-        })
-    })?;
-
-    let local_ep = get_local_flight_endpoint();
-    let coordinator_is_target = local_ep.as_ref().map_or(false, |ep| {
-        assignments.iter().any(|a| a.flight_endpoint == *ep)
-    });
-    if !coordinator_is_target {
-        drop_local_table(table_name)?;
-    }
-
-    let metadata = PartitionMetadata {
-        strategy,
-        assignments: assignments.clone(),
-        create_sql,
-    };
-    publish_partition_metadata(table_name, &metadata)?;
-
-    let _ = catalog::advertise_local_tables();
-
-    let partition_summary: Vec<String> = assignments
-        .iter()
-        .map(|a| format!("  partition {} -> {}", a.partition_id, a.node_name))
+    let assignments = plan_assignments(&config, &strategy)?;
+    let holders: Vec<(String, String)> = get_local_flight_endpoint()
+        .map(|endpoint| (endpoint, "local".to_string()))
+        .into_iter()
         .collect();
 
-    Ok(format!(
-        "Partitioned table '{}' ({} rows) into {} partition(s):\n{}",
+    store_partitions(
+        "Partitioned",
         table_name,
-        total_rows,
-        num_partitions,
-        partition_summary.join("\n")
-    ))
+        &schema,
+        &batches,
+        strategy,
+        assignments,
+        &holders,
+    )
 }
 
 pub fn swarm_create_table_impl(
@@ -524,15 +626,20 @@ pub fn swarm_create_table_impl(
         &format!("Creating and partitioning table with SQL: {}", create_sql),
     );
 
-    crate::pool::write(create_sql)?;
-
+    parse_config(config_json)?;
     let table_name = extract_table_name(create_sql)
         .ok_or_else(|| "Could not extract table name from CREATE SQL".to_string())?;
+
+    let (_, existing) = crate::pool::read_arrow(&table_exists_sql(&table_name))?;
+    let existed = existing.iter().any(|b| b.num_rows() > 0);
+    crate::pool::execute(create_sql)?;
 
     match swarm_partition_table_impl(&table_name, config_json) {
         Ok(msg) => Ok(msg),
         Err(e) => {
-            let _ = drop_local_table(&table_name);  // rollback
+            if !existed {
+                let _ = drop_local_table(&table_name);  // rollback
+            }
             Err(e)
         }
     }
@@ -542,6 +649,8 @@ pub fn swarm_repartition_table_impl(
     table_name: &str,
     config_json: &str,
 ) -> Result<String, String> {
+    let (config, strategy) = parse_config(config_json)?;
+
     SwarmLogger::info(
         "partition",
         &format!("Repartitioning table '{}'", table_name),
@@ -551,284 +660,113 @@ pub fn swarm_repartition_table_impl(
     if entries.is_empty() {
         return Err(format!("Table '{}' not found in cluster catalog", table_name));
     }
-
-    let shard_endpoints: Vec<(String, String)> = entries
-        .iter()
-        .filter_map(|e| {
-            e.flight_endpoint
-                .as_ref()
-                .map(|ep| (ep.clone(), e.node_name.clone()))
-        })
-        .collect();
-
-    if shard_endpoints.is_empty() {
-        return Err(format!(
-            "No Flight endpoints found for table '{}' — cannot gather data",
-            table_name
-        ));
+    if let Some(meta) = get_partition_metadata(table_name)? {
+        catalog::check_partitions_present(table_name, &meta, &entries)?;
     }
+    let holders: Vec<(String, String)> = catalog::shard_endpoints(table_name, &entries)?;
+    let assignments = plan_assignments(&config, &strategy)?;
 
-    let (schema, all_batches) = with_runtime(|rt| {
-        rt.block_on(async {
-            gather_table_from_shards(table_name, &shard_endpoints).await
-        })
+    let (schema, batches) = with_runtime(|rt| {
+        rt.block_on(async { gather_table_from_shards(table_name, &holders).await })
     })?;
 
-    let total_rows: usize = all_batches.iter().map(|b| b.num_rows()).sum();
     SwarmLogger::info(
         "partition",
         &format!(
             "Gathered {} rows from {} shard(s) for table '{}'",
-            total_rows,
-            shard_endpoints.len(),
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            holders.len(),
             table_name,
         ),
     );
 
-    with_runtime(|rt| {
-        rt.block_on(async {
-            let mut drop_failures: Vec<String> = Vec::new();
-            for (endpoint, node_name) in &shard_endpoints {
-                let drop_sql = format!(
-                    "DROP TABLE IF EXISTS \"{}\"",
-                    table_name.replace('"', "\"\"")
-                );
-                if let Err(e) = flight_client::execute_remote_sql(endpoint, &drop_sql).await {
-                    drop_failures.push(format!("node '{}': {}", node_name, e));
-                }
-            }
-            if !drop_failures.is_empty() {
-                return Err(format!(
-                    "Aborting repartition of '{}' — failed to drop old shards: {}",
-                    table_name,
-                    drop_failures.join("; ")
-                ));
-            }
-            Ok(())
-        })
-    })?;
-
-    let _ = remove_partition_metadata(table_name);
-
-    let config: PartitionConfig = serde_json::from_str(config_json)
-        .map_err(|e| format!("Invalid partition config JSON: {e}"))?;
-
-    schema
-        .index_of(&config.column)
-        .map_err(|_| format!("Column '{}' not found in table '{}'", config.column, table_name))?;
-
-    let available_nodes = discover_target_nodes()?;
-    if available_nodes.is_empty() {
-        return Err("No active data nodes with Flight endpoints found in cluster".to_string());
-    }
-
-    let (strategy, partitioned_data) = match config.strategy.as_str() {
-        "hash" => {
-            let num_partitions = config
-                .partitions
-                .ok_or("Hash strategy requires 'partitions' field")?;
-            if num_partitions == 0 {
-                return Err("Number of partitions must be > 0".to_string());
-            }
-
-            let key_indices = shuffle_partition::resolve_key_indices(
-                &schema,
-                &[config.column.clone()],
-            )
-            .map_err(|e| format!("Failed to resolve partition column: {e}"))?;
-
-            let mut all_partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); num_partitions];
-            for batch in &all_batches {
-                let parts = shuffle_partition::partition_batch(batch, &key_indices, num_partitions)
-                    .map_err(|e| format!("Hash partitioning failed: {e}"))?;
-                for (i, part) in parts.into_iter().enumerate() {
-                    if part.num_rows() > 0 {
-                        all_partitions[i].push(part);
-                    }
-                }
-            }
-
-            let strategy = PartitionStrategy::Hash {
-                column: config.column.clone(),
-                num_partitions,
-            };
-            (strategy, all_partitions)
-        }
-        "range" => {
-            let ranges = config
-                .ranges
-                .as_ref()
-                .ok_or("Range strategy requires 'ranges' field")?;
-            if ranges.is_empty() {
-                return Err("At least one range is required".to_string());
-            }
-
-            let partitioned = range_partition_batches(&all_batches, &config.column, ranges)?;
-
-            let strategy = PartitionStrategy::Range {
-                column: config.column.clone(),
-                ranges: ranges.clone(),
-            };
-            (strategy, partitioned)
-        }
-        other => return Err(format!("Unknown partition strategy: '{}'", other)),
-    };
-
-    let num_partitions = partitioned_data.len();
-
-    let assignments = assign_partitions(
-        num_partitions,
-        &available_nodes,
-        config.nodes.as_deref(),
-    )?;
-
-    let create_sql = generate_create_table_sql(table_name, &schema);
-
-    with_runtime(|rt| {
-        rt.block_on(async {
-            distribute_partitions(
-                table_name,
-                &schema,
-                &create_sql,
-                &assignments,
-                partitioned_data,
-            )
-            .await
-        })
-    })?;
-
-    let metadata = PartitionMetadata {
-        strategy,
-        assignments: assignments.clone(),
-        create_sql,
-    };
-    publish_partition_metadata(table_name, &metadata)?;
-
-    let _ = catalog::advertise_local_tables();
-
-    let partition_summary: Vec<String> = assignments
-        .iter()
-        .map(|a| format!("  partition {} -> {}", a.partition_id, a.node_name))
-        .collect();
-
-    Ok(format!(
-        "Repartitioned table '{}' ({} rows) into {} partition(s):\n{}",
+    store_partitions(
+        "Repartitioned",
         table_name,
-        total_rows,
-        num_partitions,
-        partition_summary.join("\n")
-    ))
+        &schema,
+        &batches,
+        strategy,
+        assignments,
+        &holders,
+    )
 }
 
 /// Return the Flight endpoint of the local node, if available.
 fn get_local_flight_endpoint() -> Option<String> {
     let self_id = catalog::get_self_node_id()?;
-    let entries = catalog::get_all_tables().ok()?;
-    entries
+    let nodes = GossipRegistry::instance().get_node_key_values().ok()?;
+    nodes
         .iter()
-        .find(|e| e.node_id == self_id)
-        .and_then(|e| e.flight_endpoint.clone())
+        .find(|n| n.node_id == self_id)
+        .and_then(catalog::node_flight_endpoint)
 }
 
-/// Distribute partitioned data to remote nodes via Flight.
-async fn distribute_partitions(
+/// Replace the shards of `table_name` by the given partitions.
+///
+/// The rows first go to staging tables. Only when all have arrived does each
+/// node swap its shard, keeping the old one until every node is done. Any
+/// failure before that restores the previous shards. `holders` are the
+/// (endpoint, node) pairs that have the table now. Returns warnings.
+async fn replace_shards(
     table_name: &str,
     schema: &SchemaRef,
-    create_sql: &str,
     assignments: &[PartitionAssignment],
-    partitioned_data: Vec<Vec<RecordBatch>>,
-) -> Result<(), String> {
-    let mut created_on: Vec<String> = Vec::new(); // for rollback
+    partitions: Vec<Vec<RecordBatch>>,
+    holders: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let shards = ShardSwap {
+        table: table_name,
+        staging: format!("{}new_{id}", catalog::INTERNAL_TABLE_PREFIX),
+        backup: format!("{}old_{id}", catalog::INTERNAL_TABLE_PREFIX),
+    };
 
-    let mut unique_endpoints: Vec<(String, String)> = Vec::new();
-    let mut seen_endpoints = std::collections::HashSet::new();
+    let mut targets: Vec<(String, String)> = Vec::new();
     for assignment in assignments {
-        if seen_endpoints.insert(assignment.flight_endpoint.clone()) {
-            unique_endpoints.push((
-                assignment.flight_endpoint.clone(),
-                assignment.node_name.clone(),
-            ));
+        if !targets.iter().any(|(ep, _)| *ep == assignment.flight_endpoint) {
+            targets.push((assignment.flight_endpoint.clone(), assignment.node_name.clone()));
         }
     }
+    let others: Vec<(String, String)> = holders
+        .iter()
+        .filter(|(ep, _)| !targets.iter().any(|(t, _)| t == ep))
+        .cloned()
+        .collect();
 
-    for (endpoint, node_name) in &unique_endpoints {
-        if let Err(e) = flight_client::execute_remote_sql(endpoint, create_sql).await {
-            for rollback_ep in &created_on {  // rollback
-                let drop_sql = format!(
-                    "DROP TABLE IF EXISTS \"{}\"",
-                    table_name.replace('"', "\"\"")
+    if let Err(e) = shards.stage(schema, &targets, assignments, partitions).await {
+        shards.drop_on(&shards.staging, &targets).await;
+        return Err(e);
+    }
+
+    let mut swapped: Vec<(&str, bool, bool)> = Vec::new();
+    let steps = targets.iter().map(|t| (t, true)).chain(others.iter().map(|t| (t, false)));
+    for ((endpoint, node_name), is_target) in steps {
+        match shards.swap(endpoint, is_target).await {
+            Ok(had_old) => swapped.push((endpoint, is_target, had_old)),
+            Err(e) => {
+                let mut message = format!(
+                    "Failed to replace table '{}' on node '{}': {}",
+                    table_name, node_name, e
                 );
-                let _ = flight_client::execute_remote_sql(rollback_ep, &drop_sql).await;
+                for (endpoint, is_target, had_old) in swapped.into_iter().rev() {
+                    if let Err(e) = shards.undo(endpoint, is_target, had_old).await {
+                        message.push_str(&format!(
+                            "; the previous shard on {endpoint} remains in table '{}': {e}",
+                            shards.backup
+                        ));
+                    }
+                }
+                shards.drop_on(&shards.staging, &targets).await;
+                return Err(message);
             }
-            return Err(format!(
-                "Failed to create table '{}' on node '{}': {}",
-                table_name, node_name, e
-            ));
         }
-        created_on.push(endpoint.clone());
     }
 
-    for assignment in assignments {
-        let partition_id = assignment.partition_id;
-        if partition_id >= partitioned_data.len() {
-            continue;
-        }
-
-        let partition_batches = &partitioned_data[partition_id];
-        if partition_batches.is_empty()
-            || partition_batches.iter().all(|b| b.num_rows() == 0)
-        {
-            continue;
-        }
-
-        let descriptor = ShuffleDescriptor {
-            shuffle_id: format!("partition-{}-{}", table_name, partition_id),
-            join_keys: vec![],
-            num_partitions: partitioned_data.len(),
-            partition_targets: vec![ShuffleTarget {
-                partition_id,
-                flight_endpoint: assignment.flight_endpoint.clone(),
-                node_name: assignment.node_name.clone(),
-            }],
-            target_table: Some(table_name.to_string()),
-        };
-
-        if let Err(e) = shuffle_transport::send_partition(
-            &assignment.flight_endpoint,
-            &descriptor,
-            partition_id,
-            schema.clone(),
-            partition_batches.clone(),
-        )
-        .await
-        {
-            // rollback
-            for rollback_ep in &created_on {
-                let drop_sql = format!(
-                    "DROP TABLE IF EXISTS \"{}\"",
-                    table_name.replace('"', "\"\"")
-                );
-                let _ = flight_client::execute_remote_sql(rollback_ep, &drop_sql).await;
-            }
-            return Err(format!(
-                "Failed to send partition {} to '{}': {}",
-                partition_id, assignment.node_name, e
-            ));
-        }
-
-        SwarmLogger::debug(
-            "partition",
-            &format!(
-                "Sent partition {} ({} batches) to {}",
-                partition_id,
-                partition_batches.len(),
-                assignment.node_name,
-            ),
-        );
-    }
+    let all: Vec<(String, String)> = targets.into_iter().chain(others).collect();
+    let warnings = shards.drop_on(&shards.backup, &all).await;
 
     // Eagerly refresh catalog (avoids 30s gossip delay)
-    for (endpoint, node_name) in &unique_endpoints {
+    for (endpoint, node_name) in &all {
         if let Err(e) = flight_client::refresh_remote_catalog(endpoint).await {
             SwarmLogger::warn(
                 "partition",
@@ -840,7 +778,164 @@ async fn distribute_partitions(
         }
     }
 
-    Ok(())
+    Ok(warnings)
+}
+
+struct ShardSwap<'a> {
+    table: &'a str,
+    staging: String,
+    backup: String,
+}
+
+impl ShardSwap<'_> {
+    /// Fill the staging tables and check that all rows arrived.
+    async fn stage(
+        &self,
+        schema: &SchemaRef,
+        targets: &[(String, String)],
+        assignments: &[PartitionAssignment],
+        partitions: Vec<Vec<RecordBatch>>,
+    ) -> Result<(), String> {
+        let create_sql = generate_create_table_sql(&self.staging, schema);
+        for (endpoint, node_name) in targets {
+            flight_client::execute_remote_sql(endpoint, &create_sql).await.map_err(|e| {
+                format!("Failed to create table '{}' on node '{}': {}", self.table, node_name, e)
+            })?;
+        }
+
+        let num_partitions = partitions.len();
+        let mut expected: std::collections::HashMap<&str, usize> = Default::default();
+        for (assignment, batches) in assignments.iter().zip(partitions) {
+            let partition_id = assignment.partition_id;
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            if rows == 0 {
+                continue;
+            }
+            *expected.entry(&assignment.flight_endpoint).or_default() += rows;
+
+            let descriptor = ShuffleDescriptor {
+                shuffle_id: format!("partition-{}-{}", self.table, partition_id),
+                join_keys: vec![],
+                num_partitions,
+                partition_targets: vec![ShuffleTarget {
+                    partition_id,
+                    flight_endpoint: assignment.flight_endpoint.clone(),
+                    node_name: assignment.node_name.clone(),
+                }],
+                target_table: Some(self.staging.clone()),
+            };
+            shuffle_transport::send_partition(
+                &assignment.flight_endpoint,
+                &descriptor,
+                partition_id,
+                schema.clone(),
+                batches,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to send partition {} to '{}': {}",
+                    partition_id, assignment.node_name, e
+                )
+            })?;
+
+            SwarmLogger::debug(
+                "partition",
+                &format!("Sent partition {} ({} rows) to {}", partition_id, rows, assignment.node_name),
+            );
+        }
+
+        let count_sql = format!("SELECT count(*) FROM {}", quote(&self.staging));
+        for (endpoint, node_name) in targets {
+            let batches = flight_client::query_node(endpoint, &count_sql).await?;
+            let stored = batches
+                .iter()
+                .find(|b| b.num_rows() > 0)
+                .and_then(|b| arrow::util::display::array_value_to_string(b.column(0), 0).ok())
+                .and_then(|n| n.parse::<usize>().ok());
+            let sent = expected.get(endpoint.as_str()).copied().unwrap_or(0);
+            if stored != Some(sent) {
+                return Err(format!(
+                    "Node '{node_name}' stored {stored:?} of {sent} rows for table '{}'",
+                    self.table
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the current shard aside and, on a target, put the staged one in
+    /// its place. Returns whether there was a shard.
+    async fn swap(&self, endpoint: &str, is_target: bool) -> Result<bool, String> {
+        let existing = flight_client::query_node(endpoint, &table_exists_sql(self.table)).await?;
+        let had_old = existing.iter().any(|b| b.num_rows() > 0);
+        let (table, backup) = (quote(self.table), quote(&self.backup));
+        let install = is_target
+            .then(|| format!("ALTER TABLE {} RENAME TO {table}", quote(&self.staging)));
+
+        let mut rename = Vec::new();
+        if had_old {
+            rename.push(format!("ALTER TABLE {table} RENAME TO {backup}"));
+        }
+        rename.extend(install.clone());
+        let renamed = in_transaction(endpoint, &rename).await;
+        if renamed.is_ok() || !had_old {
+            return renamed.map(|_| had_old);
+        }
+
+        // Tables with indexes cannot be renamed.
+        let mut copy = vec![
+            format!("CREATE TABLE {backup} AS SELECT * FROM {table}"),
+            format!("DROP TABLE {table}"),
+        ];
+        copy.extend(install);
+        in_transaction(endpoint, &copy).await.map(|_| true)
+    }
+
+    async fn undo(&self, endpoint: &str, is_target: bool, had_old: bool) -> Result<(), String> {
+        let table = quote(self.table);
+        let mut statements = Vec::new();
+        if is_target {
+            statements.push(format!("DROP TABLE {table}"));
+        }
+        if had_old {
+            statements.push(format!("ALTER TABLE {} RENAME TO {table}", quote(&self.backup)));
+        }
+        in_transaction(endpoint, &statements).await
+    }
+
+    /// Drop an internal table everywhere; failures are only reported.
+    async fn drop_on(&self, table: &str, nodes: &[(String, String)]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (endpoint, node_name) in nodes {
+            let sql = drop_table_sql(table);
+            if let Err(e) = flight_client::execute_remote_sql(endpoint, &sql).await {
+                failures.push(format!("Failed to drop '{table}' on node '{node_name}': {e}"));
+            }
+        }
+        for failure in &failures {
+            SwarmLogger::warn("partition", failure);
+        }
+        failures
+    }
+}
+
+/// Run statements on a node in one transaction. A failed statement rolls it
+/// back, as does ending the session.
+async fn in_transaction(endpoint: &str, statements: &[String]) -> Result<(), String> {
+    let token = uuid::Uuid::new_v4().to_string();
+    flight_client::create_session_on(endpoint, &token).await?;
+    let mut result = Ok(());
+    let begin = "BEGIN TRANSACTION".to_string();
+    let commit = "COMMIT".to_string();
+    for sql in std::iter::once(&begin).chain(statements).chain(std::iter::once(&commit)) {
+        result = flight_client::execute_remote_sql_with_session(endpoint, &token, sql).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    let _ = flight_client::destroy_session_on(endpoint, &token).await;
+    result
 }
 
 /// Gather all data for a table from multiple shards via DoGet.
@@ -865,8 +960,17 @@ async fn gather_table_from_shards(
                 )
             })?;
 
-        if schema.is_none() {
-            schema = Some(shard_schema);
+        let columns = |s: &SchemaRef| -> Vec<(String, DataType)> {
+            s.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect()
+        };
+        match &schema {
+            None => schema = Some(shard_schema),
+            Some(first) if columns(first) != columns(&shard_schema) => {
+                return Err(format!(
+                    "Table '{table_name}' has different columns on node '{node_name}'"
+                ));
+            }
+            Some(_) => {}
         }
 
         all_batches.extend(shard_batches);
@@ -1158,6 +1262,7 @@ mod tests {
                 },
             ],
             create_sql: "CREATE TABLE orders (id INT)".to_string(),
+            version: 0,
         };
 
         let json = serde_json::to_string(&meta).unwrap();
@@ -1708,6 +1813,7 @@ mod tests {
             },
             assignments: vec![],
             create_sql: "CREATE TABLE x(id INT)".into(),
+            version: 0,
         };
         assert!(publish_partition_metadata("t", &meta).is_err());
         assert!(remove_partition_metadata("t").is_err());
@@ -1736,6 +1842,7 @@ mod tests {
                 flight_endpoint: "http://node-pt:8815".into(),
             }],
             create_sql: "CREATE TABLE pt_test (id INT)".into(),
+            version: 0,
         };
 
         publish_partition_metadata("pt_test", &meta).unwrap();
@@ -1942,6 +2049,7 @@ mod tests {
             },
             assignments: vec![],
             create_sql: "CREATE TABLE x(id INT)".into(),
+            version: 0,
         };
         let copy = m.clone();
         assert_eq!(copy.create_sql, "CREATE TABLE x(id INT)");
@@ -2031,6 +2139,7 @@ mod tests {
             },
             assignments: vec![],
             create_sql: String::new(),
+            version: 0,
         };
         let result = publish_partition_metadata("some_table", &meta);
         assert!(result.is_err());
