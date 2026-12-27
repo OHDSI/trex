@@ -273,7 +273,10 @@ Deno.test({
       await tick();
       await tick();
       assertEquals(creates, 1);
-      assert(posted.some((p) => p.content.includes("https://github.com/release")));
+      assertEquals(
+        posted.at(-1)?.content,
+        "trex v1.0.0-beta.1 · published https://github.com/run https://github.com/release",
+      );
       assertEquals((await pool.query("SELECT * FROM claw.releases WHERE status='published'")).rowCount, 1);
       await assertRejects(() => pool.query("DELETE FROM claw.release_audit"));
     } finally {

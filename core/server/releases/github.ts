@@ -15,7 +15,12 @@ type Run = {
 };
 const json = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
 async function api<T>(token: string, path: string, body?: unknown, missing = false): Promise<T> {
-  const res = await fetch("https://api.github.com" + path, {
+  // Only assign the endpoint and query. Never resolve an input against the origin.
+  const url = new URL("https://api.github.com/");
+  const query = path.indexOf("?");
+  url.pathname = query === -1 ? path : path.slice(0, query);
+  if (query !== -1) url.search = path.slice(query);
+  const res = await fetch(url, {
     method: body ? "POST" : "GET",
     redirect: "error",
     signal: AbortSignal.timeout(15000),
@@ -36,6 +41,7 @@ async function api<T>(token: string, path: string, body?: unknown, missing = fal
 export async function github(connection: Connection, project: Project, write = false) {
   const { app_id, installation_id, encrypted_key } = connection;
   check(app_id && installation_id && encrypted_key, "Connect the release GitHub App in Claw settings.");
+  check(/^[1-9][0-9]{0,19}$/.test(installation_id), "Invalid GitHub App installation ID.");
   const now = Math.floor(Date.now() / 1000);
   const input = json({ alg: "RS256", typ: "JWT" }) + "." +
     json({ iat: now - 60, exp: now + 480, iss: app_id });
