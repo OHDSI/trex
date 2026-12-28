@@ -127,7 +127,7 @@ OAuth applications (OIDC clients) of Trex's OIDC provider.
 | `database-update` | `id`, `host?`, `port?`, `databaseName?`, `dialect?`, `description?`, `enabled?` | Change connection metadata. |
 | `database-delete` | `id` | Remove a federated database and its credentials. |
 | `database-test-connection` | `databaseId` | Test the connection with stored credentials (PostgreSQL only). |
-| `database-credential-save` | `databaseId`, `username`, `password`, `userScope?`, `serviceScope?` | Store / rotate credentials. |
+| `database-credential-save` | `databaseId`, `username`, `password`, `userScope?`, `serviceScope?` | Store / rotate credentials, one per `username` and `userScope`. |
 | `database-credential-delete` | `credentialId` | Delete stored credentials. |
 
 ### Cluster (7)

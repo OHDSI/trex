@@ -9,7 +9,9 @@ use std::sync::Arc;
 use crate::error::AppError;
 use crate::fhir::structure_definition::DefinitionRegistry;
 use crate::query_executor::{QueryResult, RequestConn};
-use crate::sql_safety::validate_dataset_id;
+use crate::sql_safety::{
+    escape_string, to_qualified_meta_schema, to_qualified_schema, validate_dataset_id,
+};
 use crate::state::AppState;
 
 /// Validate that a create-dataset id contains only alphanumeric and hyphen characters.
@@ -27,18 +29,81 @@ pub fn validate_create_dataset_id(id: &str) -> Result<(), AppError> {
 
 /// Build the DDL that creates the `_history` table inside a dataset schema.
 pub fn build_history_ddl(qualified_schema: &str) -> String {
+    build_history_table_ddl(qualified_schema, "_history")
+}
+
+fn build_history_table_ddl(qualified_schema: &str, table: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}._history (
+        "CREATE TABLE IF NOT EXISTS {schema}.{table} (
             _id VARCHAR NOT NULL,
             _resource_type VARCHAR NOT NULL,
             _version_id INTEGER NOT NULL,
             _last_updated TIMESTAMP NOT NULL,
             _raw JSON NOT NULL,
             _is_deleted BOOLEAN NOT NULL DEFAULT false,
-            PRIMARY KEY (_id, _version_id)
+            PRIMARY KEY (_resource_type, _id, _version_id)
         )",
-        schema = qualified_schema
+        schema = qualified_schema,
+        table = table
     )
+}
+
+/// Build the SELECT that lists datasets whose `_history` key does not include `_resource_type`.
+pub fn build_outdated_history_sql(meta_schema: &str, db_name: &str) -> String {
+    format!(
+        "SELECT d.id FROM {meta}._datasets d JOIN duckdb_constraints() c \
+         ON lower(c.schema_name) = lower(replace(d.id, '-', '_')) \
+         WHERE c.database_name = '{db}' AND c.table_name = '_history' \
+         AND c.constraint_type = 'PRIMARY KEY' \
+         AND NOT list_contains(c.constraint_column_names, '_resource_type')",
+        meta = meta_schema,
+        db = escape_string(db_name),
+    )
+}
+
+/// Build the statements that rebuild `_history` with the current key; run them in one transaction.
+pub fn build_history_rebuild_sql(qualified_schema: &str) -> Vec<String> {
+    let cols = "_id, _resource_type, _version_id, _last_updated, _raw, _is_deleted";
+    vec![
+        build_history_table_ddl(qualified_schema, "_history_rebuild"),
+        format!(
+            "INSERT INTO {s}._history_rebuild ({cols}) SELECT {cols} FROM {s}._history",
+            s = qualified_schema
+        ),
+        format!("DROP TABLE {}._history", qualified_schema),
+        format!("ALTER TABLE {}._history_rebuild RENAME TO _history", qualified_schema),
+    ]
+}
+
+/// Give the `_history` tables of datasets created by earlier versions the current key.
+/// Runs at server start; a table that cannot be rebuilt is left as it was.
+pub async fn rebuild_outdated_history(conn: &RequestConn, db_name: &str) {
+    let meta = to_qualified_meta_schema(db_name);
+    let ids: Vec<String> = match conn.execute(build_outdated_history_sql(&meta, db_name)).await {
+        QueryResult::Select { rows, .. } => rows
+            .iter()
+            .filter_map(|r| r.first().and_then(|v| v.as_str()).map(String::from))
+            .collect(),
+        QueryResult::Error(e) => {
+            eprintln!("[fhir] Failed to check the _history tables: {}", e);
+            return;
+        }
+        _ => return,
+    };
+
+    for id in ids {
+        let mut statements = vec!["BEGIN TRANSACTION".to_string()];
+        statements.extend(build_history_rebuild_sql(&to_qualified_schema(db_name, &id)));
+        statements.push("COMMIT".to_string());
+        eprintln!("[fhir] Rebuilding the _history key of dataset {}", id);
+        for sql in statements {
+            if let QueryResult::Error(e) = conn.execute(sql).await {
+                let _ = conn.execute("ROLLBACK".to_string()).await;
+                eprintln!("[fhir] Failed to rebuild _history of dataset {}: {}", id, e);
+                break;
+            }
+        }
+    }
 }
 
 /// Build the DDL that creates the `_valueset_expansion` table.
@@ -125,6 +190,11 @@ pub fn is_duplicate_dataset_error(msg: &str) -> bool {
     msg.contains("Duplicate") || msg.contains("duplicate") || msg.contains("UNIQUE")
 }
 
+/// Determine whether a CREATE SCHEMA error means the schema exists or is being created elsewhere.
+pub fn is_existing_schema_error(msg: &str) -> bool {
+    msg.contains("already exists") || msg.contains("write-write conflict")
+}
+
 /// Build the SELECT that returns a dataset's `id` and `name` for list/get queries.
 pub fn build_select_dataset_sql(meta_schema: &str, dataset_id: &str) -> String {
     format!(
@@ -141,6 +211,34 @@ pub fn build_select_dataset_status_sql(meta_schema: &str, dataset_id: &str) -> S
         meta_schema,
         dataset_id.replace('\'', "''")
     )
+}
+
+/// Build the SELECT that lists the registered datasets stored in the same schema as `dataset_id`:
+/// DuckDB compares schema names without case, and `-` is stored as `_`.
+pub fn build_schema_owners_sql(meta_schema: &str, dataset_id: &str) -> String {
+    format!(
+        "SELECT id FROM {}._datasets WHERE lower(replace(id, '-', '_')) = '{}'",
+        meta_schema,
+        escape_string(&dataset_id.replace('-', "_").to_lowercase())
+    )
+}
+
+async fn schema_owners(
+    conn: &RequestConn,
+    meta_schema: &str,
+    dataset_id: &str,
+) -> Result<Vec<String>, AppError> {
+    match conn.execute(build_schema_owners_sql(meta_schema, dataset_id)).await {
+        QueryResult::Select { rows, .. } => Ok(rows
+            .iter()
+            .filter_map(|r| r.first().and_then(|v| v.as_str()).map(String::from))
+            .collect()),
+        QueryResult::Error(e) => {
+            eprintln!("[fhir] Failed to check datasets: {}", e);
+            Err(AppError::Internal("Failed to check datasets".to_string()))
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Build the UPDATE that marks a dataset row as `status = 'deleting'`.
@@ -221,7 +319,15 @@ pub async fn create_dataset(
     };
 
     let conn = state.new_request_conn().map_err(AppError::Internal)?;
-    create_dataset_inner(&state, &conn, body, resource_type_names, custom_definitions, qualified_schema).await
+    // Spawned so that a disconnecting client cannot stop the creation halfway.
+    tokio::spawn(async move {
+        create_dataset_inner(&state, &conn, body, resource_type_names, custom_definitions, qualified_schema).await
+    })
+    .await
+    .map_err(|e| {
+        eprintln!("[fhir] Dataset creation did not finish: {}", e);
+        AppError::Internal("Failed to create dataset".to_string())
+    })?
 }
 
 async fn create_dataset_inner(
@@ -232,20 +338,49 @@ async fn create_dataset_inner(
     custom_definitions: Option<DefinitionRegistry>,
     qualified_schema: String,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let create_schema_sql = format!("CREATE SCHEMA IF NOT EXISTS {}", qualified_schema);
-    if let QueryResult::Error(e) = conn.execute(create_schema_sql).await {
+    if let Some(owner) = schema_owners(conn, &state.meta_schema(), &body.id).await?.first() {
+        return Err(AppError::BadRequest(format!("Dataset '{}' already exists", owner)));
+    }
+
+    // No IF NOT EXISTS: a schema this call did not create belongs to someone else.
+    if let QueryResult::Error(e) = conn.execute(format!("CREATE SCHEMA {}", qualified_schema)).await {
+        if is_existing_schema_error(&e) {
+            return Err(AppError::Conflict(format!(
+                "A schema for dataset '{}' already exists",
+                body.id
+            )));
+        }
         eprintln!("[fhir] Failed to create schema: {}", e);
         return Err(AppError::Internal("Failed to create schema".to_string()));
     }
 
-    if let QueryResult::Error(e) = conn.execute(build_history_ddl(&qualified_schema)).await {
+    let result = create_dataset_tables(
+        state, conn, &body, &resource_type_names, custom_definitions, &qualified_schema,
+    )
+    .await;
+    if result.is_err() {
+        let _ = conn.execute(build_drop_schema_sql(&qualified_schema)).await;
+    }
+    result
+}
+
+/// Create the tables of a dataset in its new schema and register it.
+async fn create_dataset_tables(
+    state: &Arc<AppState>,
+    conn: &RequestConn,
+    body: &CreateDatasetRequest,
+    resource_type_names: &[String],
+    custom_definitions: Option<DefinitionRegistry>,
+    qualified_schema: &str,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    if let QueryResult::Error(e) = conn.execute(build_history_ddl(qualified_schema)).await {
         eprintln!("[fhir] Failed to create _history table: {}", e);
         return Err(AppError::Internal(
             "Failed to create _history table".to_string(),
         ));
     }
 
-    if let QueryResult::Error(e) = conn.execute(build_valueset_expansion_ddl(&qualified_schema)).await {
+    if let QueryResult::Error(e) = conn.execute(build_valueset_expansion_ddl(qualified_schema)).await {
         eprintln!("[fhir] Failed to create _valueset_expansion table: {}", e);
         return Err(AppError::Internal(
             "Failed to create _valueset_expansion table".to_string(),
@@ -256,8 +391,8 @@ async fn create_dataset_inner(
     let mut errors = Vec::new();
 
     if let Some(ref custom_defs) = custom_definitions {
-        for type_name in &resource_type_names {
-            match crate::schema::generator::generate_ddl(custom_defs, type_name, &qualified_schema) {
+        for type_name in resource_type_names {
+            match crate::schema::generator::generate_ddl(custom_defs, type_name, qualified_schema) {
                 Ok(ddl) => match conn.execute(ddl).await {
                     QueryResult::Error(e) => {
                         errors.push(format!("{}: {}", type_name, e));
@@ -272,8 +407,8 @@ async fn create_dataset_inner(
             }
         }
     } else {
-        for type_name in &resource_type_names {
-            match state.registry.get_ddl(type_name, &qualified_schema) {
+        for type_name in resource_type_names {
+            match state.registry.get_ddl(type_name, qualified_schema) {
                 Ok(ddl) => match conn.execute(ddl).await {
                     QueryResult::Error(e) => {
                         errors.push(format!("{}: {}", type_name, e));
@@ -290,9 +425,6 @@ async fn create_dataset_inner(
     }
 
     if created_types.is_empty() {
-        let _ = conn
-            .execute(format!("DROP SCHEMA IF EXISTS {} CASCADE", qualified_schema))
-            .await;
         eprintln!("[fhir] Failed to create any resource tables: {}", errors.join("; "));
         return Err(AppError::Internal(
             "Failed to create any resource tables".to_string(),
@@ -360,6 +492,13 @@ fn parse_custom_definitions(
         return Err(AppError::BadRequest(
             "No valid resource StructureDefinitions found in Bundle".to_string(),
         ));
+    }
+
+    if let Some(name) = names
+        .iter()
+        .find(|n| n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return Err(AppError::BadRequest(format!("Invalid resource type: '{}'", name)));
     }
 
     Ok((names, Some(registry)))
@@ -468,11 +607,15 @@ pub async fn delete_dataset(
     let _ = conn.execute(build_mark_deleting_sql(&meta, &dataset_id)).await;
 
     let qualified_schema = state.qualified_schema(&dataset_id);
-    if let QueryResult::Error(e) = conn.execute(build_drop_schema_sql(&qualified_schema)).await {
-        eprintln!("[fhir] Failed to drop schema: {}", e);
-        return Err(AppError::Internal(
-            "Failed to drop schema".to_string(),
-        ));
+    // Another registered dataset can be stored in the same schema.
+    let owners = schema_owners(&conn, &meta, &dataset_id).await?;
+    if owners.iter().all(|id| *id == dataset_id) {
+        if let QueryResult::Error(e) = conn.execute(build_drop_schema_sql(&qualified_schema)).await {
+            eprintln!("[fhir] Failed to drop schema: {}", e);
+            return Err(AppError::Internal(
+                "Failed to drop schema".to_string(),
+            ));
+        }
     }
 
     let delete_sql = build_delete_dataset_row_sql(&meta, &dataset_id);
@@ -786,5 +929,37 @@ mod tests {
     fn update_dataset_response_zero_skipped() {
         let resp = build_update_dataset_response("ds1", &["Patient".to_string()], 1);
         assert_eq!(resp["skipped"], 0);
+    }
+
+    #[test]
+    fn history_key_includes_the_resource_type() {
+        assert!(build_history_ddl("s").contains("PRIMARY KEY (_resource_type, _id, _version_id)"));
+        let rebuild = build_history_rebuild_sql("s");
+        assert!(rebuild[0].contains("s._history_rebuild"));
+        assert_eq!(rebuild.last().unwrap(), "ALTER TABLE s._history_rebuild RENAME TO _history");
+    }
+
+    #[test]
+    fn schema_owners_sql_ignores_case_and_separator() {
+        assert_eq!(
+            build_schema_owners_sql("m", "My-Data"),
+            "SELECT id FROM m._datasets WHERE lower(replace(id, '-', '_')) = 'my_data'"
+        );
+    }
+
+    #[test]
+    fn custom_definitions_require_an_alphanumeric_type() {
+        let bundle = |name: &str| {
+            json!({"resourceType": "Bundle", "entry": [{"resource": {
+                "resourceType": "StructureDefinition", "kind": "resource", "type": name
+            }}]})
+        };
+        assert!(parse_custom_definitions(&bundle("MyType")).is_ok());
+        for name in ["My\"Type", "My Type", "_history", ""] {
+            assert!(matches!(
+                parse_custom_definitions(&bundle(name)),
+                Err(AppError::BadRequest(_))
+            ));
+        }
     }
 }

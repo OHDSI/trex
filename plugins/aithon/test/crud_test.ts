@@ -5,6 +5,7 @@
 import { assertEquals, assertRejects } from "std/assert/mod.ts";
 import {
   stampResourceMeta,
+  retainStoredMeta,
   parseIfMatchEtag,
   mapTableOrInternalError,
   buildReadSql,
@@ -702,4 +703,28 @@ Deno.test("deleteResource_issues_begin_before_check", async () => {
   assertEquals(beginIdx >= 0, true);
   assertEquals(checkIdx >= 0, true);
   assertEquals(beginIdx < checkIdx, true, "BEGIN must come before the SELECT check");
+});
+
+// ---------------------------------------------------------------------------
+// meta handling
+// ---------------------------------------------------------------------------
+
+Deno.test("stampResourceMeta_keeps_submitted_meta_elements", () => {
+  const resource: any = {
+    meta: { versionId: "9", security: [{ code: "R" }], tag: [{ code: "t" }], profile: ["http://x/p"] },
+  };
+  stampResourceMeta(resource, "p1", 2, "2024-01-01T00:00:00Z");
+  assertEquals(resource.meta, {
+    versionId: "2",
+    lastUpdated: "2024-01-01T00:00:00Z",
+    security: [{ code: "R" }],
+    tag: [{ code: "t" }],
+    profile: ["http://x/p"],
+  });
+});
+
+Deno.test("retainStoredMeta_only_fills_omitted_elements", () => {
+  const resource: any = { meta: { tag: [] } };
+  retainStoredMeta(resource, JSON.stringify({ meta: { versionId: "1", security: [{ code: "R" }], tag: [{ code: "t" }] } }));
+  assertEquals(resource.meta, { tag: [], security: [{ code: "R" }] });
 });

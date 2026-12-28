@@ -10,7 +10,7 @@ import {
   toQualifiedSchema,
 } from "../sql_safety.ts";
 import { ResourceRegistry } from "../fhir/resource_registry.ts";
-import { generateSearchSql } from "../fhir/search_parameter.ts";
+import { generateSearchSql, searchParamPairs, SearchParams } from "../fhir/search_parameter.ts";
 
 // ---------------------------------------------------------------------------
 // Pure helpers (port of search.rs pure fns)
@@ -21,10 +21,11 @@ import { generateSearchSql } from "../fhir/search_parameter.ts";
  * Mirrors Rust: parse_pagination_params
  */
 export function parsePaginationParams(
-  params: Record<string, string>,
+  params: SearchParams,
 ): [number, number] {
-  const countRaw = params["_count"];
-  const offsetRaw = params["_offset"];
+  const byName = new Map(searchParamPairs(params));
+  const countRaw = byName.get("_count");
+  const offsetRaw = byName.get("_offset");
 
   // Mirrors Rust: .and_then(|v| v.parse::<usize>().ok()) — only pure integer strings parse
   function parseUsize(s: string | undefined, def: number): number {
@@ -42,18 +43,15 @@ export function parsePaginationParams(
 }
 
 /**
- * Build the `&key=value` suffix from non-FHIR-control search params (those not starting with `_`).
+ * Build the `&key=value` suffix that repeats every parameter except the paging ones,
+ * so that page links keep the same filters.
  * Mirrors Rust: build_search_suffix
  */
-export function buildSearchSuffix(params: Record<string, string>): string {
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(params)) {
-    if (!k.startsWith("_")) {
-      parts.push(`${k}=${v}`);
-    }
-  }
-  if (parts.length === 0) return "";
-  return `&${parts.join("&")}`;
+export function buildSearchSuffix(params: SearchParams): string {
+  return searchParamPairs(params)
+    .filter(([k]) => k !== "_count" && k !== "_offset")
+    .map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join("");
 }
 
 /**
@@ -104,7 +102,7 @@ export function buildSearchLinks(
 export async function searchResources(
   datasetId: string,
   resourceType: string,
-  query: Record<string, string>,
+  query: SearchParams,
   conn: Conn,
   state: AppState,
 ): Promise<Response> {
@@ -116,12 +114,12 @@ export async function searchResources(
 
   const [count, offset] = parsePaginationParams(query);
 
-  // generateSearchSql throws on unknown params — wrap as 400 (mirrors Rust .map_err(AppError::BadRequest))
+  // generateSearchSql throws on unsupported params — wrap as 400 (mirrors Rust .map_err(AppError::BadRequest))
   let searchWhere: string;
   try {
     searchWhere = generateSearchSql(state.searchParams, state.registry, resourceType, query);
   } catch (e) {
-    throw FhirError.badRequest(String(e));
+    throw FhirError.badRequest(e instanceof Error ? e.message : String(e));
   }
 
   const whereClause = searchWhere === ""

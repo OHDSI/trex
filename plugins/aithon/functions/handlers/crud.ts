@@ -22,7 +22,8 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
- * Stamp `id` and `meta` (`versionId`, `lastUpdated`) onto a FHIR resource JSON object.
+ * Stamp `id` and the server-managed `meta` fields (`versionId`, `lastUpdated`) onto a FHIR
+ * resource JSON object, keeping the other submitted `meta` elements.
  * No-op if `resource` is not a plain object.
  * Mirrors Rust: stamp_resource_meta
  */
@@ -35,10 +36,35 @@ export function stampResourceMeta(
   if (resource !== null && typeof resource === "object" && !Array.isArray(resource)) {
     resource["id"] = id;
     resource["meta"] = {
+      ...asObject(resource["meta"]),
       versionId: String(version),
       lastUpdated: now,
     };
   }
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+/**
+ * Keep the stored `meta.security`, `meta.tag` and `meta.profile` on an update that omits them.
+ * Mirrors Rust: retain_stored_meta
+ */
+export function retainStoredMeta(resource: Record<string, unknown>, storedRaw: string): void {
+  let stored: Record<string, unknown>;
+  try {
+    stored = asObject(asObject(JSON.parse(storedRaw))["meta"]);
+  } catch {
+    return;
+  }
+  const meta = { ...asObject(resource["meta"]) };
+  for (const key of ["security", "tag", "profile"]) {
+    if (meta[key] === undefined && stored[key] !== undefined) meta[key] = stored[key];
+  }
+  resource["meta"] = meta;
 }
 
 /**
@@ -361,6 +387,7 @@ export async function updateResource(
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 
   const resource = typeof body === "object" && body !== null ? { ...body } : {};
+  if (!isNew) retainStoredMeta(resource, currentRaw);
   stampResourceMeta(resource, id, newVersion, now);
 
   let rawJson: string;
