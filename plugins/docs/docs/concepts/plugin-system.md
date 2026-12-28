@@ -216,7 +216,7 @@ live re-scan. The one exception is `POST /trex/api/plugins/register` (admin
 only), which registers a single plugin directory immediately through
 `Plugins.registerFromPath`. The directory must lie under `DEVX_WORKSPACE_DIR`
 (default `/tmp/devx-workspaces`) or `/var/devx-workspaces`; devx uses this for
-its apps and re-registers them from `devx.apps` at every boot.
+its apps, and re-registers the ones an admin registered at every boot.
 
 ## Next steps
 
