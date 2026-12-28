@@ -921,7 +921,7 @@ try {
   console.error("[bootstrap] database_credential scope-constraint migration failed:", err);
 }
 
-// One-shot bootstrap: encrypt any database_credential rows that still hold a
+// Encrypt any database_credential rows that still hold a
 // plaintext password. Runs after core migrations so password_encrypted exists.
 try {
   const tableCheck = await pool.query(
@@ -930,28 +930,10 @@ try {
        AND column_name = 'password_encrypted'`,
   );
   if (tableCheck.rows.length > 0) {
-    const stale = await pool.query(
-      `SELECT id, password FROM trexdb.database_credential
-       WHERE password_encrypted IS NULL AND password IS NOT NULL`,
-    );
-    if (stale.rows.length > 0) {
-      const { encryptSecret } = await import("./auth/crypto.ts");
-      let migrated = 0;
-      for (const row of stale.rows) {
-        try {
-          const ct = await encryptSecret(row.password);
-          await pool.query(
-            `UPDATE trexdb.database_credential
-             SET password_encrypted = $1, password = NULL, "updatedAt" = NOW()
-             WHERE id = $2`,
-            [ct, row.id],
-          );
-          migrated++;
-        } catch (rowErr) {
-          console.error(`[bootstrap] failed to encrypt credential ${row.id}:`, rowErr);
-        }
-      }
-      console.log(`[bootstrap] Encrypted ${migrated}/${stale.rows.length} legacy database_credential password(s)`);
+    const { encryptPlaintextCredentials } = await import("./lib/database-credential.ts");
+    const { found, encrypted } = await encryptPlaintextCredentials(pool);
+    if (found > 0) {
+      console.log(`[bootstrap] Encrypted ${encrypted}/${found} plaintext database_credential password(s)`);
     }
   }
 } catch (err) {
