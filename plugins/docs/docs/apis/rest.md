@@ -63,7 +63,8 @@ The role model mirrors PostgREST:
 | GET / HEAD / POST | `/rest/v1/rpc/:fn` | Call a stored function. |
 | GET / HEAD | `/rest/v1/` | Generated OpenAPI spec for the exposed schema. |
 | OPTIONS | any | Allow-header info; CORS preflight. |
-| GET / HEAD | `/rest/v1/admin/live`, `/rest/v1/admin/ready`, `/rest/v1/admin/config` | Liveness, readiness (`503` until the schema cache has loaded), and the effective config as JSON (JWT secret redacted). |
+| GET / HEAD | `/rest/v1/admin/live`, `/rest/v1/admin/ready` | Liveness and readiness (`503` until the schema cache has loaded). No token needed. |
+| GET / HEAD | `/rest/v1/admin/config` | The effective config as JSON, with secret values redacted. Needs the service-role key or an admin's token. |
 
 ### Query features
 
