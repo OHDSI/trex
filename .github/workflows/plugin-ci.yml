@@ -717,10 +717,10 @@ jobs:
           sudo curl -sL https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bin/lein -o /usr/local/bin/lein
           sudo chmod +x /usr/local/bin/lein
           lein version
-      - name: Test JDBC session reuse and WebAPI concept search
+      - name: Test JDBC session reuse, WebAPI concept search and endpoint access
         if: matrix.PKGPATH == './plugins/bao'
         working-directory: plugins/bao/java
-        run: lein test trexsql.jdbc-session-pool-test trexsql.webapi.hana-search-test trexsql.webapi.concept-search-filter-test
+        run: lein test trexsql.jdbc-session-pool-test trexsql.webapi.hana-search-test trexsql.webapi.concept-search-filter-test trexsql.access-test trexsql.study-test trexsql.webapi.security-disabled-test
         env:
           LD_LIBRARY_PATH: /tmp/trexsql
           TREX_EXTENSIONS: none

@@ -85,6 +85,35 @@ SELECT trex_webapi_status();
 | `WEBAPI_NATIVE_ENABLED` | `true` | Core server: start WebAPI at boot. |
 | `WEBAPI_OIDC_WAIT_MS` | `180000` | Core server: how long to wait for OIDC discovery before starting anyway. |
 
+## Access to the cache and study endpoints
+
+WebAPI also serves `/WebAPI/trexsql/*`, which ATLAS uses for source caches, live
+cohort counts and study runs. Callers sign in to WebAPI, and WebAPI's own source
+permissions decide what they may do. A user has access to a source through a
+grant on it, or to every source through `read:source` or `write:source`; write
+access includes read access.
+
+| Endpoint | Needs |
+|----------|-------|
+| `GET {source}/cache/status` | Any signed-in user |
+| `POST {source}/cache/count`, `/cache/inclusion`, `/cache/table1`, `/circe/render`; `GET {source}/vocab/search`, `/study/status` | Read access to the source |
+| `POST` and `DELETE {source}/cache`; `DELETE {source}/cache/job`; `POST {source}/circe/execute`; `DELETE {source}/study/cancel` | Write access to the source |
+| `GET cache/jobs`, `cache/files`, `study/jobs` | Any signed-in user; lists only sources they may read |
+| `DELETE cache/files/{databaseCode}` | Write access to the source that owns the cache; `write:source` or `admin:source` for a cache no source owns |
+| `POST {source}/study/execute`, `POST study/env`, `GET study/envs` | `write:source` or `admin:source` |
+| `/WebAPI/trex/pythia/*` and proxies configured in `TREX_ROUTES` | Any signed-in user; with `TREX_WEBAPI_AUTH=true`, Pythia also needs the permission `trex:pythia` |
+
+A request without a login gets `401`, one without the permission `403`. A
+`databaseCode` other than the source's own needs the same access to the source
+that owns that cache, except on `cache/status`. Cache files are always kept in
+the configured cache directory; a `cachePath` in a request is ignored.
+
+If WebAPI runs without security, there are no users to check and these endpoints
+are open to every caller. That is the case only when no sign-in method
+(`security.auth.*.enabled`, for example `SECURITY_AUTH_DB_ENABLED`) is on and
+`security.allowAnonymousAccess` is `true`; WebAPI logs a warning at startup.
+Enable a sign-in method on any deployment that others can reach.
+
 ## Operational notes
 
 - **One instance per engine process.** The embedded WebAPI runs inside the
