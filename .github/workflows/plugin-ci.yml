@@ -10,7 +10,7 @@ on:
         options:
           - OHDSI/trex
       GIT_BRANCH_NAME:
-        description: Optional checkout override for a build-only run
+        description: Optional checkout override for a build-only run (unsigned, writes no caches)
         required: false
         type: string
       artifacttype:
@@ -57,6 +57,10 @@ env:
   GIT_BRANCH_NAME: ${{ github.event.inputs.GIT_BRANCH_NAME || github.event.pull_request.head.sha || github.sha }} # workflow_dispatch || pull_request || push
   GIT_REPO_FULL_NAME: ${{ github.event.inputs.GIT_REPO_FULL_NAME || github.event.pull_request.head.repo.full_name || github.event.repository.full_name }} # workflow_dispatch || pull_request || push
   NPM_ARTIFACT_TYPE: ${{ github.event.inputs.artifacttype || 'OSS-develop'}}
+  # 'true' when a dispatch builds other sources than the ref it was started on.
+  # Such a run is build-only: it writes no shared cache and gets no signing key.
+  # A branch name always counts, since expressions compare names ignoring case.
+  SOURCE_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && ((github.event.inputs.GIT_BRANCH_NAME != '' && github.event.inputs.GIT_BRANCH_NAME != github.sha) || (github.event.inputs.GIT_REPO_FULL_NAME != '' && github.event.inputs.GIT_REPO_FULL_NAME != github.repository)) }}
 
 jobs:
 
@@ -765,7 +769,9 @@ jobs:
       # develop's entries -- leaving the repo with *zero* reusable caches and
       # every Rust plugin compiling cold on every run. Branches restore from
       # develop via restore-keys, which is where the reuse actually comes from.
+      # Tag builds are released, so they build from source only.
       - name: Restore build cache
+        if: github.ref_type != 'tag'
         uses: actions/cache/restore@v4
         id: build-cache
         with:
@@ -781,13 +787,13 @@ jobs:
       # overcommitted the 10 GB quota by ~6 GB, so nothing survived and the one
       # entry that pays for itself (runtime, ~5.6 GB) was evicted every run.
       - name: Rust build cache
-        if: ${{ matrix.RUST_CACHE == true }}
+        if: ${{ matrix.RUST_CACHE == true && github.ref_type != 'tag' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ matrix.PKGPATH }}
           cache-on-failure: "true"
           # Same single-writer rule as the build cache above.
-          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ env.SOURCE_OVERRIDE != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
       - name: Configure @trex publish registry
         uses: actions/setup-node@v4
         with:
@@ -830,14 +836,14 @@ jobs:
       - name: Pack
         env:
           CI: true
-          DUCKDB_EXTENSION_SIGNING_KEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_KEY }}
+          DUCKDB_EXTENSION_SIGNING_KEY: ${{ env.SOURCE_OVERRIDE != 'true' && secrets.DUCKDB_EXTENSION_SIGNING_KEY || '' }}
         run: |
           cd ${{ matrix.PKGPATH }}
           npm pack
       # Counterpart to the restore above: only develop/main publish cache entries,
       # so PR runs can never evict the entries every branch restores from.
       - name: Save build cache
-        if: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.build-cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.SOURCE_OVERRIDE != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -1020,9 +1026,10 @@ jobs:
 
       # build-arm had no caching at all, so every arm64 plugin compiled cold on
       # every develop push (runtime ~18 min, db ~10 min). This job only runs on
-      # develop/main/release/dispatch/tags -- never on PRs -- so it is always a
-      # legitimate cache writer and needs no save-if gate.
+      # develop/main/release/dispatch/tags -- never on PRs -- so only tags and
+      # source overrides are kept from writing the cache.
       - name: Restore build cache (arm64)
+        if: github.ref_type != 'tag'
         uses: actions/cache/restore@v4
         id: build-cache-arm
         with:
@@ -1070,7 +1077,7 @@ jobs:
           mv build/release/extension/*/*.trex . 2>/dev/null || true
 
       - name: Save build cache (arm64)
-        if: ${{ steps.build-cache-arm.outputs.cache-hit != 'true' }}
+        if: ${{ env.SOURCE_OVERRIDE != 'true' && github.ref_type != 'tag' && steps.build-cache-arm.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -1197,7 +1204,7 @@ jobs:
       # because gha cache is charged against the same 10 GB Actions cache quota
       # the Rust caches already contend for.
       - name: Log in to GHCR (build cache)
-        if: github.repository == 'OHDSI/trex'
+        if: github.repository == 'OHDSI/trex' && env.SOURCE_OVERRIDE != 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -1209,9 +1216,12 @@ jobs:
         run: |
           # cache-from is best-effort: a missing/unauthorized ref just warns and
           # builds cold. Only develop/main publish, so PR runs cannot poison it.
-          CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          CACHE_ARGS=""
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             CACHE_ARGS="$CACHE_ARGS --cache-to type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
           fi
           docker buildx build \
@@ -1227,9 +1237,12 @@ jobs:
           CACHE_REF: ghcr.io/ohdsi/trex-buildcache:webapi-smoke-${{ matrix.arch }}
         run: |
           # The smoke image compiles its own Rust engine stage; same cache rules.
-          CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          CACHE_ARGS=""
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             CACHE_ARGS="$CACHE_ARGS --cache-to type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
           fi
           docker buildx build $CACHE_ARGS --load \
@@ -1427,7 +1440,7 @@ jobs:
           buildkitd-flags: --allow-insecure-entitlement network.host
 
       - name: Log in to GHCR (build cache)
-        if: github.repository == 'OHDSI/trex'
+        if: github.repository == 'OHDSI/trex' && env.SOURCE_OVERRIDE != 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -1442,9 +1455,13 @@ jobs:
         id: dcache
         run: |
           REF=ghcr.io/ohdsi/trex-buildcache:image-${{ matrix.arch }}
-          echo "from=type=registry,ref=$REF" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            echo "from=type=registry,ref=$REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "from=" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             echo "to=type=registry,ref=$REF,mode=max,ignore-error=true" >> "$GITHUB_OUTPUT"
           else
             echo "to=" >> "$GITHUB_OUTPUT"
@@ -1745,7 +1762,7 @@ jobs:
 
       - name: Sign extensions (no-op without DUCKDB_EXTENSION_SIGNING_KEY)
         env:
-          DUCKDB_EXTENSION_SIGNING_KEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_KEY }}
+          DUCKDB_EXTENSION_SIGNING_KEY: ${{ env.SOURCE_OVERRIDE != 'true' && secrets.DUCKDB_EXTENSION_SIGNING_KEY || '' }}
         run: |
           bash plugins/extension-ci-tools/extension_signing/sign-if-key.sh ./trex-artifacts
 
