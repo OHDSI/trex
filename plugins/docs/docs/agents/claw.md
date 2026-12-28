@@ -122,7 +122,7 @@ channel id the model passes.
 | Tool | Parameters | What it does |
 |---|---|---|
 | `askCodeAgent` | `message`, `app` (first call only), `attachments` | Sends a message to the thread's coder session (created on first use) and returns its reply. The app is fixed by the first call. Turn timeout 90 minutes. If the coder pauses on an approval, the gates are posted to the thread and the reply says the coder is paused. Auto-review results are appended (`Auto review approved N action(s)…`, `Blocked <tool>: <reason>`). |
-| `resolveCoderApproval` | `requestId`, `decision` (`approve`/`deny`) | Passes the team's decision to the paused coder and collects the rest of its turn. A second click reports that the decision was already recorded. |
+| `resolveCoderApproval` | `requestId`, `decision` (`approve`/`deny`) | Passes the team's decision to the paused coder and collects the rest of its turn. An approval is accepted only when a teammate pressed Approve for that request or typed it after the gate was posted. A second click reports that the decision was already recorded. |
 | `setCoderAutoMode` | `enabled` | Turns the coder's auto mode on or off for this thread. Only works when the message that started the current turn is a teammate's own `/trex auto on` or `/trex auto off`. |
 | `stopCoder` | none | Cancels the coder's running turn and denies its pending gate. Queued messages stay queued. |
 | `runReview` | `app`, `kind`, `probe` | Runs a devx review, see [Reviews](#reviews). |
@@ -165,8 +165,11 @@ The support-only tools are `getSupportTask`, `updateSupportTask`,
   Any devx provider works, including the `claude-code` engine.
 - **Approvals.** When the coder hits a gate, claw posts an amber `Coder needs
   approval: <tool>` embed per request:
-  - It shows a preview of the input and Approve/Deny buttons.
+  - It shows the full arguments and Approve/Deny buttons. Arguments too long
+    for the card are attached as a file, with a preview on the card.
   - A click resumes claw, which calls `resolveCoderApproval`.
+  - Typing `approve` or `deny` in the thread works too when only one gate is
+    waiting. With several, add the request id.
   - Unanswered gates time out after 30 minutes and count as denied.
   - Missed gates are recovered from `/pending-approval`.
   - Button clicks are subject to the same Discord allow-list.
