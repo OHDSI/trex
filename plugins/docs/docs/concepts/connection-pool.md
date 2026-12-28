@@ -58,13 +58,19 @@ statement, so connection-local state — temp tables, `PREPARE`/`DECLARE`,
 `ATTACH`, `SET`, `USE`, loaded extensions — behaves exactly as it would on a
 plain Postgres connection.
 
+When the session ends, its connection is reset before another session gets it:
+the current database and search path, session settings, variables, prepared
+statements and temporary objects. Attached databases, global settings and
+loaded extensions belong to the engine and stay.
+
 To keep this cheap, the pool tracks a per-session **dirty** flag. A coarse
-substring check (`sql_may_dirty_session` in `plugins/pool/src/lib.rs`) marks a
-session dirty whenever a statement *might* leave non-replayable state behind
-(`TEMP`, `PREPARE`, `DECLARE`, `ATTACH`, `SET `, `USE `, `INSTALL`, `LOAD`, …).
-Only dirty sessions pay for the expensive catalog-cleanup pass when they're
-returned to the pool; a clean session only gets a `ROLLBACK`, so the common
-read/`BEGIN`/`INSERT`/`COMMIT` hot path skips the cleanup. Concurrency between
+keyword check (`sql_may_dirty_session` in `plugins/pool/src/session_reset.rs`)
+marks a session dirty whenever a statement *might* leave state behind
+(`TEMP`, `PREPARE`, `DECLARE`, `ATTACH`, `SET`, `USE`, `PRAGMA`, `LOAD`, …).
+Only dirty sessions pay for the reset; a clean session only gets a `ROLLBACK`,
+so the common read/`BEGIN`/`INSERT`/`COMMIT` hot path skips it. A connection
+whose reset fails is set aside and retried when the pool runs out of
+connections. Concurrency between
 sessions is whatever the engine itself provides for separate connections to
 one database — the pool adds no write serialization of its own.
 

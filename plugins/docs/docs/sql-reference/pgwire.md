@@ -46,7 +46,10 @@ SELECT trex_pgwire_start('0.0.0.0', 5432, 'mypassword', '');
 When a client connects with a database name that matches an entry's `id`,
 statements are routed through the [hana extension](hana) for `dialect: "hana"`
 entries (using the `Admin` credential), and the session switches to that
-database for any other dialect.
+database for any other dialect. If HANA rejects a statement the client gets the
+HANA error; only catalog queries (`pg_catalog`, `information_schema`, …) and
+`SELECT`s that read no table, such as `SELECT 1` or `SELECT version()`, are
+answered by the engine instead.
 
 :::note
 `start_pgwire_server` is a deprecated alias for this function.
@@ -131,8 +134,11 @@ SCRAM-SHA-256 against the single password passed to `trex_pgwire_start`.
 ## Connection Pool & Session Pinning
 
 The pgwire server backs every client connection with a session from the shared
-pool extension. Three behaviors are worth knowing:
+pool extension. A few behaviors are worth knowing:
 
+- **Leased at login.** A connection gets its session once it has logged in. If the
+  pool has none within `TREX_POOL_LEASE_TIMEOUT_MS`, the first statement fails
+  with SQLSTATE `53300` and the connection closes.
 - **Default database.** Sessions inherit the pgwire process's default catalog at
   pool initialization time. With the default compose stack that catalog is
   `memory`. You can switch with `SET search_path` / `USE <db>` mid-session, or
@@ -148,6 +154,24 @@ pool extension. Three behaviors are worth knowing:
 These mechanics are transparent — `psql` and JDBC drivers see a normal Postgres
 session. They matter if you're benchmarking pool sizing or debugging "lost"
 session-local state across statements.
+
+## Prepared Statements & Parameters
+
+Drivers that use the extended query protocol (pgJDBC, node-postgres with
+parameters, psycopg 3, asyncpg) can prepare, describe and execute statements.
+Describing a statement never runs it.
+
+- **Parameters.** `$1`, `$2`, … take the type the driver declares, else the type
+  the engine infers, else `text`. Text and binary values are accepted for
+  scalar types; binary arrays are not. Add a cast (`$1::date`) where nothing else
+  settles the type.
+- **Results** are available in text and binary format.
+- **One statement at a time.** Several statements separated by `;` need the
+  simple protocol, as in PostgreSQL.
+- **`trex_db_query`** runs its query to find out the columns, so it cannot be
+  described: call it through the simple protocol (`preferQueryMode=simple` in
+  pgJDBC, no parameters in node-postgres).
+- Parameters are not supported on connections routed to HANA.
 
 ## Supported Data Types
 
