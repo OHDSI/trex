@@ -8,7 +8,15 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildPostgresAttachSql, buildPostgresSecretSql, postgresSecretName, redactSecrets } from "ext:trex/redact.js";
+import {
+	attachDatabricks,
+	buildPostgresAttachSql,
+	buildPostgresSecretSql,
+	createAttachBackoff,
+	extraFields,
+	postgresSecretName,
+	redactSecrets
+} from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 import { createSqlRender } from "ext:trex/sqlrender.js";
 import { bindLists } from "ext:trex/query_params.js";
@@ -114,6 +122,7 @@ export class DatabaseManager {
 	get sqlrender() { return sqlrender; }
 
 	static #dbm;
+	#databricksBackoff = createAttachBackoff(5 * 60 * 1000);
 
 	#contructor() {}
 
@@ -177,6 +186,23 @@ export class DatabaseManager {
         );
 	}
 
+	#add_databricks(name, credentials) {
+		// Preinstalled in the image; install only when LOAD fails (e.g. a dev build).
+		try {
+			op_execute_query("memory","LOAD databricks",[]);
+		} catch (_e) {
+			op_execute_query("memory","INSTALL databricks FROM community",[]);
+			op_execute_query("memory","LOAD databricks",[]);
+		}
+		// One session for all of it: op_execute_query gives each non-SELECT its own.
+		const sid = op_create_session();
+		try {
+			attachDatabricks((sql) => JSON.parse(op_execute_query_session(sid, "memory", sql, [])), name, credentials);
+		} finally {
+			op_destroy_session(sid);
+		}
+	}
+
 	#add_duckdb(
 		name
     ) {
@@ -219,6 +245,30 @@ export class DatabaseManager {
 						const pub = this.getPublications();
 						pub[key] = true;
 						this.#setPublications(pub);
+					}
+				} else if (c.dialect == 'databricks') {
+					console.log(`TREX ADD DATABRICKS ${c.id}`)
+					const key = `${c.id}`
+					const extra = extraFields(c.extra ?? c.db_extra);
+					const connection = {
+						host: c.host,
+						catalog: c.name,
+						warehouse: extra.warehouse ?? extra.warehouseId,
+						user: adminCredentials?.username,
+						secret: adminCredentials?.password,
+					};
+					if(!(key in this.getPublications()) && !this.#databricksBackoff.shouldSkip(key, connection)) {
+						// A failure must not keep the local `<id>` catalog below from being attached.
+						try {
+							this.#add_databricks(`${key}__srcdb`, connection);
+							this.#databricksBackoff.succeeded(key);
+							const pub = this.getPublications();
+							pub[key] = true;
+							this.#setPublications(pub);
+						} catch(e) {
+							this.#databricksBackoff.failed(key, connection);
+							console.log(`TREX WARN: failed to attach databricks source ${key}: ${redactSecrets(e?.message ?? String(e))}`);
+						}
 					}
 				} else {
 					console.log(`TREX DB NOT SUPPORTED ${c.id}`)

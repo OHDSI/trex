@@ -1,3 +1,5 @@
+import { DATABRICKS_LIMITS } from "../../lib/trex-db.ts";
+
 const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const MAX_IDENTIFIER_LEN = 128;
 // `${id}__srcdb` must also fit within MAX_IDENTIFIER_LEN; reserve the suffix length.
@@ -59,7 +61,9 @@ export function redactSecrets(text: string): string {
     );
   }
   // Snowflake: PRIVATE_KEY '-----BEGIN ...', PRIVATE_KEY_PASSPHRASE 'pp'.
-  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('[^']*'|"[^"]*")/gi, "$1[REDACTED]");
+  out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
+  // Databricks: TOKEN 'dapi...', CLIENT_SECRET '...' (space-separated, no `=`).
+  out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)('(?:[^']|'')*'|"[^"]*")/gi, "$1[REDACTED]");
   // BigQuery: SERVICE_ACCOUNT_JSON '{...}', with '' escapes inside the literal.
   out = out.replace(/(SERVICE_ACCOUNT_JSON\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
   // URI userinfo: scheme://user:secret@host
@@ -121,7 +125,7 @@ export async function ensureCacheAttached(
 
 export interface SourceCredential {
   id: string;
-  dialect: "postgres" | "bigquery" | "snowflake" | string;
+  dialect: "postgres" | "bigquery" | "snowflake" | "databricks" | string;
   host: string;
   port?: number;
   name: string;
@@ -157,6 +161,20 @@ export function extraFields(dbExtra: unknown): Record<string, unknown> {
     return inner as Record<string, unknown>;
   }
   return extra as Record<string, unknown>;
+}
+
+/**
+ * Databricks extras from `extra`: `warehouse` = SQL warehouse id (required).
+ * Credentials stay in the normal columns: host = workspace host,
+ * databaseName = Unity Catalog catalog, username "token" + password = personal
+ * access token, or username = service-principal client id + password = client secret.
+ */
+export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse"> {
+  // deno-lint-ignore no-explicit-any
+  const extra: any = extraFields(dbExtra);
+  // Stored JSON may hold a number; sqlQuote needs a string.
+  const warehouse = extra.warehouse ?? extra.warehouseId;
+  return { warehouse: warehouse == null ? undefined : String(warehouse) };
 }
 
 export function snowflakeExtrasFromRow(dbExtra: unknown): Pick<
@@ -358,6 +376,61 @@ export async function ensureSourceAttached(
     await opts.exec(
       `ATTACH IF NOT EXISTS '' AS ${alias} (TYPE snowflake, SECRET ${secretName}, READ_ONLY)`,
     );
+    return true;
+  }
+  if (dialect === "databricks") {
+    // Community `databricks` extension (altertable-ai/duckdb-databricks): one
+    // ATTACH = one Unity Catalog catalog, through the SQL Statement Execution API
+    // of a SQL warehouse. Attached WRITABLE (no READ_ONLY), like postgres: d2e
+    // writes cohort / DC results to the source via `<id>__srcdb` (#3142).
+    if (!c.warehouse) {
+      throw new Error(`databricks source ${c.id} has no SQL warehouse id in extra`);
+    }
+    if (!c.adminPassword) {
+      throw new Error(`databricks source ${c.id} has no token or client secret`);
+    }
+    // Not autoloaded (community extension): preinstalled in the image, else install.
+    try {
+      await opts.exec("LOAD databricks");
+    } catch (_e) {
+      await opts.exec("INSTALL databricks FROM community");
+      await opts.exec("LOAD databricks");
+    }
+    const user = (c.adminUsername ?? "").trim();
+    if (!user) {
+      throw new Error(`databricks source ${c.id} has no username ('token' for a PAT, or the client id)`);
+    }
+    const secretName = `${alias}_secret`;
+    const parts = [
+      `TYPE databricks`,
+      `HOST '${sqlQuote(c.host)}'`,
+      `WAREHOUSE_ID '${sqlQuote(c.warehouse)}'`,
+    ];
+    // Same convention as the Databricks JDBC driver: user "token" = PAT.
+    if (user.toLowerCase() === "token") {
+      parts.push(`TOKEN '${sqlQuote(c.adminPassword)}'`);
+    } else {
+      parts.push(`CLIENT_ID '${sqlQuote(user)}'`, `CLIENT_SECRET '${sqlQuote(c.adminPassword)}'`);
+    }
+    // The ATTACH is synchronous and by default waits without limit for a stopped
+    // warehouse. Limit it, then put back the previous values (RESET would drop an
+    // operator's SET GLOBAL). Needs an exec that keeps one session.
+    const keys = Object.keys(DATABRICKS_LIMITS) as Array<keyof typeof DATABRICKS_LIMITS>;
+    const rows = await opts.exec(
+      `SELECT ${keys.map((k) => `current_setting('${k}') AS ${k}`).join(", ")}`,
+    ) as Array<Record<string, unknown>>;
+    try {
+      for (const k of keys) await opts.exec(`SET ${k} = ${DATABRICKS_LIMITS[k]}`);
+      await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
+      await opts.exec(
+        `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName})`,
+      );
+    } finally {
+      // Dropped like the postgres secret. The catalog keeps its own copy, so a
+      // rotated token or client secret takes effect only after a Trex restart.
+      await opts.exec(`DROP SECRET IF EXISTS ${secretName}`);
+      for (const k of keys) await opts.exec(`SET ${k} = ${Number(rows[0][k])}`);
+    }
     return true;
   }
   if (dialect === "hana") {

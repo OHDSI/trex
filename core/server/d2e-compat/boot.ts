@@ -50,6 +50,7 @@ import {
   hanaExtrasFromRow,
   normalizeDialect,
   redactSecrets,
+  databricksExtrasFromRow,
   snowflakeExtrasFromRow,
   type ExecFn,
   type SourceCredential,
@@ -290,6 +291,7 @@ export async function d2eBoot(): Promise<void> {
         adminUsername: row.cred_username,
         adminPassword,
         ...(row.dialect === "snowflake" ? snowflakeExtrasFromRow(row.extra) : {}),
+        ...(normalizeDialect(row.dialect) === "databricks" ? databricksExtrasFromRow(row.extra) : {}),
         ...(normalizeDialect(row.dialect) === "hana" ? hanaExtrasFromRow(row.extra) : {}),
       });
     }
@@ -324,12 +326,13 @@ export async function d2eBoot(): Promise<void> {
       );
     }
 
-    // One session per statement: the HANA attaches below outlive this block.
     const attachExec: ExecFn = (sql) => withTrexDb("memory", (conn) => conn.execute(sql, []));
 
     const attachConnection = async (c: SourceCredential) => {
       try {
-        await ensureAttached({ connections: [c] }, { exec: attachExec });
+        // One session per source: databricks limits its ATTACH with SETs.
+        await withTrexDb("memory", (conn) =>
+          ensureAttached({ connections: [c] }, { exec: (sql) => conn.execute(sql, []) }));
       } catch (e) {
         // redactSecrets: the postgres ATTACH embeds the decrypted password and
         // DuckDB echoes the whole DSN back in its connection errors.

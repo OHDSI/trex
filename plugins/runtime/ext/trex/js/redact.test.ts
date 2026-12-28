@@ -1,5 +1,13 @@
 import { assertEquals } from "jsr:@std/assert";
-import { buildPostgresAttachSql, buildPostgresSecretSql, redactSecrets } from "./redact.js";
+import {
+  attachDatabricks,
+  buildDatabricksAttachSql,
+  buildPostgresAttachSql,
+  buildPostgresSecretSql,
+  createAttachBackoff,
+  extraFields,
+  redactSecrets,
+} from "./redact.js";
 
 const PEM = "-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n";
 
@@ -159,4 +167,83 @@ Deno.test("an unquoted password is redacted up to the next whitespace", () => {
     redactSecrets("host=h password=Zq;a,b)c'd\"e@f=gZq dbname=d"),
     "host=h password=[REDACTED] dbname=d",
   );
+});
+
+Deno.test("databricks attach uses a PAT when the user is 'token'", () => {
+  const [secret, attach] = buildDatabricksAttachSql(
+    "dbx__srcdb",
+    { host: "h.cloud.databricks.com", catalog: "work'space", warehouse: "w1", user: "token", secret: "dapi1" },
+  );
+  assertEquals(
+    secret,
+    "CREATE OR REPLACE SECRET dbx__srcdb_secret (TYPE databricks, HOST 'h.cloud.databricks.com', WAREHOUSE_ID 'w1', TOKEN 'dapi1')",
+  );
+  assertEquals(attach, "ATTACH IF NOT EXISTS 'work''space' AS dbx__srcdb (TYPE databricks, SECRET dbx__srcdb_secret)");
+});
+
+Deno.test("databricks attach uses client id + secret for a service principal", () => {
+  const [secret, attach] = buildDatabricksAttachSql(
+    "d__srcdb",
+    { host: "h", catalog: "c", warehouse: "w", user: "sp-id", secret: "sp-secret" },
+  );
+  assertEquals(secret.endsWith("CLIENT_ID 'sp-id', CLIENT_SECRET 'sp-secret')"), true);
+  assertEquals(attach.endsWith("SECRET d__srcdb_secret)"), true);
+});
+
+Deno.test("databricks attach refuses a source without a warehouse, a secret or a username", () => {
+  let threw = 0;
+  for (const c of [{ user: "token", secret: "p" }, { user: "token", warehouse: "w" }, { warehouse: "w", secret: "p" }]) {
+    try { buildDatabricksAttachSql("d", { host: "h", catalog: "c", ...c }); } catch { threw++; }
+  }
+  assertEquals(threw, 3);
+});
+
+Deno.test("a databricks secret's token and client secret are redacted", () => {
+  const out = redactSecrets("CREATE SECRET s (TYPE databricks, TOKEN 'dapi1', CLIENT_ID 'id', CLIENT_SECRET 'x''y')");
+  assertEquals(out, "CREATE SECRET s (TYPE databricks, TOKEN '[REDACTED]', CLIENT_ID 'id', CLIENT_SECRET '[REDACTED]')");
+});
+
+Deno.test("extraFields unwraps the portal's Internal wrapper and parses strings", () => {
+  assertEquals(extraFields({ Internal: { warehouse: "w" } }), { warehouse: "w" });
+  assertEquals(extraFields('{"warehouse":"w"}'), { warehouse: "w" });
+  assertEquals(extraFields(null), {});
+});
+
+Deno.test("a failed databricks attach drops the secret and restores the limits", () => {
+  const calls: string[] = [];
+  const run = (sql: string) => {
+    calls.push(sql);
+    if (sql.startsWith("ATTACH")) throw new Error("no warehouse");
+    return sql.startsWith("SELECT")
+      ? [{ dbx_statement_timeout_ms: 7, dbx_http_timeout_ms: "8", dbx_http_retries: 9 }]
+      : [];
+  };
+  let message = "";
+  try {
+    attachDatabricks(run, "d__srcdb", { host: "h", catalog: "c", warehouse: "w", user: "token", secret: "p" });
+  } catch (e) {
+    message = (e as Error).message;
+  }
+  assertEquals(message, "no warehouse");
+  assertEquals(calls.slice(-4), [
+    "DROP SECRET IF EXISTS d__srcdb_secret",
+    "SET dbx_statement_timeout_ms = 7",
+    "SET dbx_http_timeout_ms = 8",
+    "SET dbx_http_retries = 9",
+  ]);
+});
+
+Deno.test("attach backoff skips an unchanged failed source until it expires", () => {
+  let now = 0;
+  const backoff = createAttachBackoff(1000, () => now);
+  assertEquals(backoff.shouldSkip("a", { host: "h" }), false);
+  backoff.failed("a", { host: "h" });
+  assertEquals(backoff.shouldSkip("a", { host: "h" }), true);
+  assertEquals(backoff.shouldSkip("a", { host: "h2" }), false);
+  assertEquals(backoff.shouldSkip("b", { host: "h" }), false);
+  now = 1000;
+  assertEquals(backoff.shouldSkip("a", { host: "h" }), false);
+  now = 0;
+  backoff.succeeded("a");
+  assertEquals(backoff.shouldSkip("a", { host: "h" }), false);
 });

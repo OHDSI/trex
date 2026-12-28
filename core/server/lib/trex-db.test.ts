@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert";
-import { withTrexDb } from "./trex-db.ts";
+import { listAllCatalogs, withTrexDb } from "./trex-db.ts";
 
 function stubTrex(opts: { closeThrows?: boolean } = {}) {
   const events: string[] = [];
@@ -42,6 +42,18 @@ Deno.test("a failing close hides neither the result nor the original error", asy
   stubTrex({ closeThrows: true });
   assertEquals(await withTrexDb("memory", (conn) => conn.execute("a", [])), [{ n: 1 }]);
   await assertRejects(() => withTrexDb("memory", (conn) => conn.execute("bad", [])), Error, "query failed");
+});
+
+Deno.test("listAllCatalogs limits the databricks lookups in the session of the listing", async () => {
+  const events = stubTrex();
+  await listAllCatalogs("list");
+  assertEquals(events.slice(2), [
+    "SET dbx_statement_timeout_ms = 30000",
+    "SET dbx_http_timeout_ms = 15000",
+    "SET dbx_http_retries = 1",
+    "list",
+    "close",
+  ]);
 });
 
 // Besides the helper, these close their handle in a `finally` of their own.

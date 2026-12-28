@@ -1,5 +1,10 @@
 import { assertEquals } from "jsr:@std/assert";
-import { applyBigQueryPlan, planBigQueryCredentials } from "./dbm-sync.ts";
+import {
+  applyBigQueryPlan,
+  planBigQueryCredentials,
+  scheduleDatabricksRetries,
+  unattachedDatabricksSources,
+} from "./dbm-sync.ts";
 
 const key = (email: string) => ({
   type: "service_account",
@@ -106,4 +111,55 @@ Deno.test("the ADC file is removed once no bigquery source has a key", async () 
     remove: () => { removed = true; },
   });
   assertEquals(removed, true);
+});
+
+const dbxCred = (id: string) => ({
+  id,
+  dialect: "databricks",
+  host: "h",
+  port: 443,
+  name: "cat",
+  extra: { Internal: { warehouse: 12 } },
+  credentials: [{ userScope: "Admin", username: "token", password: "p" }],
+});
+
+Deno.test("only databricks sources without a publication are retried", () => {
+  const sources = unattachedDatabricksSources(
+    [dbxCred("a"), dbxCred("b"), { ...dbxCred("pg"), dialect: "postgres" }, { ...dbxCred("c"), credentials: [] }],
+    { b: true },
+  );
+  assertEquals(sources, [{
+    id: "a",
+    dialect: "databricks",
+    host: "h",
+    port: 443,
+    name: "cat",
+    adminUsername: "token",
+    adminPassword: "p",
+    warehouse: "12",
+  }]);
+});
+
+Deno.test("databricks is retried while its warehouse starts, but not after another error", async () => {
+  const run = async (errors: string[]) => {
+    let calls = 0;
+    scheduleDatabricksRetries(unattachedDatabricksSources([dbxCred("a")], {}), () => {
+      const e = errors[calls++];
+      return e ? Promise.reject(new Error(e)) : Promise.resolve();
+    }, [1, 1, 1]);
+    await new Promise((r) => setTimeout(r, 60));
+    return calls;
+  };
+  const slow = "IO Error: Databricks statement timed out after 30000 ms and was canceled";
+  assertEquals(await run([slow]), 2);
+  assertEquals(await run([slow, slow, slow, slow]), 3);
+  assertEquals(await run(["Databricks transport error during submit"]), 1);
+});
+
+Deno.test("a new sync replaces the pending databricks retries", async () => {
+  let calls = 0;
+  scheduleDatabricksRetries(unattachedDatabricksSources([dbxCred("a")], {}), () => Promise.resolve(calls++), [5]);
+  scheduleDatabricksRetries([], () => Promise.resolve(calls++), [5]);
+  await new Promise((r) => setTimeout(r, 30));
+  assertEquals(calls, 0);
 });

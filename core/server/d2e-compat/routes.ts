@@ -62,6 +62,7 @@ import {
   normalizeDialect,
   parseAttachBody,
   redactSecrets,
+  databricksExtrasFromRow,
   snowflakeExtrasFromRow,
   type ExecFn,
   type SourceCredential,
@@ -670,6 +671,7 @@ export function mountD2eRoutes(app: Express): void {
             adminUsername: isBigQuery ? "" : row.username!,
             adminPassword: isBigQuery ? "" : await decryptSecret(row.password_encrypted!),
             ...(normalizeDialect(row.dialect) === "snowflake" ? snowflakeExtrasFromRow(row.extra) : {}),
+            ...(normalizeDialect(row.dialect) === "databricks" ? databricksExtrasFromRow(row.extra) : {}),
             ...(isBigQuery ? { googleCredentials: bigqueryCredentialsFromRow(row.extra) } : {}),
             ...(normalizeDialect(row.dialect) === "hana" ? hanaExtrasFromRow(row.extra) : {}),
           };

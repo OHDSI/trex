@@ -23,6 +23,8 @@ export function redactSecrets(text) {
 	// core/server/d2e-compat/lib/attach.ts redactSecrets.
 	out = out.replace(/(PRIVATE_KEY(?:_PASSPHRASE)?\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
 	out = out.replace(/(SERVICE_ACCOUNT_JSON\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
+	// Databricks secret: TOKEN '<pat>' / CLIENT_SECRET '<secret>'.
+	out = out.replace(/(\b(?:TOKEN|CLIENT_SECRET)\s+)'(?:[^']|'')*'/gi, "$1'[REDACTED]'");
 	// URI userinfo: scheme://user:secret@host  ->  scheme://user:[REDACTED]@host. Up to the last '@', as a
 	// password may contain one.
 	out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^:/?#\s]+:)(\S+)(@)/gi, '$1[REDACTED]$3');
@@ -60,4 +62,79 @@ export function buildPostgresAttachSql(name, { host, port, databaseName, user })
 		.map(([key, value]) => `${key}=${libpqQuote(value)}`)
 		.join(" ");
 	return `ATTACH IF NOT EXISTS '${conninfo.replace(/'/g, "''")}' AS ${name} (TYPE postgres, SECRET ${postgresSecretName(name)})`;
+}
+
+function sqlLiteral(value) {
+	return `'${String(value ?? "").replace(/'/g, "''")}'`;
+}
+
+// Fields of the trexdb `extra` jsonb. The portal saves it as {Internal: {...}}; rows written straight through the
+// API hold the fields unwrapped
+export function extraFields(dbExtra) {
+	let extra = dbExtra ?? {};
+	if (typeof extra === "string") {
+		try { extra = JSON.parse(extra || "{}"); } catch { return {}; }
+	}
+	if (!extra || typeof extra !== "object") return {};
+	const inner = extra.Internal;
+	if (inner && typeof inner === "object" && Object.keys(inner).length > 0) return inner;
+	return extra;
+}
+
+// Bounds one ATTACH, which is synchronous: a stopped warehouse may take 30s to start, an unreachable host fails after
+// two 15s requests (a healthy submit answers within 10s). Same values as DATABRICKS_LIMITS in
+// core/server/lib/trex-db.ts.
+const DATABRICKS_LIMITS = { dbx_statement_timeout_ms: 30000, dbx_http_timeout_ms: 15000, dbx_http_retries: 1 };
+
+// The secret and ATTACH of a databricks source. Attached writable, like postgres.
+export function buildDatabricksAttachSql(name, { host, catalog, warehouse, user, secret }) {
+	if (!warehouse) throw new Error(`databricks source ${name} has no SQL warehouse id in extra`);
+	if (!secret) throw new Error(`databricks source ${name} has no token or client secret`);
+	const login = String(user ?? "").trim();
+	if (!login) throw new Error(`databricks source ${name} has no username ('token' for a PAT, or the client id)`);
+	const secretName = `${name}_secret`;
+	const parts = ["TYPE databricks", `HOST ${sqlLiteral(host)}`, `WAREHOUSE_ID ${sqlLiteral(warehouse)}`];
+	if (login.toLowerCase() === "token") {
+		parts.push(`TOKEN ${sqlLiteral(secret)}`);
+	} else {
+		parts.push(`CLIENT_ID ${sqlLiteral(login)}`, `CLIENT_SECRET ${sqlLiteral(secret)}`);
+	}
+	return [
+		`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`,
+		`ATTACH IF NOT EXISTS ${sqlLiteral(catalog)} AS ${name} (TYPE databricks, SECRET ${secretName})`,
+	];
+}
+
+// Attach a databricks source. `run` must execute every statement in one session, or the limits are gone before the
+// ATTACH. The secret is dropped once attached, as for postgres: the catalog keeps its own copy.
+export function attachDatabricks(run, name, credentials) {
+	const [secretSql, attachSql] = buildDatabricksAttachSql(name, credentials);
+	const keys = Object.keys(DATABRICKS_LIMITS);
+	const [previous] = run(`SELECT ${keys.map((k) => `current_setting('${k}') AS ${k}`).join(", ")}`);
+	try {
+		for (const k of keys) run(`SET ${k} = ${DATABRICKS_LIMITS[k]}`);
+		run(secretSql);
+		run(attachSql);
+	} finally {
+		run(`DROP SECRET IF EXISTS ${name}_secret`);
+		for (const k of keys) run(`SET ${k} = ${Number(previous[k])}`);
+	}
+}
+
+// Remembers failed attaches, so that a registry write does not wait again for a source that just failed. A changed
+// connection is tried at once.
+export function createAttachBackoff(ms, now = Date.now) {
+	const failures = new Map();
+	return {
+		shouldSkip(id, connection) {
+			const f = failures.get(id);
+			return !!f && f.connection === JSON.stringify(connection) && now() - f.at < ms;
+		},
+		failed(id, connection) {
+			failures.set(id, { connection: JSON.stringify(connection), at: now() });
+		},
+		succeeded(id) {
+			failures.delete(id);
+		},
+	};
 }

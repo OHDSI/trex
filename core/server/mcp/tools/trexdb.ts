@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { withTrexDb } from "../../lib/trex-db.ts";
+import { listAllCatalogs, withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerTrexdbTools(server: McpServer) {
   server.tool(
@@ -34,7 +34,7 @@ export function registerTrexdbTools(server: McpServer) {
     {},
     async () => {
       try {
-        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_schemas()", []));
+        const result = await listAllCatalogs("SELECT * FROM duckdb_schemas()");
         const rows = result?.rows || result || [];
         const schemas = rows.map((r: any) => ({
           databaseName: r.database_name || r[0] || "",
@@ -58,7 +58,7 @@ export function registerTrexdbTools(server: McpServer) {
     },
     async ({ databaseName, schemaName }) => {
       try {
-        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_tables()", []));
+        const result = await listAllCatalogs("SELECT * FROM duckdb_tables()");
         const rows = result?.rows || result || [];
         let tables = rows.map((r: any) => ({
           databaseName: r.database_name || r[0] || "",
