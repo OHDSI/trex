@@ -15,12 +15,14 @@ const router = Router();
 // or array — failing the request here with `Unexpected token '2', "2" is not valid
 // JSON` before it ever reaches WebAPI, so tag assignment never persisted.
 //
-// Edge functions are the exception: they get the body as it was sent (a webhook
-// signature covers the exact bytes), so the stream is left for their invoker.
+// Edge functions and storage are the exception: they get the body as it was sent
+// (a webhook signature covers the exact bytes, an uploaded file must keep its
+// own), so the stream is left for their handlers.
 const parseJson = express.json({ limit: "50mb", strict: false });
-const EDGE_FUNCTIONS_PREFIX = `${BASE_PATH}/functions/v1/`.toLowerCase();
+const RAW_BODY_PREFIXES = [`${BASE_PATH}/functions/v1/`, `${BASE_PATH}/storage/v1/`].map((p) => p.toLowerCase());
 router.use((req, res, next) => {
-  if (req.path.toLowerCase().startsWith(EDGE_FUNCTIONS_PREFIX)) return next();
+  const path = req.path.toLowerCase();
+  if (RAW_BODY_PREFIXES.some((prefix) => path.startsWith(prefix))) return next();
   parseJson(req, res, next);
 });
 

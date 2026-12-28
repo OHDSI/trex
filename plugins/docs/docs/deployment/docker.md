@@ -232,6 +232,27 @@ starts gossip, and starts each entry in the `extensions` array for its
 - **pgwire** (on `trex-server`) — Postgres wire protocol on `:5432` (published as
   host `:5433`).
 
+### Uploaded files
+
+Files uploaded through the [Storage API](../apis/storage) are kept on the
+`storage-data` volume, mounted at `/usr/src/data/storage`. Earlier versions kept
+them in `/tmp/storage` inside the container, which is lost when the container is
+recreated. To keep those files, copy them out **before** upgrading:
+
+```bash
+docker compose cp trex-server:/tmp/storage/. ./storage-backup
+```
+
+Then upgrade, and copy them onto the volume:
+
+```bash
+docker compose up -d
+docker compose cp ./storage-backup/. trex-server:/usr/src/data/storage
+docker compose exec -u root trex-server chown -R node:node /usr/src/data/storage
+```
+
+The service is called `trex` in `docker-compose.dev.yml`.
+
 ## Dockerfile
 
 The image is built in multiple stages:

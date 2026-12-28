@@ -31,6 +31,7 @@ import { approveApp, registerApprovedApps, resolveAppDir } from "./plugin/app-re
 import { addPluginRoutes } from "./routes/plugin.ts";
 import { functionsRouter } from "./routes/functions.ts";
 import { cliLoginRouter } from "./routes/cli-login.ts";
+import { defaultStorageBody, readStorageBody } from "./storage-body.ts";
 import { nativeIdpEnabled } from "./auth/native-idp.ts";
 import { rolesRouter } from "./auth/roles-api.ts";
 import { federationAdminRouter } from "./auth/federation/admin-api.ts";
@@ -720,10 +721,10 @@ app.all(
 // Supabase-compatible /storage/v1/* route — calls storage worker directly.
 // Bypasses pluginAuthz because Supabase Storage handles its own JWT auth
 // (required for public bucket access without a Bearer token).
-// Use express.raw() to capture the raw body before any middleware consumes it.
+// cliLoginRouter's JSON parser skips this path, so the body can be read as it was sent.
 // The body cap follows the worker's FILE_SIZE_LIMIT so uploads up to that size reach it.
 const STORAGE_BODY_LIMIT = Number(Deno.env.get("STORAGE_FILE_SIZE_LIMIT")) || 50 * 1024 * 1024;
-app.all(`${BASE_PATH}/storage/v1/*`, express.raw({ type: "*/*", limit: STORAGE_BODY_LIMIT }), async (req, res) => {
+app.all(`${BASE_PATH}/storage/v1/*`, async (req, res) => {
   const handler = fnmap["@trex/storage/supabase-storage/functions"];
   if (!handler) {
     res.status(503).json({ error: "Storage plugin not loaded" });
@@ -748,21 +749,15 @@ app.all(`${BASE_PATH}/storage/v1/*`, express.raw({ type: "*/*", limit: STORAGE_B
     // legacy JWTs itself.
     await translateSbHeaders(headers);
 
-    let body: Blob | undefined;
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      // req.body may already be a parsed object: cliLoginRouter's express.json() short-circuits express.raw().
-      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-        body = new Blob([req.body]);
-      } else if (req.body && typeof req.body === "object" && Object.keys(req.body).length > 0) {
-        body = new Blob([JSON.stringify(req.body)], { type: "application/json" });
-        headers.set("content-type", "application/json");
-      } else if (storagePath.startsWith("/storage-api/object/list/")) {
-        // Supabase CLI sends POST to /object/list/ with empty body — inject defaults
-        body = new Blob([JSON.stringify({ prefix: "", limit: 100, offset: 0 })], { type: "application/json" });
-        headers.set("content-type", "application/json");
-      } else if (headers.get("content-type")?.includes("application/json")) {
-        body = new Blob(["{}"], { type: "application/json" });
-      }
+    const sent = await readStorageBody(req, STORAGE_BODY_LIMIT);
+    if (sent === null) {
+      const message = "The object exceeded the maximum allowed size";
+      res.status(413).json({ statusCode: "413", error: "Payload too large", message });
+      return;
+    }
+    let body: Uint8Array | string | undefined = sent.length > 0 ? sent : undefined;
+    if (!body && (body = defaultStorageBody(req.method, storagePath, headers.get("content-type")))) {
+      headers.set("content-type", "application/json");
     }
 
     const webReq = new globalThis.Request(requestUrl, { method: req.method, headers, body });
