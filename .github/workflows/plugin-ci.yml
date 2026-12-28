@@ -2186,7 +2186,8 @@ jobs:
 
       - name: Run e2e tests
         working-directory: d2e/tests/e2e
-        timeout-minutes: 45
+        # The serial Playwright suite can take 44 minutes on a passing runner.
+        timeout-minutes: 60
         run: |
           docker run --rm \
             --network=host \
