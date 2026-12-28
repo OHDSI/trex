@@ -1,7 +1,9 @@
 use crate::config::ExtensionConfig;
 use crate::gossip::GossipRegistry;
 use crate::logging::SwarmLogger;
-use crate::service_functions::get_start_service_sql;
+use crate::service_functions::{
+    get_start_service_sql, published_config, remember_local_config,
+};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -173,6 +175,7 @@ pub fn orchestrate_extensions(
         // Record the successful start so a later orchestration pass in this same
         // process treats it as a no-op (see STARTED_SERVICES).
         mark_service_started(service_key);
+        remember_local_config(&ext.name, &cfg_val);
 
         let registry = GossipRegistry::instance();
         if registry.is_running() {
@@ -190,7 +193,7 @@ pub fn orchestrate_extensions(
                 "host": advertised_host,
                 "port": port,
                 "status": "running",
-                "config": cfg_val
+                "config": published_config(&cfg_val)
             })
             .to_string();
 

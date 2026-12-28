@@ -19,6 +19,23 @@ services. The repository ships several compose files for different scenarios.
 | `docker-compose.dx.yml` | Standalone devx stack: a single-node trex (data node running Flight, `trexas` and `pgwire`) with the devx plugin and `devx_ext` extension activated via `TREX_DX_ENABLED=true`. The devx payload is baked into the standard image (`ghcr.io/ohdsi/trexsql:latest`) in gated folders and ignored unless that variable is set. Runs alongside the default stack under the project name `trex-dx`, on host ports `9000`/`9001` (HTTPS/HTTP), `5453` (pgwire) and `65443` (Postgres). |
 | `docker-compose.pg-trex.yml` | Standalone single-container stack built from `plugins/pg_trex/Dockerfile`: Postgres with the `pg_trex` extension loading the Trex extensions in-process (`shared_preload_libraries=pg_trex`). Uses gossip port `7946`. |
 
+### pg_trex functions
+
+`pg_trex_query(text)`, `pg_trex_distributed_query(text)` and `pg_trex_status()`
+run in the engine with the server's access to files, the network and the
+cluster. Superusers can call them; any other role needs a grant:
+
+```sql
+GRANT EXECUTE ON FUNCTION pg_trex_query(text) TO analyst;
+```
+
+Up to version 0.1.0 every role could call them. An existing database keeps that
+until it is upgraded, once per database, after which only explicit grants apply:
+
+```sql
+ALTER EXTENSION pg_trex UPDATE;
+```
+
 ## Secrets
 
 The only secret operators set directly is `POSTGRES_PASSWORD`. All cryptographic
@@ -45,7 +62,7 @@ This starts:
   and exits, gating every other service.
 - **postgres** (`postgres:16`) — application metadata + the auth schema. Started
   with `wal_level=logical` (and bumped replication-slot / WAL-sender limits) for
-  Realtime. Published on host port `65433`.
+  Realtime. Published on `127.0.0.1:65433`.
 - **trex-data** — the data node. Holds the analytical pool and serves Arrow
   Flight SQL on `50051` (internal only). Runs the schema migrations.
 - **trex-server** — the non-data node. Serves the web/MCP/REST/GraphQL/Realtime
@@ -75,13 +92,34 @@ email/password login (off in the engine by default) so the seeded
 pgwire refuses to start without a password, and the `pgwire` entry in the
 shipped compose files has none, so out of the box nothing listens on `5433`
 (the refusal is reported as the start function's result, so the node still
-comes up healthy). Add a `password` to that entry in `SWARM_CONFIG`:
+comes up healthy). Set `PGWIRE_PASSWORD` in `.env` and add a `password` to that
+entry in `SWARM_CONFIG`; Compose fills in the variable:
 
 ```json
-{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"${PGWIRE_PASSWORD}"}}
 ```
 
 Clients then authenticate with that password; the user name is not checked.
+
+### The `authenticator` password
+
+GraphQL and REST connect to Postgres as the `authenticator` role. The core schema
+creates it with a built-in password; `trex-init` derives one for the installation
+into `./secrets/derived.env` as `TREX_AUTHENTICATOR_PASSWORD`, and the server
+applies it once per authenticator version. An installation created before this has no
+such value yet: the first `docker compose up` with the new image and compose
+file writes it and the next one, which recreates the containers, applies it.
+Until then the built-in password stays in use. See
+[Environment → Core Server](environment#core-server) for clients that connect as
+the role themselves, and for going back to an older image.
+
+### Running behind a reverse proxy
+
+The shipped compose files publish the server directly and set
+`TREX_TRUST_PROXY=0`, so the rate limiters ignore `X-Forwarded-For`. Direct
+clients share one limit, because the engine does not pass their address on. With
+a proxy in front, set `TREX_TRUST_PROXY` in the shell or `.env` to the number of proxies
+(usually `1`); otherwise all users share the proxy's limit.
 
 ## Published Ports
 
@@ -90,7 +128,7 @@ Clients then authenticate with that password; the user name is not checked.
 | `8001` | `8001` | HTTP — Web UI, GraphQL, REST, MCP, edge functions, auth (on `trex-server`). |
 | `8000` | `8000` | HTTPS — TLS-terminated variant of the same surface. |
 | `5433` | `5432` | pgwire — Postgres-compatible wire protocol into the analytical engine. |
-| `65433` | `5432` | Postgres metadata DB. |
+| `127.0.0.1:65433` | `5432` | Postgres metadata DB. Loopback only; set `POSTGRES_BIND_ADDRESS=0.0.0.0` in the shell or `.env` to publish it on every interface. |
 
 Arrow Flight SQL (`50051`) and gossip cluster membership (default `4200`) are
 **not** published by the default compose file — they are cluster-internal. The
@@ -125,7 +163,7 @@ services:
   postgres:
     image: postgres:16
     ports:
-      - 65433:5432
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:65433:5432"
     command:
       - postgres
       - -c
@@ -153,7 +191,8 @@ services:
       SWARM_NODE: server
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-mypass}@postgres:5432/testdb
       # Consumed by the in-process @trex/postgrest plugin;
-      # PGRST_JWT_SECRET comes from derived.env.
+      # PGRST_JWT_SECRET comes from derived.env, and so does the password the
+      # server puts in place of the one below.
       PGRST_DB_URI: postgres://authenticator:authenticator_pass@postgres:5432/testdb
       PGRST_DB_SCHEMAS: public
       PGRST_DB_ANON_ROLE: anon
@@ -164,6 +203,20 @@ There is **no** standalone `trex` service in the base file — that exists only 
 `./secrets/derived.env`. See the real
 [`docker-compose.yml`](https://github.com/OHDSI/trex/blob/HEAD/docker-compose.yml)
 for the full definition.
+
+## Managed Postgres
+
+`DATABASE_URL` does not have to name a superuser. The role needs `LOGIN`,
+`CREATEROLE` and ownership of the database. At boot trex creates the roles its
+schema needs (`anon`, `authenticated`, `service_role`, `authenticator`) and grants
+its own role membership in the first three.
+
+Only a superuser, or on Postgres 16+ a role that has `BYPASSRLS` itself, can create
+`service_role` with `BYPASSRLS`. Otherwise it is created without, and trex logs a
+warning at boot. The `trexdb` tables work either way. Other tables with row level
+security then need a policy for `service_role`: your own ones, and
+`storage.buckets` and `storage.objects` if you use Storage. For example
+`CREATE POLICY service_all ON storage.objects TO service_role USING (true) WITH CHECK (true)`.
 
 ## Development Stack
 
@@ -199,6 +252,27 @@ starts gossip, and starts each entry in the `extensions` array for its
   `:8001` (HTTP) and `:8000` (HTTPS).
 - **pgwire** (on `trex-server`) — Postgres wire protocol on `:5432` (published as
   host `:5433`).
+
+### Uploaded files
+
+Files uploaded through the [Storage API](../apis/storage) are kept on the
+`storage-data` volume, mounted at `/usr/src/data/storage`. Earlier versions kept
+them in `/tmp/storage` inside the container, which is lost when the container is
+recreated. To keep those files, copy them out **before** upgrading:
+
+```bash
+docker compose cp trex-server:/tmp/storage/. ./storage-backup
+```
+
+Then upgrade, and copy them onto the volume:
+
+```bash
+docker compose up -d
+docker compose cp ./storage-backup/. trex-server:/usr/src/data/storage
+docker compose exec -u root trex-server chown -R node:node /usr/src/data/storage
+```
+
+The service is called `trex` in `docker-compose.dev.yml`.
 
 ## Dockerfile
 

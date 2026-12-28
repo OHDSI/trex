@@ -42,9 +42,10 @@ function field(block: string, name: string): string | undefined {
   return v || undefined;
 }
 
-export function humanMessagesIn(text: string): HumanMessage[] {
+// The author's text of each <discord_context> block, with the block's fields.
+function authoredSegments(text: string): Array<{ block: string; content: string }> {
   const blocks = [...text.matchAll(CONTEXT_BLOCK)];
-  const out: HumanMessage[] = [];
+  const out: Array<{ block: string; content: string }> = [];
   blocks.forEach((b, i) => {
     const start = b.index! + b[0].length;
     const end = i + 1 < blocks.length ? blocks[i + 1].index! : text.length;
@@ -56,11 +57,60 @@ export function humanMessagesIn(text: string): HumanMessage[] {
       segment = segment.slice(m[0].length).trimStart();
     }
     const content = segment.replace(ATTACHMENT_ONLY, "").trim();
-    if (!content) return;
-    const author = field(b[1], "username");
-    const command = field(b[1], "command_name");
-    out.push({ ...(author ? { author } : {}), content, ...(command ? { command } : {}) });
+    if (content) out.push({ block: b[1], content });
   });
+  return out;
+}
+
+export function humanMessagesIn(text: string): HumanMessage[] {
+  return authoredSegments(text).map(({ block, content }) => {
+    const author = field(block, "username");
+    const command = field(block, "command_name");
+    return { ...(author ? { author } : {}), content, ...(command ? { command } : {}) };
+  });
+}
+
+// What people did in the channel, as one turn message records it: a button or
+// select pick and a question's typed answer (the adapter sends both without a
+// context block), or a message, with when it was sent when its id tells.
+export type ChannelEntry =
+  | { kind: "pick"; value: string }
+  | { kind: "answer"; content: string }
+  | { kind: "message"; content: string; sentAt?: number };
+
+const PICK = /^The team selected: (.+)$/;
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+
+function sentAt(block: string): number | undefined {
+  const id = field(block, "message_id") ?? field(block, "interaction_id");
+  return id && /^\d{15,20}$/.test(id) ? Number(BigInt(id) >> 22n) + DISCORD_EPOCH_MS : undefined;
+}
+
+export function channelEntriesIn(text: string): ChannelEntry[] {
+  const out: ChannelEntry[] = [];
+  // A pick is a paragraph of its own; the rest of the segment is returned.
+  const takePicks = (segment: string): string => {
+    const rest: string[] = [];
+    for (const part of segment.split("\n\n")) {
+      const pick = part.match(PICK);
+      if (pick) out.push({ kind: "pick", value: pick[1].trim() });
+      else rest.push(part);
+    }
+    return rest.join("\n\n").trim();
+  };
+  const first = text.search(/<discord_context>\n/);
+  const lead = (first === -1 ? text : text.slice(0, first)).split(WAKE)[0].trim();
+  if (/^(The team selected|Answer): /.test(lead)) {
+    const rest = takePicks(lead);
+    if (rest.startsWith("Answer: ")) out.push({ kind: "answer", content: rest.slice("Answer: ".length).trim() });
+  }
+  for (const { block, content } of authoredSegments(text)) {
+    const at = out.length;
+    const typed = takePicks(content);
+    const when = sentAt(block);
+    // Picks folded in after a message were made after it.
+    if (typed) out.splice(at, 0, { kind: "message", content: typed, ...(when !== undefined ? { sentAt: when } : {}) });
+  }
   return out;
 }
 

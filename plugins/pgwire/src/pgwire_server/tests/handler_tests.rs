@@ -1,4 +1,4 @@
-// W4 — auth source, salt, statement-row-desc, and encode_batches_safely.
+// W4 — auth source, salt, and encode_batches_safely.
 //
 // TrexQueryHandler is NOT exercised end-to-end here: it depends on
 // `trex_pool_client::create_session()`, which discovers the pool extension
@@ -29,6 +29,33 @@ fn random_salt_entropy_two_calls_differ() {
     let a = random_salt();
     let b = random_salt();
     assert_ne!(a, b, "two salts should not be identical (entropy sanity)");
+}
+
+// ---------- connection startup ----------
+
+#[test]
+fn a_connection_has_no_session_before_startup_completes() {
+    let handler = TrexQueryHandler::new("h".into(), 1, 0, Arc::new(ConnectionState::new()));
+    let info: ErrorInfo = handler.session_id().unwrap_err().into();
+    assert!(info.is_fatal());
+    assert_eq!(info.code, "28000");
+}
+
+#[test]
+fn max_unauthenticated_falls_back_to_the_default() {
+    assert_eq!(parse_max_unauthenticated(Some(" 7 ".into())), 7);
+    for raw in [None, Some("0"), Some("x"), Some("99999999999999999999")] {
+        assert_eq!(parse_max_unauthenticated(raw.map(str::to_string)), 512);
+    }
+}
+
+#[test]
+fn only_an_expired_session_ends_the_connection() {
+    let expired: ErrorInfo = exec_error("x: session expired after being idle; y".into()).into();
+    assert!(expired.is_fatal());
+    assert_eq!(expired.code, "57P05");
+    let other: ErrorInfo = exec_error("Parser Error".into()).into();
+    assert!(!other.is_fatal());
 }
 
 // ---------- SimpleAuthSource ----------
@@ -69,13 +96,6 @@ async fn simple_auth_two_calls_different_salts() {
     assert_ne!(salt_a, salt_b);
     assert_ne!(a.password(), b.password());
 }
-
-// NOTE on row_desc_from_stmt: this function takes a `duckdb::Statement` which
-// can only be produced from a live `duckdb::Connection`. The duckdb crate in
-// this workspace is configured for `vtab-loadable` (loadable extension) mode,
-// so `Connection::open_in_memory()` panics in `cargo test` with
-// "DuckDB API not initialized". The function is exercised in production via
-// the loaded extension and covered by `test/sql/pgwire.test`.
 
 // ---------- encode_batches_safely ----------
 

@@ -302,8 +302,13 @@ export function jwtTokenInvalid(message: string): PgrstError {
 }
 
 /** PGRST302 — anonymous access disabled (no db-anon-role and no token). */
-export function jwtTokenRequired(): PgrstError {
-  return new PgrstError(401, body("PGRST302", "Anonymous access is disabled"), { "WWW-Authenticate": "Bearer" });
+export function jwtTokenRequired(message = "Anonymous access is disabled"): PgrstError {
+  return new PgrstError(401, body("PGRST302", message), { "WWW-Authenticate": "Bearer" });
+}
+
+/** Admin endpoints need the service role or a trex admin (no PostgREST counterpart). */
+export function adminRoleRequired(): PgrstError {
+  return new PgrstError(403, body("42501", "Admin access required"));
 }
 
 // ---------------------------------------------------------------------------

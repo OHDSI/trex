@@ -8,8 +8,9 @@
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
 import { DEFAULT_ESCALATE_LIST, type EscalateList, matchEscalate, resolveApproval } from "./approval-policy.ts";
-import { autoReview, type AutoReviewStore, type GenerateFn, type ReviewContext, rootUserMessages } from "./auto-review.ts";
-import { coarseScopeKey } from "./scope-key.ts";
+import { autoReview, type AutoReviewStore, type GenerateFn, type ReviewContext, READ_ONLY_RULE, rootUserMessages } from "./auto-review.ts";
+import { readOnlyCommandToRun } from "./read-only-command.ts";
+import { coarseScopeKey, legacyScopeKey } from "./scope-key.ts";
 
 // Exported for tests. An explicit approvalPollMs stays flat (tests depend on a
 // deterministic cadence); the default doubles to a 5s ceiling, cutting a
@@ -63,6 +64,9 @@ export interface ApprovalGateOpts {
   approvalMode?: "ask" | "auto";
   // Shown to the auto-mode reviewer (auto-review.ts's buildReviewInput).
   toolDescription?: string;
+  // Called when a rule, not a person or the reviewer, allowed the call, with
+  // the input to run in its place (read-only-command.ts's readOnlyCommandToRun).
+  onRuleAllowed?: (inputToRun: Record<string, unknown>) => void;
   // Where the agent works and where its own skills live, also for the
   // reviewer: a write inside the workspace or its scratch directory is the
   // project's own, and a skill script the command runs is shown to it.
@@ -116,10 +120,14 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
       // refusal refusing; an `always` is deliberately NOT honoured, because a
       // grant on `git` never covered `git push` and must not silently widen
       // into it. Fail-safe in both directions, so no rows need deleting.
-      const coarse = coarseScopeKey(scopeKey);
-      if (coarse !== undefined) {
-        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, coarse);
-        if (prior === "never") consent = "never";
+      const legacy = legacyScopeKey(toolName, input, scopeKey);
+      const older = [coarseScopeKey(scopeKey), legacy, legacy && coarseScopeKey(legacy)];
+      for (const key of new Set(older.filter((k): k is string => !!k))) {
+        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, key);
+        if (prior === "never") {
+          consent = "never";
+          break;
+        }
       }
     }
   }
@@ -184,7 +192,12 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
           decision.kind === "allow" ? "approve" : "deny",
           { risk, authorization, rationale, ...(decision.kind === "allow" && decision.rule ? { rule: decision.rule } : {}) },
         );
-        return decision.kind === "allow" ? null : { error: decision.message };
+        if (decision.kind !== "allow") return { error: decision.message };
+        if (decision.rule === READ_ONLY_RULE) {
+          const { command } = input as { command: string };
+          o.onRuleAllowed?.({ ...(input as Record<string, unknown>), command: readOnlyCommandToRun(command) });
+        }
+        return null;
       }
       // "ask": the reviewer could not or should not decide; a human does.
     }

@@ -385,7 +385,8 @@ function sedReadOnly(args: string[]): boolean {
 
 // git: global options that cannot write or run anything, then a subcommand
 // that only reads. `-c` and `--exec-path` are refused (both can make git run
-// a program), as are `--git-dir`/`--work-tree` and the pager switches.
+// a program), as are `-C`, `--git-dir` and `--work-tree`: another repository's
+// config was never reviewed, and it can name programs git runs.
 const GIT_READ_SUBCOMMANDS = new Set([
   "status",
   "log",
@@ -419,7 +420,10 @@ const GIT_WRITING_OPTIONS = [
   "--exec",
   "--upload-pack",
   "--receive-pack",
+  // Both run the configured signature verifier.
+  "--show-signature",
 ];
+const GIT_SIGNATURE_FORMAT = /%G/;
 
 // `git branch` lists only with these and no name (a name creates a branch).
 const GIT_BRANCH_LIST_FLAGS = new Set([
@@ -438,10 +442,7 @@ function gitReadOnly(args: string[]): boolean {
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
     const a = args[i];
-    if (a === "-C") {
-      if (i + 1 >= args.length) return false;
-      i += 2;
-    } else if (a === "--no-pager" || a === "-P" || a === "--no-optional-locks") {
+    if (a === "--no-pager" || a === "-P" || a === "--no-optional-locks") {
       i++;
     } else {
       return false;
@@ -450,7 +451,7 @@ function gitReadOnly(args: string[]): boolean {
   const sub = args[i];
   const rest = args.slice(i + 1);
   if (sub === undefined) return false;
-  if (rest.some((a) => GIT_WRITING_OPTIONS.some((o) => a.startsWith(o)))) return false;
+  if (rest.some((a) => GIT_WRITING_OPTIONS.some((o) => a.startsWith(o)) || GIT_SIGNATURE_FORMAT.test(a))) return false;
   if (GIT_READ_SUBCOMMANDS.has(sub)) return true;
   switch (sub) {
     case "worktree":
@@ -553,6 +554,10 @@ export function isReadOnlyCommand(command: string): boolean {
   if (!tokens) return false;
   const pipelines = parse(tokens);
   if (!pipelines || pipelines.length === 0) return false;
+  // git reads the config of the repository it stands in, so it is only a plain
+  // read where the command started.
+  const names = pipelines.flat().map((cmd) => cmd.words[0]);
+  if (names.includes("cd") && names.includes("git")) return false;
   for (const pipeline of pipelines) {
     for (let k = 0; k < pipeline.length; k++) {
       const cmd = pipeline[k];
@@ -561,4 +566,33 @@ export function isReadOnlyCommand(command: string): boolean {
     }
   }
   return true;
+}
+
+// Config for a git command that runs without review: bare repositories only
+// when named, and no program the repository configures (fsmonitor, hooks,
+// signature checks, content filters, diff drivers). Entries are appended after
+// any GIT_CONFIG_* already in the environment.
+const GIT_READ_PREAMBLE = [
+  `__gc() { eval "export GIT_CONFIG_KEY_$__n=\\$1 GIT_CONFIG_VALUE_$__n=\\$2"; __n=$((__n+1)); export GIT_CONFIG_COUNT=$__n; }`,
+  "__n=${GIT_CONFIG_COUNT:-0}",
+  "__gc safe.bareRepository explicit; __gc core.fsmonitor false; __gc core.hooksPath /dev/null; __gc log.showSignature false",
+  "while IFS= read -r __k; do case $__k in *.required) __gc \"$__k\" false;; ?*) __gc \"$__k\" '';; esac; done <<__TREX_EOF__",
+  "$(command git config --worktree --includes --name-only --get-regexp '^filter[.].*[.](clean|smudge|process|required)$' 2>/dev/null; command git config --local --includes --name-only --get-regexp '^filter[.].*[.](clean|smudge|process|required)$' 2>/dev/null)",
+  "__TREX_EOF__",
+  "git() {",
+  '  while :; do case $1 in --no-pager|-P|--no-optional-locks) shift;; *) break;; esac; done',
+  '  case $1 in',
+  '    diff|log|show|blame|shortlog|diff-tree) __s=$1; shift; command git --no-pager --no-optional-locks "$__s" --no-ext-diff --no-textconv "$@";;',
+  '    stash) if [ "$2" = show ]; then shift 2; command git --no-pager stash show --no-ext-diff --no-textconv "$@"; else command git --no-pager "$@"; fi;;',
+  '    *) command git --no-pager --no-optional-locks "$@";;',
+  "  esac",
+  "}",
+].join("\n");
+
+// The command to actually run for one isReadOnlyCommand accepted: unchanged
+// unless it uses git.
+export function readOnlyCommandToRun(command: string): string {
+  const pipelines = parse(lex(command) ?? []);
+  const usesGit = pipelines?.flat().some((cmd) => cmd.words[0] === "git") ?? false;
+  return usesGit ? `${GIT_READ_PREAMBLE}\n${command}` : command;
 }

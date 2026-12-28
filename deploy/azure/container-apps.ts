@@ -56,17 +56,15 @@ export function createContainerApps(opts: {
   });
 
   const trexEnvVars = pulumi
-    .all([opts.databaseUrl, opts.authSecret, opts.s3Endpoint])
-    .apply(([dbUrl, secret, s3Endpoint]) => {
+    .all([opts.databaseUrl, opts.authSecret])
+    .apply(([dbUrl, secret]) => {
       const env = buildTrexEnvVars({
         databaseUrl: dbUrl,
         authSecret: secret,
         endpointUrl: "https://placeholder",
         pluginsInformationUrl: opts.pluginsInformationUrl,
         tpmRegistryUrl: opts.tpmRegistryUrl,
-        s3Bucket: opts.s3BucketName,
-        s3Endpoint,
-        s3ForcePathStyle: true,
+        // Blob Storage has no S3 API, so uploads stay on the file backend.
       });
       return Object.entries(env).map(([name, value]) => ({ name, value }));
     });

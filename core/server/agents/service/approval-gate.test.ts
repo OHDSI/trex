@@ -1,5 +1,7 @@
 import { assertEquals } from "jsr:@std/assert";
 import { type ApprovalGateStore, runApprovalGate } from "./approval-gate.ts";
+import { deriveScopeKey } from "./scope-key.ts";
+import { readOnlyCommandToRun } from "./read-only-command.ts";
 import type { AgentEvent } from "./events.ts";
 
 // The gate is shared by toolset.ts's authoredTool and the external-engine
@@ -313,7 +315,10 @@ Deno.test("approval gate (auto): a read-only command runs without the reviewer, 
     return Promise.resolve('{"outcome":"deny","risk_level":"high"}');
   };
   const input = { command: "git status && git log --oneline -5 | head -3" };
-  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer }), null);
+  const ran: unknown[] = [];
+  const onRuleAllowed = (i: unknown) => void ran.push(i);
+  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer, onRuleAllowed }), null);
+  assertEquals(ran, [{ command: readOnlyCommandToRun(input.command) }]);
   assertEquals(reviewed, false);
   assertEquals(store.created.length, 0);
   assertEquals(events.length, 0);
@@ -445,4 +450,16 @@ Deno.test("approval gate (auto): the review context reaches the reviewer", async
   );
   assertEquals(seen.includes("Workspace (the project's working tree; the agent's tools run here): /w"), true);
   assertEquals(seen.includes("/w/.devx-tmp (TMPDIR, TMP and TEMP point here"), true);
+});
+
+Deno.test("consent keys: an 'always' for one command does not cover a command nested in it, a 'never' does", async () => {
+  const command = "ls $(git fetch)";
+  const call = (store: ApprovalGateStore) => ({
+    ...base(store, []),
+    input: { command },
+    scopeKey: deriveScopeKey("Bash", { command }, "/w"),
+    approvalTimeoutMs: 20,
+  });
+  assertEquals(await runApprovalGate(call(keyedStore({ "/w+ls": "always" }))), { error: "approval timed out" });
+  assertEquals(await runApprovalGate(call(keyedStore({ "/w+ls": "never" }))), { error: "denied by user" });
 });

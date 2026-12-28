@@ -81,7 +81,7 @@ whitelisted settings `auth.selfRegistration` and `auth.anonKey`.
 | GET | `/admin/users/:id` | Bearer (admin) | Return a user as a GoTrue user object. |
 | PUT | `/admin/users/:id` | Bearer (admin) | Set `password` and/or `banned` (boolean). Setting a password or banning revokes the user's refresh tokens, engine sessions and OIDC tokens. |
 | DELETE | `/admin/users/:id` | Bearer (admin) | Delete a user. Returns `{}`. |
-| POST | `/sync-cookie` | Bearer | Set an `httpOnly` `sb-access-token` cookie (plus the Better Auth session cookie) from the supplied user access token, for same-origin iframes such as Studio. Answers 204. |
+| POST | `/sync-cookie` | Bearer | Set an `httpOnly` `sb-access-token` cookie (plus the Better Auth session cookie) from the supplied user access token, for same-origin iframes such as Studio. Answers 204, or 401 when the user is banned or deleted or the session the token was issued for has ended (logout, revocation, password change). |
 
 ## Application Roles
 

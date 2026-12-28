@@ -64,6 +64,7 @@ RUN . /root/.cargo/env && \
       target/release/.fingerprint/pg_trex-*
 
 COPY plugins/pg_trex/src/ ./src/
+COPY plugins/pg_trex/sql/ ./sql/
 RUN . /root/.cargo/env && cargo build --release
 
 # ── Stage 3: Collect npm extensions + official DuckDB extensions ──────────
@@ -129,7 +130,7 @@ COPY --from=trex-builder /usr/src/trexsql/target/release/trex /usr/bin/
 # ── pg_trex extension ──
 COPY --from=pg-trex-builder /usr/src/pg_trex/target/release/libpg_trex.so /usr/lib/postgresql/17/lib/pg_trex.so
 COPY plugins/pg_trex/pg_trex.control /usr/share/postgresql/17/extension/
-COPY plugins/pg_trex/sql/pg_trex--0.1.0.sql /usr/share/postgresql/17/extension/
+COPY plugins/pg_trex/sql/ /usr/share/postgresql/17/extension/
 
 # ── trexsql extensions (npm + CI override) ──
 COPY --from=npm-deps /usr/lib/trexsql/extensions/ /usr/lib/trexsql/extensions/

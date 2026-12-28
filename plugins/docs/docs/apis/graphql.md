@@ -41,7 +41,14 @@ and Supabase use). The `trexdb` RLS policies — keyed on
 
 - `authenticated` users see only rows their RLS policies allow (e.g. their own
   `user` / `session` / `account` rows).
+  Tables without RLS, such as the OIDC provider's, are not granted to them, and a
+  new `trexdb` table is granted only to `service_role`: a migration that adds one
+  for signed-in users enables RLS and grants it to `authenticated` explicitly.
 - `service_role` (admins, service-role apikey) has `BYPASSRLS` and sees all rows.
+  If the `DATABASE_URL` role could not grant `BYPASSRLS` (see
+  [Docker Deployment](../deployment/docker#managed-postgres)), it sees the rows
+  the policies allow: every `trexdb` row for admins, but not the rows of your own
+  tables that have row level security and no policy for `service_role`.
 - `anon` has schema usage but no table privileges, so unauthenticated requests
   reach the endpoint but read no data.
 
@@ -110,7 +117,7 @@ to the analytical engine and PostgreSQL pool.
 | `runPluginMigrations(pluginName)` | `RunMigrationResult!` | Run pending migrations for one or all plugins. |
 | `startService(extension, config)` | `ServiceActionResult!` | Start a service extension. |
 | `stopService(extension)` | `ServiceActionResult!` | Stop a service extension. |
-| `restartService(extension, config)` | `ServiceActionResult!` | Restart a service extension. |
+| `restartService(extension, config)` | `ServiceActionResult!` | Restart a service extension. Pass the `config` listed by `trexServices` to keep the current one. |
 | `testDatabaseConnection(databaseId)` | `TestConnectionResult!` | Smoke-test a federated database config. |
 | `reloadSsoProviders` | `Boolean!` | No-op kept for compatibility (SSO providers are read from the database on each request). |
 | `startEtlPipeline(...)` | `EtlActionResult!` | Start an ETL pipeline via the etl extension. |

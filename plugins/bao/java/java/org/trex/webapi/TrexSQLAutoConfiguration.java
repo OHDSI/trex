@@ -11,7 +11,10 @@ import org.springframework.boot.web.servlet.ServletRegistrationBean;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.EnumerablePropertySource;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.PropertySource;
 import org.springframework.orm.jpa.support.OpenEntityManagerInViewFilter;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.servlet.http.HttpServlet;
@@ -19,6 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.nio.file.Paths;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 @AutoConfiguration
@@ -80,6 +84,35 @@ public class TrexSQLAutoConfiguration {
         return prefix;
     }
 
+    /**
+     * Whether WebAPI runs without security: anonymous access is allowed and none of
+     * its sign-in methods ({@code security.auth.**.enabled}) is on, so nobody can be
+     * a known user. Any other setup, or one that cannot be read, counts as secured.
+     */
+    public static boolean securityDisabled(Environment env) {
+        if (!"true".equalsIgnoreCase(env.getProperty("security.allowAnonymousAccess", "true").trim())
+                || !(env instanceof ConfigurableEnvironment)) {
+            return false;
+        }
+        boolean known = false;
+        for (PropertySource<?> source : ((ConfigurableEnvironment) env).getPropertySources()) {
+            if (!(source instanceof EnumerablePropertySource)) {
+                continue;
+            }
+            for (String name : ((EnumerablePropertySource<?>) source).getPropertyNames()) {
+                String key = name.toLowerCase(Locale.ROOT).replace('_', '.').replace("-", "");
+                if (key.startsWith("security.auth.") && key.endsWith(".enabled")) {
+                    known = true;
+                    String value = env.getProperty(name, "").trim();
+                    if (!value.isEmpty() && !"false".equalsIgnoreCase(value)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return known;
+    }
+
     @Bean
     public ServletRegistrationBean<HttpServlet> trexServlet(
             Environment env, ApplicationContext ctx) throws Exception {
@@ -123,14 +156,18 @@ public class TrexSQLAutoConfiguration {
         Map<String, Object> servletConfig = new HashMap<>();
         servletConfig.put("cache-path", cachePath);
 
-        // WebAPI's permission check, for the proxies that forward to the trex
-        // node (trexsql.identity). Looked up by name like SourceRepository; a
-        // WebAPI without it leaves the proxies denying, which is the safe side.
+        // WebAPI's permission checks (trexsql.identity). Looked up by name like
+        // SourceRepository; a WebAPI without them leaves every check denying.
         try {
             Class<?> authzClass = Class.forName("org.ohdsi.webapi.security.authz.AuthorizationService");
             servletConfig.put("authorizer", ctx.getBean(authzClass));
         } catch (Exception | LinkageError e) {
-            log.warn("No WebAPI AuthorizationService available; trex proxy permission checks will deny", e);
+            log.warn("No WebAPI AuthorizationService available; trexsql permission checks will deny", e);
+        }
+        boolean securityDisabled = securityDisabled(env);
+        servletConfig.put("security-disabled", securityDisabled);
+        if (securityDisabled) {
+            log.warn("WebAPI has no sign-in method enabled; /trexsql/* is open to every caller");
         }
 
         servletClass.getMethod("initTrex", Object.class, Map.class)

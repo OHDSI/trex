@@ -109,3 +109,42 @@ Deno.test("hashResolvedAuth is deterministic + order-independent", async () => {
   assertEquals(a, b); // insertion order does not matter
   assertEquals(a === c, false); // different values → different hash
 });
+
+Deno.test("realizeMcp reconnects once when a cached client no longer answers", async () => {
+  _resetMcpCache();
+  let connects = 0;
+  const closed: number[] = [];
+  const dead = new Set<number>();
+  const connect: McpConnectFn = () => {
+    const id = ++connects;
+    return Promise.resolve({
+      listTools: () => dead.has(id) ? Promise.reject(new Error("session not found")) : Promise.resolve({ tools: [{ name: `t${id}` }] }),
+      callTool: () => Promise.resolve({}),
+      close: () => void closed.push(id),
+    });
+  };
+  const names = async () => (await realizeMcp(mcpConn(), {}, "/agents/a", "h0", connect)).tools.map((t) => t.name);
+  assertEquals(await names(), ["t1"]);
+  dead.add(1);
+  assertEquals(await names(), ["t2"]);
+  assertEquals(closed, [1]);
+  // A new connection that fails too is reported, not retried forever.
+  dead.add(2).add(3);
+  await assertRejects(names, Error, "session not found");
+  assertEquals(connects, 3);
+  assertEquals(await names(), ["t4"]);
+});
+
+Deno.test("realizeMcp drops a client whose connection closed", async () => {
+  _resetMcpCache();
+  const clients: McpClient[] = [];
+  const connect: McpConnectFn = () => {
+    const client: McpClient = { listTools: () => Promise.resolve({ tools: [] }), callTool: () => Promise.resolve({}) };
+    clients.push(client);
+    return Promise.resolve(client);
+  };
+  await realizeMcp(mcpConn(), {}, "/agents/a", "h0", connect);
+  clients[0].onclose?.();
+  await realizeMcp(mcpConn(), {}, "/agents/a", "h0", connect);
+  assertEquals(clients.length, 2);
+});

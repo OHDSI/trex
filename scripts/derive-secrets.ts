@@ -63,6 +63,11 @@ const devxTokenKey = Array.from(devxTokenBytes, (b) => b.toString(16).padStart(2
 // postgres:// URLs and env files.
 const pgwireBytes = await deriveSubkey(LABELS.pgwirePassword);
 const pgwirePassword = Array.from(pgwireBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+// Password the server gives the Postgres role GraphQL and REST connect as. Hex
+// for the same reason. Opt-in: the server changes the role as soon as it sees
+// the value, and other stacks that run this script still use the built-in one.
+const authenticatorBytes = await deriveSubkey(LABELS.authenticatorPassword);
+const authenticatorPassword = Array.from(authenticatorBytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
 const lines = [
   `PGRST_JWT_SECRET=${jwtKey}`,          // postgrest
@@ -71,6 +76,9 @@ const lines = [
   `DEVX_ENCRYPTION_KEY=${devxTokenKey}`,  // devx integrations token crypto
   `TREX_PGWIRE_PASSWORD=${pgwirePassword}`, // pgwire server (trex)
 ];
+if (Deno.env.get("TREX_DERIVE_AUTHENTICATOR_PASSWORD") === "true") {
+  lines.push(`TREX_AUTHENTICATOR_PASSWORD=${authenticatorPassword}`); // Postgres role authenticator (trex)
+}
 
 const derivedPath = `${dir}/derived.env`;
 await Deno.writeTextFile(derivedPath, lines.join("\n") + "\n", { mode: 0o600 });

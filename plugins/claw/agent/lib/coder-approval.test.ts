@@ -135,3 +135,46 @@ Deno.test("postApprovalRequest renders approve/deny buttons carrying the decisio
   assertStringIncludes(String(row.components[0].custom_id), "approve");
   assertStringIncludes(String(row.components[1].custom_id), "deny");
 });
+
+async function card(input: unknown) {
+  let init: RequestInit | undefined;
+  const fetchFn = ((_u: string, i?: RequestInit) => {
+    init = i;
+    return Promise.resolve(new Response(JSON.stringify({ id: "m" })));
+  }) as unknown as typeof fetch;
+  await postApprovalRequest(fetchFn, { botToken: "t", channelId: "c", pending: { requestId: "r", toolName: "Bash", input } });
+  const form = init!.body instanceof FormData ? init!.body : null;
+  const payload = JSON.parse(form ? String(form.get("payload_json")) : String(init!.body));
+  const file = form?.get("files[0]") as File | null | undefined;
+  return { text: String(payload.embeds[0].description), attached: file ? await file.text() : null, payload };
+}
+
+Deno.test("the approval card shows arguments that fit in full", async () => {
+  const command = "x".repeat(3000);
+  const c = await card({ command });
+  assertStringIncludes(c.text, command);
+  assertEquals(c.attached, null);
+});
+
+Deno.test("the approval card attaches arguments that do not fit, and says so", async () => {
+  const command = `${"x".repeat(9000)} && git push`;
+  const c = await card({ command });
+  assertEquals(JSON.parse(c.attached!), { command });
+  assertStringIncludes(c.text, "attached `Bash-arguments.json`");
+  assert(c.text.length <= 4096);
+  assertEquals(c.payload.components[0].components.length, 2);
+});
+
+Deno.test("the approval card keeps the arguments inside its code block and makes invisible characters visible", async () => {
+  const fenced = await card({ command: "echo ```\ngit push" });
+  assertEquals(fenced.text.split("```").length, 3);
+  assertEquals(JSON.parse(fenced.attached!), { command: "echo ```\ngit push" });
+  assertStringIncludes((await card({ command: "a\u202eb" })).text, "a\\u202eb");
+});
+
+Deno.test("the approval card tells missing arguments from none", async () => {
+  assertStringIncludes((await card(null)).text, "No arguments.");
+  const unknown = await card(undefined);
+  assert(!unknown.text.includes("No arguments."));
+  assertStringIncludes(unknown.text, "could not be read");
+});

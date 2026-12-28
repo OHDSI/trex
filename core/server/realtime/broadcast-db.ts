@@ -6,6 +6,8 @@ import type { Wal2JsonChange } from "./wal-shape.ts";
  * the topic's subscribers. This is the broadcast-from-DB path (Supabase's
  * `send()` / direct table INSERT), distinct from postgres_changes/apply_rls.
  *
+ * The row's `private` flag selects the private or the public channels of the topic.
+ *
  * Column values arrive as a wal2json-shaped tuple. We drop anything that isn't a
  * broadcast-extension row, and defensively drop authz-probe rows (those only ever
  * exist inside rolled-back authz txs so should never reach the WAL, but never fan
@@ -29,5 +31,5 @@ export async function handleMessagesInsert(change: Wal2JsonChange): Promise<void
     type: "broadcast",
     event: cols.event,
     payload,
-  });
+  }, { private: cols.private === true });
 }

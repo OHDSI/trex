@@ -4,7 +4,7 @@
 // parked Discord turns — the Code session id and the stream cursor. All the
 // conversational memory (the discussion, clarifications, decisions) lives in
 // claw's own replayed session history, not here.
-import { humanMessagesIn, turnMessageText, type HumanMessage } from "./human-message.ts";
+import { type ChannelEntry, channelEntriesIn, humanMessagesIn, turnMessageText, type HumanMessage } from "./human-message.ts";
 import { redactSecrets } from "./redact.ts";
 
 export type QueryFn = (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
@@ -250,4 +250,67 @@ export async function latestHumanMessages(sql: QueryFn, sessionId: string): Prom
   );
   const text = turnMessageText((rows[0] as { message?: unknown } | undefined)?.message);
   return text === null ? [] : humanMessagesIn(text);
+}
+
+export interface CoderGate {
+  // Already approved or denied.
+  decided: boolean;
+  createdAt: number;
+  // The only gate the coder session is waiting on.
+  only: boolean;
+}
+
+// The coder's gate `requestId`, or null when the session has no such request.
+export async function readCoderGate(
+  sql: QueryFn,
+  codeSessionId: string,
+  requestId: string,
+): Promise<CoderGate | null> {
+  const { rows } = await sql(
+    `SELECT request_id, decision, created_at FROM agents.approvals
+      WHERE session_id = $1 AND (decision IS NULL OR request_id::text = $2)`,
+    [codeSessionId, requestId],
+  );
+  const all = rows as Array<{ request_id: string; decision: string | null; created_at: string | Date }>;
+  const gate = all.find((r) => r.request_id === requestId);
+  if (!gate) return null;
+  return {
+    decided: gate.decision !== null,
+    createdAt: new Date(gate.created_at).getTime(),
+    only: all.filter((r) => r.decision === null).length === 1,
+  };
+}
+
+// What people did in this session's channel since `since`, oldest first: what
+// started each turn, and what was steered into a running one. Of a turn caused
+// by a subagent's result only the human parts count.
+export async function channelEntriesSince(
+  sql: QueryFn,
+  sessionId: string,
+  since: number,
+): Promise<Array<ChannelEntry & { recordedAt: number }>> {
+  const { rows } = await sql(
+    `SELECT message, metadata, at FROM (
+       SELECT message::text AS message, metadata, started_at AS at
+         FROM agents.turns WHERE session_id = $1
+       UNION ALL
+       SELECT (s.payload->'text')::text, NULL::jsonb, s.started_at
+         FROM agents.steps s JOIN agents.turns t ON t.id = s.turn_id
+        WHERE t.session_id = $1 AND s.kind = 'user-message'
+     ) m WHERE at >= $2::timestamptz ORDER BY at`,
+    [sessionId, new Date(since).toISOString()],
+  );
+  const out: Array<ChannelEntry & { recordedAt: number }> = [];
+  for (const r of rows as Array<{ message: unknown; metadata: unknown; at: string | Date }>) {
+    const meta = r.metadata as { origin?: unknown; userParts?: unknown } | null;
+    const text = turnMessageText(r.message);
+    const texts = meta?.origin === "child-result"
+      ? (Array.isArray(meta.userParts) ? meta.userParts.filter((p): p is string => typeof p === "string") : [])
+      : text === null
+      ? []
+      : [text];
+    const recordedAt = new Date(r.at).getTime();
+    for (const t of texts) for (const e of channelEntriesIn(t)) out.push({ ...e, recordedAt });
+  }
+  return out;
 }

@@ -2,6 +2,7 @@ extern crate duckdb;
 extern crate duckdb_loadable_macros;
 extern crate libduckdb_sys;
 
+mod api_key;
 mod error;
 mod fhir;
 mod fhir_server;

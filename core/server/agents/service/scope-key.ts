@@ -1,6 +1,11 @@
 // Scope keys narrow a sticky tool consent from "this tool, forever" to "this
 // tool, for this action". Pure by contract: an agents worker derives these with
 // no workspace mounted, so no filesystem access and no symlink resolution.
+// Not node:crypto: a node: import makes `deno check` load @types/node from the
+// workspace root, which has no node_modules in CI.
+import { sha256 } from "jsr:@noble/hashes@^2.0/sha2.js";
+import { bytesToHex, utf8ToBytes } from "jsr:@noble/hashes@^2.0/utils.js";
+
 const PATH_TOOLS = new Set(["Write", "Edit", "DeleteFile", "SearchReplace"]);
 const PAIR_TOOLS = new Set(["CopyFile", "RenameFile"]);
 // Tools whose input is a patch naming any number of files (devx's
@@ -123,8 +128,8 @@ export function tokenize(s: string): Token[] {
 
 // Splits on `&&`, `||`, `;`, `|` and newlines, skipping over quoted spans.
 // `extended` also splits on a lone `&` (background, but not the `&` of a
-// redirection like `2>&1` or `&>`) and on `(` / `)` — used by auto-review.ts's
-// push detection. Off for scope keys, where it would change stored keys.
+// redirection like `2>&1` or `&>`) and on `(` / `)`. Off only for
+// legacyScopeKey, which must reproduce keys stored before scope keys used it.
 export function splitSegments(command: string, extended = false): string[] {
   const out: string[] = [];
   let cur = "";
@@ -135,7 +140,9 @@ export function splitSegments(command: string, extended = false): string[] {
       cur += c;
       i++;
       while (i < command.length && command[i] !== c) {
-        cur += command[i];
+        // `\"` inside double quotes does not close them.
+        if (extended && c === '"' && command[i] === "\\") cur += command[i++];
+        cur += command[i] ?? "";
         i++;
       }
       if (i < command.length) cur += command[i];
@@ -188,21 +195,122 @@ export function bashExecutable(command: string): string {
   return segmentExecutable(tokenize(command)).exe;
 }
 
+// Stands in for a lifted substitution. Never typed in a command, so a program
+// name holding it is known to be computed.
+const SUBSTITUTED = "\u0001";
+
+// Index just past the `)` closing the parenthesis opened before `start`.
+function closingParen(s: string, start: number): number {
+  let depth = 1;
+  let quote = "";
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\" && quote !== "'") i++;
+    else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return i + 1;
+  }
+  return s.length + 1;
+}
+
+// Takes `$(...)`, backticks, `<(...)` and `>(...)` out of a command: they run
+// commands of their own, also inside double quotes. Single quotes and escapes
+// are literal.
+function liftSubstitutions(command: string): { outer: string; inner: string[] } {
+  const inner: string[] = [];
+  let outer = "";
+  let double = false;
+  let i = 0;
+  while (i < command.length) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (c === "\\" && next !== undefined) {
+      outer += c + next;
+      i += 2;
+    } else if (c === "'" && !double) {
+      const end = command.indexOf("'", i + 1);
+      const stop = end === -1 ? command.length : end + 1;
+      outer += command.slice(i, stop);
+      i = stop;
+    } else if (c === "#" && !double && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+      // A comment runs to the end of the line; a quote in it opens nothing.
+      const end = command.indexOf("\n", i);
+      outer += c;
+      i = end === -1 ? command.length : end;
+    } else if (next === "(" && (c === "$" || (!double && (c === "<" || c === ">")))) {
+      const end = closingParen(command, i + 2);
+      const body = command.slice(i + 2, end - 1);
+      // Arithmetic `$((...))` runs nothing itself but may hold substitutions.
+      if (c === "$" && body.startsWith("(") && body.endsWith(")")) inner.push(...liftSubstitutions(body).inner);
+      else inner.push(body);
+      outer += SUBSTITUTED;
+      i = end;
+    } else if (c === "`") {
+      let end = i + 1;
+      while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
+      inner.push(command.slice(i + 1, end).replace(/\\([`$\\])/g, "$1"));
+      outer += SUBSTITUTED;
+      i = end + 1;
+    } else {
+      if (c === '"') double = !double;
+      outer += c;
+      i++;
+    }
+  }
+  return { outer, inner };
+}
+
+const ENV_VALUED = new Set(["-u", "--unset", "-C", "--chdir"]);
+
+// The command `env` runs: its words after env's own options and assignments.
+function unwrapEnv(tokens: Token[]): Token[] {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i].value;
+    const split = t.match(/^(?:-[iv0]*S|--split-string=?)([\s\S]*)$/);
+    if (split) {
+      const rest = split[1] ? tokens.slice(i + 1) : tokens.slice(i + 2);
+      return [...tokenize(split[1] || (tokens[i + 1]?.value ?? "")), ...rest];
+    }
+    if (ENV_VALUED.has(t)) i += 2;
+    else if (t.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) i++;
+    else break;
+  }
+  return tokens.slice(i);
+}
+
 // Every segment is scanned, with no cap: any cap drops executables, and a floor
 // that silently loses `rm` is worse than no floor. Cost is linear (a 7 MB, 1M-
 // segment pipeline derives in ~300 ms) against a DB round trip per gated call.
-function collectExecutables(command: string, depth: number, out: Set<string>): void {
-  for (const segment of splitSegments(command)) {
-    const tokens = tokenize(segment);
-    const { exe, index } = segmentExecutable(tokens);
+function collectExecutables(command: string, depth: number, out: Set<string>, legacy = false, whole = command): void {
+  const { outer, inner } = legacy ? { outer: command, inner: [] } : liftSubstitutions(command);
+  for (const nested of inner) collectExecutables(nested, depth, out, legacy, whole);
+  for (const segment of splitSegments(outer, !legacy)) {
+    let tokens = tokenize(segment);
+    let { exe, index } = segmentExecutable(tokens);
+    // `env X=1 git push` runs git; bare `env` keeps its own name.
+    while (!legacy && exe === "env") {
+      const unwrapped = unwrapEnv(tokens.slice(index + 1));
+      if (unwrapped.length === 0) break;
+      tokens = unwrapped;
+      ({ exe, index } = segmentExecutable(tokens));
+    }
     if (!exe) continue;
+    // A program name that is itself computed says nothing reusable: key it on
+    // the whole command, so consent covers this exact text only.
+    if (!legacy && exe.includes(SUBSTITUTED)) {
+      out.add(`computed:${bytesToHex(sha256(utf8ToBytes(whole)))}`);
+      continue;
+    }
     // One level only. Deeper nesting keys on the inner shell's name, which is
     // why the escalate floor is best-effort rather than evasion-proof.
     if (depth === 0 && WRAPPER_SHELLS.has(exe)) {
       const flag = tokens.findIndex((t, k) => k > index && (t.value === "-c" || t.value === "-lc"));
       const payload = flag === -1 ? undefined : tokens[flag + 1];
       if (payload) {
-        collectExecutables(payload.value, depth + 1, out);
+        collectExecutables(payload.value, depth + 1, out, legacy, whole);
         continue;
       }
     }
@@ -218,6 +326,20 @@ export function bashScopeKey(command: string): string {
   const out = new Set<string>();
   collectExecutables(command, 0, out);
   return [...out].sort().join("+");
+}
+
+// The key a shell call derived before substitutions, background jobs, subshells
+// and `env` were looked into, or undefined when it is the same. Consulted for a
+// stored `never` only (approval-gate.ts), like coarseScopeKey.
+export function legacyScopeKey(toolName: string, input: unknown, scopeKey: string): string | undefined {
+  const command = shellCommandOf(toolName, input);
+  if (command === undefined) return undefined;
+  const action = bashScopeKey(command);
+  if (!scopeKey.endsWith(`+${action}`)) return undefined;
+  const out = new Set<string>();
+  collectExecutables(command, 0, out, true);
+  const legacy = [...out].sort().join("+");
+  return legacy === action ? undefined : scopeKey.slice(0, scopeKey.length - action.length) + legacy;
 }
 
 const PATCH_FILE_HEADERS = ["*** Add File: ", "*** Delete File: ", "*** Update File: "];

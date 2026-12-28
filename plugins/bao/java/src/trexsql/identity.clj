@@ -38,18 +38,71 @@
   [obj]
   (reset! authorizer obj))
 
-(defn permitted?
-  "Whether the current WebAPI user holds `permission`. False when there is
-   nobody to ask or the question cannot be answered."
-  [permission]
+(def ^:private authorizer-class "org.ohdsi.webapi.security.authz.AuthorizationService")
+(def ^:private access-type-class "org.ohdsi.webapi.security.authz.access.AccessType")
+
+(defn- webapi-class ^Class [^String class-name]
+  (try (Class/forName class-name) (catch ClassNotFoundException _ nil)))
+
+(defn- ask
+  "Call a boolean permission method of the authorizer. WebAPI's bean is a proxy
+   subclass whose methods a native image cannot enumerate, so the Method is
+   looked up on AuthorizationService itself. False when it cannot answer."
+  [^String method & args]
   (if-let [a @authorizer]
     (try
-      (true? (clojure.lang.Reflector/invokeInstanceMethod
-               a "isPermitted" (object-array [permission])))
+      (let [declared (webapi-class authorizer-class)]
+        (true? (if (and declared (.isInstance declared a))
+                 (.invoke (.getMethod declared method (into-array Class (map class args)))
+                          a (object-array args))
+                 (clojure.lang.Reflector/invokeInstanceMethod a method (object-array args)))))
       (catch Exception e
-        (log/warn (str "Permission check failed for " permission ": " (.getMessage e)))
+        (log/warn (str "Permission check " method " failed for " (first args) ": " (.getMessage e)))
         false))
     false))
+
+(defn permitted?
+  "Whether the current WebAPI user holds `permission`. False when there is
+   nobody to ask or the question cannot be answered. WebAPI keeps the user on
+   the request thread, so this and the source checks below only work there."
+  [permission]
+  (ask "isPermitted" permission))
+
+(defonce ^:private security-off (atom false))
+
+(defn set-security-disabled!
+  "true when WebAPI runs without any sign-in method, so there are no users to
+   check (TrexSQLAutoConfiguration/securityDisabled). Anything else means the
+   checks apply."
+  [v]
+  (reset! security-off (true? v)))
+
+(defn security-disabled? []
+  @security-off)
+
+(defn source-admin?
+  "May manage every source's caches and the settings shared between sources."
+  []
+  (or (security-disabled?)
+      (permitted? "write:source")
+      (permitted? "admin:source")))
+
+(defn all-sources?
+  "Whether the current user has `access` (:read or :write) to every source."
+  [access]
+  (or (security-disabled?)
+      (permitted? "write:source")
+      (and (= :read access) (permitted? "read:source"))))
+
+(defn source-permitted?
+  "WebAPI's own rule for `access` (:read or :write) to one source: the global
+   permission, or a grant on that source. WRITE includes READ."
+  [source-key access]
+  (or (all-sources? access)
+      (let [grant (case access :read "READ" :write "WRITE")
+            access-type (webapi-class access-type-class)]
+        (ask "hasSourceAccess" source-key
+             (if access-type (Enum/valueOf access-type grant) grant)))))
 
 (defn login
   "The authenticated WebAPI login on a Ring request, or nil. WebAPI gives

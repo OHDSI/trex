@@ -429,6 +429,14 @@ pub async fn create_session_on(endpoint: &str, token: &str) -> Result<(), String
     Ok(())
 }
 
+/// Restart the idle time of a session. A data node of an older version answers
+/// with an error, which callers can ignore.
+pub async fn keep_session_on(endpoint: &str, token: &str) -> Result<(), String> {
+    let mut client = FlightClient::connect(endpoint).await?.with_session(token.to_string());
+    client.do_action("keep_session", "{}").await?;
+    Ok(())
+}
+
 /// One-shot destroy_session call. Server returns Ok even if the session was already gone.
 pub async fn destroy_session_on(endpoint: &str, token: &str) -> Result<(), String> {
     let mut client = FlightClient::connect(endpoint).await?.with_session(token.to_string());

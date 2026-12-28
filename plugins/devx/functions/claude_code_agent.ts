@@ -67,7 +67,7 @@ export async function ensureClaudeCodeServer() {
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 1000));
     try {
-      const resp = await fetch(`http://localhost:${CLAUDE_PORT}/health`);
+      const resp = await fetch(`http://127.0.0.1:${CLAUDE_PORT}/health`);
       if (resp.ok) return;
     } catch {}
   }
@@ -249,7 +249,7 @@ export async function streamClaudeCodeChat({
   try {
     await ensureClaudeCodeServer();
 
-    const response = await fetch(`http://localhost:${CLAUDE_PORT}/chat`, {
+    const response = await fetch(`http://127.0.0.1:${CLAUDE_PORT}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -373,7 +373,7 @@ export async function streamClaudeCodeChat({
 
                 // Forward answer to Node.js server
                 const userResponse = answer ? (typeof answer === "string" ? answer : JSON.stringify(answer)) : "";
-                await fetch(`http://localhost:${CLAUDE_PORT}/elicitation/${requestId}`, {
+                await fetch(`http://127.0.0.1:${CLAUDE_PORT}/elicitation/${requestId}`, {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({

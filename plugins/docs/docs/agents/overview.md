@@ -86,7 +86,9 @@ sequenceDiagram
   concurrent turn. It goes into a follow-up queue (`message.queued` event).
 - **Steering.** A queued message reaches the running top-level turn at the next
   step boundary instead of waiting for the turn to end. It is stored as a
-  `user-message` step and announced as `message.steered`.
+  `user-message` step and announced as `message.steered`. Messages still queued
+  when the turn completes or fails run as the next turn. After a cancel they
+  wait for the next message.
 - **Cancel.** `POST /eve/v1/session/:id/cancel` (session owner only) aborts the
   running turn, denies its pending approvals and stops its live subagents.
 - **Stale turns.** A worker lives at most 2 hours, and a periodic sweep reaps
@@ -170,7 +172,9 @@ Cache reads and writes are reported in the turn's usage (see
 
 The runtime is provider-agnostic and uses the AI SDK. A model is a
 `provider/model-id` string in `agent.ts`, or the result of the
-`resolveModel` hook (a string or `{ provider, modelId, apiKey?, baseURL? }`).
+`resolveModel` hook (a string or `{ provider, modelId, apiKey?, baseURL? }`). A
+`baseURL` returned by the hook needs an `apiKey` with it: the keys below are only
+sent to the endpoints the environment names.
 With neither, `TREX_AGENTS_DEFAULT_MODEL` is used.
 
 | Prefix | Credentials (env) | Notes |
@@ -275,7 +279,9 @@ flowchart TD
 
 - `Bash` and the tools that run like it (`BashStart`, `BashInput`) are keyed
   on the executables in the command. `git` also includes the subcommand, for
-  example `git:push`.
+  example `git:push`. Commands inside `$(...)`, backticks, subshells, `env` and
+  background jobs count too, so a grant for `ls` does not cover
+  `ls $(git push)`.
 - File tools are keyed on the path.
 - `always` is refused for any tool on the escalate list and for `BashInput`.
 
@@ -334,7 +340,9 @@ to a reviewer model before a person is asked:
   to a person.
 - A `Bash` command made only of recognized read-only commands (for example
   `git status`, `git log`, `cat`, `grep`, `sed -n`, `find` without actions) and
-  on no escalate tier is allowed by rule, without asking the model.
+  on no escalate tier is allowed by rule, without asking the model. `git` runs
+  there without programs the repository configures (fsmonitor, hooks, diff
+  drivers, content filters). `git -C`, and `git` after a `cd`, go to the model.
 - `needsApproval: "human"` tools never go to the reviewer.
 
 The reviewer model is `TREX_AUTO_REVIEW_MODEL` (`provider/model-id`) when set,

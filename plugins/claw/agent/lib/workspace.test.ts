@@ -77,3 +77,32 @@ Deno.test("readCoderFile: worktree first, app-root fallback, unsafe/missing -> n
     await Deno.remove(base, { recursive: true });
   }
 });
+
+Deno.test("readCoderFile follows links inside the app's directory only", async () => {
+  const prevEnv = Deno.env.get("DEVX_WORKSPACE_DIR");
+  const base = await Deno.makeTempDir();
+  Deno.env.set("DEVX_WORKSPACE_DIR", base);
+  try {
+    const appRoot = workspaceRoot("u1", "app1");
+    await Deno.mkdir(`${appRoot}/.worktrees/s1`, { recursive: true });
+    await Deno.mkdir(`${base}/u1/app2`, { recursive: true });
+    await Deno.writeTextFile(`${base}/u1/app2/other.md`, "OTHER");
+    await Deno.writeTextFile(`${appRoot}/a.md`, "A");
+    await Deno.symlink("../../a.md", `${appRoot}/.worktrees/s1/in.md`);
+    await Deno.symlink(`${base}/u1/app2/other.md`, `${appRoot}/.worktrees/s1/out.md`);
+    await Deno.symlink(`${base}/u1/app2`, `${appRoot}/.worktrees/s1/dir`);
+    await Deno.symlink(`${base}/u1/app2`, `${base}/u1/app3`);
+    const text = async (app: string, path: string) => {
+      const f = await readCoderFile("u1", app, "s1", path);
+      return f && new TextDecoder().decode(f.bytes);
+    };
+    assertEquals(await text("app1", "in.md"), "A");
+    assertEquals(await text("app1", "out.md"), null);
+    assertEquals(await text("app1", "dir/other.md"), null);
+    assertEquals(await text("app3", "other.md"), null);
+  } finally {
+    if (prevEnv === undefined) Deno.env.delete("DEVX_WORKSPACE_DIR");
+    else Deno.env.set("DEVX_WORKSPACE_DIR", prevEnv);
+    await Deno.remove(base, { recursive: true });
+  }
+});

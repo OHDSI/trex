@@ -4,8 +4,8 @@ import { checkAuthorization } from "./authz.ts";
 import type { AccessTokenClaims } from "../auth/jwt.ts";
 
 // DB-backed: private-channel read/write authz follows RLS policies on
-// realtime.messages, keyed on realtime.topic(). Requires V2__realtime_authz_probe
-// (realtime._authz_probe) applied to the target DB. Skips cleanly without DATABASE_URL.
+// realtime.messages, keyed on realtime.topic(). Requires the realtime migrations
+// applied to the target DB: V4 is what enables RLS. Skips cleanly without DATABASE_URL.
 // sanitizeResources/sanitizeOps disabled: checkAuthorization uses the shared
 // module-level pool from db.ts, which we intentionally leave open (mirrors
 // subscriptions.test.ts / walrus.test.ts).
@@ -22,7 +22,6 @@ Deno.test({
   const pool = new Pool({ connectionString: url });
   try {
     await pool.query(`
-      ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
       DROP POLICY IF EXISTS rt_read_room1 ON realtime.messages;
       DROP POLICY IF EXISTS rt_write_room2 ON realtime.messages;
       CREATE POLICY rt_read_room1 ON realtime.messages FOR SELECT TO authenticated
@@ -46,12 +45,65 @@ Deno.test({
     const room2 = await checkAuthorization(claims, "room2");
     assertEquals(room2.write, true);
     assertEquals(room2.read, false);
+    assertEquals(room2.presence, { read: false, write: true });
+
+    // Policies can tell the two extensions apart.
+    await pool.query(`CREATE POLICY rt_presence_room3 ON realtime.messages FOR ALL TO authenticated
+      USING (realtime.topic() = 'room3' AND extension = 'presence')`);
+    assertEquals(await checkAuthorization(claims, "room3"), {
+      read: false,
+      write: false,
+      presence: { read: true, write: true },
+    });
   } finally {
     await pool.query(`
       DROP POLICY IF EXISTS rt_read_room1 ON realtime.messages;
-      DROP POLICY IF EXISTS rt_write_room2 ON realtime.messages;`).catch(() => {});
+      DROP POLICY IF EXISTS rt_write_room2 ON realtime.messages;
+      DROP POLICY IF EXISTS rt_presence_room3 ON realtime.messages;`).catch(() => {});
     await pool.end();
   }
+  },
+});
+
+Deno.test({
+  name: "realtime.send as an app role needs an INSERT policy; the owner does not",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const url = Deno.env.get("DATABASE_URL");
+    if (!url) {
+      console.warn("skip: DATABASE_URL not set");
+      return;
+    }
+    const pool = new Pool({ connectionString: url, max: 1 });
+    const topic = `send-${crypto.randomUUID()}`;
+    const send = async (role?: string) => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        if (role) await client.query("SELECT set_config('role', $1, true)", [role]);
+        await client.query("SELECT realtime.send('{}'::jsonb, 'e', $1, false)", [topic]);
+        await client.query("COMMIT");
+      } finally {
+        client.release();
+      }
+      const r = await pool.query("SELECT count(*)::int AS n FROM realtime.messages WHERE topic = $1", [topic]);
+      return r.rows[0].n;
+    };
+    try {
+      await pool.query("DROP POLICY IF EXISTS rt_send ON realtime.messages");
+      assertEquals(await send(), 1);
+      assertEquals(await send("authenticated"), 1); // refused with a warning
+      await pool.query(`CREATE POLICY rt_send ON realtime.messages FOR INSERT TO authenticated
+        WITH CHECK (realtime.topic() LIKE 'send-%' AND private = false)`);
+      assertEquals(await send("authenticated"), 2);
+      assertEquals(await send("anon"), 2);
+      await pool.query("SELECT realtime.send_binary('\\x01'::bytea, 'e', $1, false)", [topic]);
+      assertEquals((await pool.query("DELETE FROM realtime.messages WHERE topic = $1", [topic])).rowCount, 3);
+    } finally {
+      await pool.query("DROP POLICY IF EXISTS rt_send ON realtime.messages").catch(() => {});
+      await pool.end();
+    }
   },
 });
 
@@ -60,13 +112,14 @@ Deno.test({
 // Deny-all with no DATABASE_URL needed.
 Deno.test("checkAuthorization fails closed on unexpected/missing role", async () => {
   const missing = await checkAuthorization({} as unknown as AccessTokenClaims, "room1");
-  assertEquals(missing, { read: false, write: false });
+  const none = { read: false, write: false, presence: { read: false, write: false } };
+  assertEquals(missing, none);
 
   const privileged = await checkAuthorization(
     { role: "postgres", sub: "u1", exp: 9999999999 } as unknown as AccessTokenClaims,
     "room1",
   );
-  assertEquals(privileged, { read: false, write: false });
+  assertEquals(privileged, none);
 
   const allowed = new Set(["authenticated", "anon", "service_role"]);
   assertEquals(allowed.has("postgres"), false);

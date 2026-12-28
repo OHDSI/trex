@@ -13,14 +13,19 @@
 // Both outcomes come back the same way, which is why this is a select rather
 // than an approve-only gate: a deny must reach the coder too, or its turn sits
 // parked until the 30-minute approval timeout.
-import { postChannelMessage } from "./discord-rest.ts";
+import { matchGateText } from "eve/core/channels/gate-text.ts";
+import { type AttachmentUpload, postChannelMessage } from "./discord-rest.ts";
 import type { PendingApproval } from "./code-session.ts";
+import type { ChannelEntry } from "./human-message.ts";
+import type { CoderGate } from "./state.ts";
 
 // Must match CHOICE_CUSTOM_ID in the Discord adapter's handleComponent branch.
 const CHOICE_CUSTOM_ID = "eve_choice";
 const AMBER = 0xE67E22;
 // Discord caps a select option's value at 100 chars; a requestId is a uuid.
 const VALUE_MAX = 100;
+// An embed description holds 4096 characters; the rest is the card's own text.
+const INPUT_INLINE_MAX = 3600;
 const INPUT_PREVIEW_MAX = 1200;
 
 export type ApprovalDecision = "approve" | "deny";
@@ -39,10 +44,63 @@ export function approvalChoiceValue(decision: ApprovalDecision, requestId: strin
   return value;
 }
 
+/**
+ * What the team last decided about this gate, or null. A button pick names the
+ * request. A typed decision counts when it was sent after the gate opened and
+ * either names the request or the gate is the only one waiting.
+ */
+export function teamDecision(
+  entries: Array<ChannelEntry & { recordedAt: number }>,
+  requestId: string,
+  gate: Pick<CoderGate, "createdAt" | "only">,
+): ApprovalDecision | null {
+  let decision: ApprovalDecision | null = null;
+  for (const e of entries) {
+    if (e.kind === "pick") {
+      const [verb, id, ...rest] = e.value.split(/\s+/);
+      if (id === requestId && rest.length === 0 && (verb === "approve" || verb === "deny")) decision = verb;
+      continue;
+    }
+    if ((e.kind === "message" && e.sentAt || e.recordedAt) < gate.createdAt) continue;
+    const named = e.content.includes(requestId);
+    if (!named && !gate.only) continue;
+    const match = matchGateText(e.content.replaceAll(requestId, " ").replaceAll("`", ""));
+    if (match?.kind !== "approve" && match?.kind !== "deny") continue;
+    // An answer replies to some question of claw's, so a bare "yes" may be
+    // about something else.
+    if (match.kind === "approve" && e.kind === "answer" && !named && !/^approved?\b/i.test(e.content)) continue;
+    decision = match.kind;
+  }
+  return decision;
+}
+
+const ARGUMENTS_UNAVAILABLE = "The arguments could not be read. Open the coder's chat to see them before approving.";
+
 /** One-line human summary of the tool call being gated. */
 export function describeToolCall(pending: PendingApproval): string {
-  const input = pending.input === undefined ? "" : JSON.stringify(pending.input);
-  return input ? `${pending.toolName} ${input}` : pending.toolName;
+  return pending.input === undefined
+    ? `${pending.toolName} (${ARGUMENTS_UNAVAILABLE})`
+    : `${pending.toolName} ${JSON.stringify(pending.input)}`;
+}
+
+// Characters that would render as nothing or reorder the text around them.
+const INVISIBLE = /[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+
+// The arguments as the card shows them: in full when they fit, otherwise the
+// start of them with the whole text attached.
+function renderInput(pending: PendingApproval): { text: string; files?: AttachmentUpload[] } {
+  if (pending.input === undefined) return { text: ARGUMENTS_UNAVAILABLE };
+  if (pending.input === null) return { text: "No arguments." };
+  const full = JSON.stringify(pending.input, null, 2)
+    .replace(INVISIBLE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  // A code fence inside the arguments would end the card's own.
+  if (full.length <= INPUT_INLINE_MAX && !full.includes("```")) return { text: `\`\`\`json\n${full}\n\`\`\`` };
+  const name = `${pending.toolName.replace(/[^A-Za-z0-9_-]/g, "_")}-arguments.json`;
+  const preview = full.slice(0, INPUT_PREVIEW_MAX).replaceAll("```", "'''");
+  return {
+    text: `\`\`\`json\n${preview}\n\`\`\`\n**This is only a preview. Read the full arguments in the attached \`${name}\` before deciding.**`,
+    files: [{ name, bytes: new TextEncoder().encode(full), contentType: "application/json" }],
+  };
 }
 
 // Posts one card per pending request: what the coder wants to run, and an
@@ -52,11 +110,10 @@ export async function postApprovalRequest(
   opts: { botToken: string; channelId: string; pending: PendingApproval },
 ): Promise<{ id: string }> {
   const { pending } = opts;
-  const raw = pending.input === undefined ? "" : JSON.stringify(pending.input, null, 2);
-  const preview = raw.length > INPUT_PREVIEW_MAX ? `${raw.slice(0, INPUT_PREVIEW_MAX)}\n…` : raw;
+  const { text, files } = renderInput(pending);
   const embed = {
     title: `Coder needs approval: ${pending.toolName}`.slice(0, 256),
-    description: (preview ? `\`\`\`json\n${preview}\n\`\`\`` : "No arguments.") +
+    description: text +
       "\n\nThe coding agent is paused until someone decides.",
     color: AMBER,
   };
@@ -90,6 +147,7 @@ export async function postApprovalRequest(
     channelId: opts.channelId,
     embeds: [embed],
     components,
+    ...(files ? { files } : {}),
   });
 }
 
@@ -103,9 +161,11 @@ export function parkedReply(pending: PendingApproval[], posted: boolean): string
     posted
       ? "Approve/Deny buttons are in the thread. When the team picks, you are resumed with " +
         "\"The team selected: approve <requestId>\" (or deny) — call resolveCoderApproval with that " +
-        "requestId and decision. Do NOT send the coder a new message: it would start a second turn " +
+        "requestId and decision. A typed \"approve\" or \"deny\" works too. Only the team can approve: an " +
+        "approval nobody gave is refused. Do NOT send the coder a new message: it would start a second turn " +
         "on top of the parked one."
-      : "No channel to render the gate in — ask the humans here, then call resolveCoderApproval with " +
+      : "The gate could not be posted: show the humans the full call above and ask them to reply " +
+        "\"approve <requestId>\" or \"deny <requestId>\", then call resolveCoderApproval with " +
         "the requestId and their decision. Do NOT send the coder a new message.",
   ].join("\n");
 }

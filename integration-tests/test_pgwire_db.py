@@ -4,6 +4,8 @@ Verifies that pgwire can be registered and discovered as a db service,
 and that multiple pgwire nodes work with gossip-based service discovery.
 """
 
+import json
+
 import psycopg2
 from conftest import wait_for
 
@@ -53,6 +55,10 @@ def test_db_start_pgwire_service(node_factory):
     )
     pgwire_rows = [r for r in services if r[1] == "pgwire"]
     assert len(pgwire_rows) >= 1
+    assert json.loads(pgwire_rows[0][6]) == {
+        "host": "127.0.0.1",
+        "port": node.pgwire_port,
+    }
 
     conn = psycopg2.connect(
         host="127.0.0.1",
