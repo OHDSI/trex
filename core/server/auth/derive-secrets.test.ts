@@ -4,10 +4,10 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 
 const SCRIPT = new URL("../../../scripts/derive-secrets.ts", import.meta.url).pathname;
 
-async function runDeriveSecrets(dir: string): Promise<Record<string, string>> {
+async function runDeriveSecrets(dir: string, extraEnv: Record<string, string> = {}): Promise<Record<string, string>> {
   const { code, stderr } = await new Deno.Command(Deno.execPath(), {
     args: ["run", "--no-check", "--allow-env", "--allow-read", "--allow-write", SCRIPT, dir],
-    env: { TREX_ROOT_KEY: "" },
+    env: { TREX_ROOT_KEY: "", TREX_DERIVE_AUTHENTICATOR_PASSWORD: "", ...extraEnv },
     stdout: "null",
     stderr: "piped",
   }).output();
@@ -19,6 +19,23 @@ async function runDeriveSecrets(dir: string): Promise<Record<string, string>> {
   }
   return env;
 }
+
+Deno.test("derive-secrets adds a stable TREX_AUTHENTICATOR_PASSWORD to an existing secrets directory when asked", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const older = await runDeriveSecrets(dir);
+    assertEquals(older.TREX_AUTHENTICATOR_PASSWORD, undefined);
+
+    const optIn = { TREX_DERIVE_AUTHENTICATOR_PASSWORD: "true" };
+    const { TREX_AUTHENTICATOR_PASSWORD: pw, ...rest } = await runDeriveSecrets(dir, optIn);
+    assertEquals(rest, older);
+    assert(/^[0-9a-f]{64}$/.test(pw ?? ""), `unexpected TREX_AUTHENTICATOR_PASSWORD: ${pw}`);
+    for (const [k, v] of Object.entries(rest)) assert(v !== pw, `authenticator password equals ${k}`);
+    assertEquals((await runDeriveSecrets(dir, optIn)).TREX_AUTHENTICATOR_PASSWORD, pw);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test("derive-secrets emits a stable TREX_PGWIRE_PASSWORD for the pgwire service", async () => {
   const dir = await Deno.makeTempDir();

@@ -265,13 +265,28 @@ Execute a distributed SQL query. Routes through DataFusion when distributed mode
 | sql | VARCHAR | SQL query to execute |
 
 **Returns:** TABLE — one column per result column of the query, named after
-it; every column is returned as VARCHAR. When distributed mode is enabled the
+it; every column is returned as VARCHAR and SQL NULLs stay NULL. When distributed mode is enabled the
 query first passes admission control and fails with `Query rejected: ...` or
 `Query queued at position N` if it cannot run now.
 
 ```sql
 SELECT * FROM trex_db_query('SELECT count(*) FROM distributed_table');
 ```
+
+Without distributed mode, every node that holds the table runs its part of the
+query and the results are merged. The outcome equals that of a single node,
+including `DISTINCT`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`. A query fails
+with `... cannot be combined across shards` if it needs rows from several nodes
+in one place, for example:
+
+- aggregates such as `median` or `string_agg`, and window functions, unless
+  they are grouped or partitioned by the partition column;
+- joins of partitioned tables on anything but their partition columns, or of
+  tables that are partitioned differently.
+
+Tables that were distributed by hand, without `trex_db_partition_table`, are
+taken to be replicated or co-located on the columns they are joined on. The
+query also fails if a node that holds part of a table cannot be reached.
 
 ### `trex_db_set_priority(priority)`
 
@@ -329,6 +344,9 @@ Partition an existing table with hash or range strategy.
 
 **Returns:** VARCHAR
 
+The rows are first copied to the target nodes and then put in place on all of
+them. If any step fails, the table stays as it was.
+
 ```sql
 SELECT trex_db_partition_table('events', '{"strategy": "hash", "column": "user_id", "partitions": 4}');
 ```
@@ -353,7 +371,8 @@ SELECT trex_db_create_table(
 
 ### `trex_db_repartition_table(table_name, config)`
 
-Change partitioning strategy of an existing distributed table.
+Change partitioning strategy of an existing distributed table. As with
+`trex_db_partition_table`, a failure leaves the current partitions in place.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -393,6 +412,10 @@ values taken from the JSON config:
 **Returns:** VARCHAR — a status message. Unknown extensions, invalid JSON and
 start failures are reported in the returned string rather than raised.
 
+If `config` equals what [`trex_db_services()`](#trex_db_services) lists for a
+service this node started, the node uses its full original config, so a restart
+needs no credentials. Any other `config` must be complete.
+
 :::caution
 The SQL that `trex_db_start_service` generates for `flight`, `chdb`, `etl`
 and the `distributed-*` services calls legacy function names
@@ -405,7 +428,7 @@ function instead (`trex_db_flight_start`, [`trex_chdb_start`](chdb),
 :::
 
 ```sql
-SELECT trex_db_start_service('pgwire', '{"host": "0.0.0.0", "port": 5432}');
+SELECT trex_db_start_service('pgwire', '{"host": "0.0.0.0", "port": 5432, "password": "<password>"}');
 ```
 
 ### `trex_db_stop_service(extension)`
@@ -616,7 +639,12 @@ List all running services across the cluster.
 | port | VARCHAR | Service port |
 | status | VARCHAR | Running status |
 | uptime_seconds | VARCHAR | Service uptime |
-| config | VARCHAR | JSON configuration |
+| config | VARCHAR | Published part of the JSON configuration |
+
+Nodes share only selected config fields, such as `host`, `port`, `data_path`,
+`pipeline_name` and the batch and retry settings. All other fields, including
+`password`, `db_credentials`, `token` and `connection_string`, stay on the node
+that runs the service.
 
 ```sql
 SELECT * FROM trex_db_services();

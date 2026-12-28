@@ -100,7 +100,7 @@ Requests are SigV4-signed. The plugin does not pass static S3 access keys to
 the worker, so use session-token mode: access key ID = the tenant id
 (`STORAGE_TENANT_ID`, default `storage-single-tenant`), secret key = the
 worker's anon key (set to the storage JWT secret by the plugin's env), session
-token = a user JWT, region `local`.
+token = a user JWT, region = `STORAGE_S3_REGION` (default `local`).
 
 ## TUS resumable uploads
 
@@ -134,20 +134,32 @@ If the plugin isn't loaded, every `/storage/v1/*` route returns `503`.
 
 ## Configuration
 
-The worker only sees the env vars declared in the plugin's `package.json`, so
-the storage backend is always the local `file` backend. The container
-variables it maps through:
+The worker only sees the env vars declared in the plugin's `package.json`. The
+container variables it maps through:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `STORAGE_FILE_BACKEND_PATH` | `/tmp/storage` | Disk path for the file backend. |
+| `STORAGE_BACKEND` | `file` | Where objects are kept: `file` (local disk) or `s3`. |
+| `STORAGE_FILE_BACKEND_PATH` | `/tmp/storage` | Disk path for the file backend. The compose files set it to `/usr/src/data/storage`, on the `storage-data` volume. |
 | `STORAGE_FILE_SIZE_LIMIT` | `52428800` (50 MiB) | Per-object byte cap. The core proxy uses the same value as its request-body limit. |
 | `STORAGE_JWT_SECRET` | `PGRST_JWT_SECRET` | Secret used to verify JWTs. |
-| `STORAGE_S3_BUCKET` | `local` | Global bucket name (the top-level directory under the backend path). |
+| `STORAGE_S3_BUCKET` | `local` | S3 bucket that holds all objects. For the file backend, the top-level directory under the backend path. |
+| `STORAGE_S3_REGION` | `local` | Region of the S3 bucket, and the region clients sign requests to `/s3` with. |
+| `STORAGE_S3_ENDPOINT` | AWS | Endpoint of another S3-compatible service. |
+| `STORAGE_S3_FORCE_PATH_STYLE` | `false` | Set to `true` for services that need path-style bucket URLs. |
 | `STORAGE_TENANT_ID` | `storage-single-tenant` | Single-tenant id. |
 
+With `STORAGE_BACKEND=s3`, credentials come from `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` (plus `AWS_SESSION_TOKEN`), or from the container's IAM
+role when those are unset. The role needs `s3:GetObject`, `s3:PutObject`,
+`s3:DeleteObject`, `s3:ListBucket`, `s3:AbortMultipartUpload` and
+`s3:ListMultipartUploadParts`. Changing the backend does not move existing
+objects.
+
 Storage runs its own migrations into the `storage` schema when the worker
-first starts.
+first starts, then grants the API roles access to it. `service_role` can read
+and write every table; `anon` and `authenticated` reach only the rows that your
+row-level security policies allow.
 
 ## Compatibility
 

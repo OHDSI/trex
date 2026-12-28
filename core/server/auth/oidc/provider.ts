@@ -4,7 +4,7 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { accessTokenClaims, idTokenClaims, userInfoClaims } from "./custom-claims.ts";
 import { OIDC_RATE_LIMIT_WINDOW, oidcIssuer, oidcRateLimitMax, SERVICE_SCOPE } from "./config.ts";
-import { refreshTokenTtlDays } from "../refresh-token-ttl.ts";
+import { accessTokenTtlSeconds, oidcRefreshTokenTtlSeconds } from "../session-timeout.ts";
 
 export function trexOAuthProvider() {
   return oauthProvider({
@@ -27,7 +27,12 @@ export function trexOAuthProvider() {
     // trex's id_tokens lived 3600 seconds (the deleted claims.ts); the plugin
     // defaults to 36000.
     idTokenExpiresIn: 3600,
-    accessTokenExpiresIn: 3600,
+    // Read once at start-up, as is refreshTokenExpiresIn: the plugin takes fixed
+    // options. Capped by the idle and max limits, so an OIDC bearer can outlive the
+    // max lifetime by at most this TTL; /auth/v1 tokens are capped exactly.
+    accessTokenExpiresIn: accessTokenTtlSeconds(),
+    // oidc/hooks.ts looks refresh tokens up by this exact hash.
+    storeTokens: "hashed",
     // REFRESH_TOKEN_TTL_DAYS, the same knob trex's own refresh tokens read
     // (refresh-token-ttl.ts), so a deployment that shortened one does not find
     // the other still at 30 days. The two are not the same rule and cannot be:
@@ -35,8 +40,9 @@ export function trexOAuthProvider() {
     // plugin recomputes exp as `iat + ttl` on every rotation
     // (dist/introspect-njKASm3q.mjs:1610-1616), so this is a rolling window.
     // Wired anyway, because one inert knob is worse than one whose units are
-    // documented.
-    refreshTokenExpiresIn: refreshTokenTtlDays() * 24 * 60 * 60,
+    // documented. Capped at SESSION_IDLE_TIMEOUT_MINUTES, which the rolling
+    // window then enforces.
+    refreshTokenExpiresIn: oidcRefreshTokenTtlSeconds(),
     // Required options with no defaults. The login page is d2e's; consent is
     // never reached because the seeded client carries skipConsent, but a string
     // is still mandatory.

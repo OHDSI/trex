@@ -354,6 +354,12 @@ export function createStore(query: QueryFn) {
       return { requestId: row.request_id, tool: row.tool, ...(options && options.length ? { options } : {}) };
     },
 
+    // The arguments of a gated call, for a client that renders the gate itself.
+    async getApprovalInput(requestId: string): Promise<unknown> {
+      const r = await query(`SELECT input FROM agents.approvals WHERE request_id = $1`, [requestId]);
+      return r.rows[0]?.input ?? null;
+    },
+
     // "One turn at a time per session". The
     // session's in-flight turn (there should be at most one — see
     // service/handler.ts's startTurn, which checks this before creating a new

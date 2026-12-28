@@ -243,13 +243,11 @@ async function getPendingApproval(
       { method: "GET", headers: headers(args.userId) },
     );
     if (!res.ok) return null;
-    const body = (await res.json().catch(() => null)) as { pending?: { requestId: string; tool: string } | null } | null;
+    const body = (await res.json().catch(() => null)) as { pending?: { requestId: string; tool: string; input?: unknown } | null } | null;
     const p = body?.pending;
-    // The route mirrors getSinglePendingApproval's shape (requestId/tool), not
-    // toolset.ts's input.requested wire shape — no raw tool-call `input` to
-    // preview here; coder-approval.ts's renderer already handles that (falls
-    // back to "No arguments.").
-    return p ? { requestId: p.requestId, toolName: p.tool, input: undefined } : null;
+    // `input` stays undefined when the server does not report it, and the card
+    // then says the arguments are unavailable.
+    return p ? { requestId: p.requestId, toolName: p.tool, input: p.input } : null;
   } catch (e) {
     console.error(`claw: pending-approval query failed for session ${args.codeSessionId} (falling back to the stream):`, e);
     return null;

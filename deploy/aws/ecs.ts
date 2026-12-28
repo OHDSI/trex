@@ -87,7 +87,14 @@ export function createEcs(opts: {
         Statement: [
           {
             Effect: "Allow",
-            Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
+            Action: [
+              "s3:GetObject",
+              "s3:PutObject",
+              "s3:DeleteObject",
+              "s3:ListBucket",
+              "s3:AbortMultipartUpload",
+              "s3:ListMultipartUploadParts",
+            ],
             Resource: [`arn:aws:s3:::${bucket}`, `arn:aws:s3:::${bucket}/*`],
           },
         ],

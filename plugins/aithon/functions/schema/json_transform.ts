@@ -50,7 +50,7 @@ function elementToTransformField(
   if (typeStr === null) {
     return null;
   }
-  return `"${name}": ${typeStr}`;
+  return `${JSON.stringify(name)}: ${typeStr}`;
 }
 
 function elementToTransformType(

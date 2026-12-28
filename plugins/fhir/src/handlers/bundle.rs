@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use crate::error::AppError;
 use crate::fhir::bundle_processor;
-use crate::handlers::upsert;
+use crate::handlers::{crud, upsert};
 use crate::query_executor::{QueryResult, RequestConn};
 use crate::schema::sql_builder;
-use crate::sql_safety::validate_dataset_id;
+use crate::sql_safety::{validate_dataset_id, validate_fhir_id, validate_resource_type};
 use crate::state::AppState;
 
 const MAX_BUNDLE_ENTRIES: usize = 10_000;
@@ -103,16 +103,7 @@ pub fn build_bundle_delete_sql(schema_name: &str, resource_type: &str, new_versi
 
 /// Stamp `id` and meta (versionId=1, lastUpdated) on a POST'd resource.
 pub fn stamp_post_resource_meta(resource: &mut Value, server_id: &str, now: &str) {
-    if let Some(obj) = resource.as_object_mut() {
-        obj.insert("id".to_string(), Value::String(server_id.to_string()));
-        obj.insert(
-            "meta".to_string(),
-            json!({
-                "versionId": "1",
-                "lastUpdated": now
-            }),
-        );
-    }
+    crud::stamp_resource_meta(resource, server_id, 1, now);
 }
 
 fn classify_bundle(body: &Value) -> Result<&str, AppError> {
@@ -248,6 +239,9 @@ async fn process_single_entry(
     entry: &bundle_processor::ProcessedEntry,
     outer_conn: Option<&RequestConn>,
 ) -> Result<Value, String> {
+    validate_resource_type(&entry.resource_type, &state.registry).map_err(|e| e.to_string())?;
+    validate_fhir_id(&entry.server_id).map_err(|e| e.to_string())?;
+
     let table_name = entry.resource_type.to_lowercase();
 
     match entry.method.as_str() {
@@ -309,68 +303,78 @@ async fn process_single_entry(
             ))
         }
         "DELETE" => {
-            if entry.server_id.is_empty() {
-                return Err("DELETE entry missing resource id".to_string());
-            }
-
-            let check_sql = build_delete_check_sql(schema_name, &entry.resource_type);
-
-            // Reuse the outer transaction conn when present so all delete-related
-            // statements run on the same connection; otherwise use a fresh per-op conn.
-            let owned_conn;
-            let conn_ref: &RequestConn = match outer_conn {
-                Some(c) => c,
+            match outer_conn {
+                Some(conn) => delete_entry(conn, schema_name, entry).await?,
                 None => {
-                    owned_conn = state.new_request_conn().map_err(|e| format!("conn: {e}"))?;
-                    &owned_conn
-                }
-            };
-
-            let check_result = conn_ref
-                .execute_params(check_sql, vec![entry.server_id.clone()])
-                .await;
-
-            let (current_version, current_raw) = match check_result {
-                QueryResult::Select { rows, .. } => {
-                    if rows.is_empty() {
-                        return Err(format!("Resource {}/{} not found", entry.resource_type, entry.server_id));
+                    let conn = state.new_request_conn().map_err(|e| format!("conn: {e}"))?;
+                    if let QueryResult::Error(e) = conn.execute("BEGIN TRANSACTION".to_string()).await {
+                        return Err(format!("Failed to begin transaction: {}", e));
                     }
-                    let v = rows[0]
-                        .get(0)
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(1);
-                    let raw = rows[0]
-                        .get(1)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("{}")
-                        .to_string();
-                    (v, raw)
+                    if let Err(e) = delete_entry(&conn, schema_name, entry).await {
+                        let _ = conn.execute("ROLLBACK".to_string()).await;
+                        return Err(e);
+                    }
+                    if let QueryResult::Error(e) = conn.execute("COMMIT".to_string()).await {
+                        return Err(format!("Failed to commit transaction: {}", e));
+                    }
                 }
-                QueryResult::Error(e) => return Err(format!("Delete check failed: {}", e)),
-                _ => return Err(format!("Resource {}/{} not found", entry.resource_type, entry.server_id)),
-            };
-
-            let new_version = current_version + 1;
-
-            let history_sql = crate::handlers::crud::build_history_insert_sql(schema_name, current_version);
-            let history_params = vec![entry.server_id.clone(), entry.resource_type.clone(), current_raw];
-            if let QueryResult::Error(e) = conn_ref.execute_params(history_sql, history_params).await {
-                eprintln!("[fhir] WARNING: history write failed for {}/{}: {}", entry.resource_type, entry.server_id, e);
             }
-
-            let delete_sql = build_bundle_delete_sql(schema_name, &entry.resource_type, new_version);
-
-            let result = conn_ref
-                .execute_params(delete_sql, vec![entry.server_id.clone()])
-                .await;
-
-            match result {
-                QueryResult::Error(e) => Err(format!("Delete failed: {}", e)),
-                _ => Ok(build_delete_response_entry()),
-            }
+            Ok(build_delete_response_entry())
         }
         _ => Err(format!("Unsupported method: {}", entry.method)),
+    }
+}
+
+/// Soft-delete the entry's resource and record its previous version; the caller owns the transaction.
+async fn delete_entry(
+    conn: &RequestConn,
+    schema_name: &str,
+    entry: &bundle_processor::ProcessedEntry,
+) -> Result<(), String> {
+    let check_sql = build_delete_check_sql(schema_name, &entry.resource_type);
+
+    let check_result = conn
+        .execute_params(check_sql, vec![entry.server_id.clone()])
+        .await;
+
+    let (current_version, current_raw) = match check_result {
+        QueryResult::Select { rows, .. } => {
+            if rows.is_empty() {
+                return Err(format!("Resource {}/{} not found", entry.resource_type, entry.server_id));
+            }
+            let v = rows[0]
+                .get(0)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1);
+            let raw = rows[0]
+                .get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            (v, raw)
+        }
+        QueryResult::Error(e) => return Err(format!("Delete check failed: {}", e)),
+        _ => return Err(format!("Resource {}/{} not found", entry.resource_type, entry.server_id)),
+    };
+
+    let new_version = current_version + 1;
+
+    let history_sql = crud::build_history_insert_sql(schema_name, current_version);
+    let history_params = vec![entry.server_id.clone(), entry.resource_type.clone(), current_raw];
+    if let QueryResult::Error(e) = conn.execute_params(history_sql, history_params).await {
+        return Err(format!("History write failed for {}/{}: {}", entry.resource_type, entry.server_id, e));
+    }
+
+    let delete_sql = build_bundle_delete_sql(schema_name, &entry.resource_type, new_version);
+
+    let result = conn
+        .execute_params(delete_sql, vec![entry.server_id.clone()])
+        .await;
+
+    match result {
+        QueryResult::Error(e) => Err(format!("Delete failed: {}", e)),
+        _ => Ok(()),
     }
 }
 

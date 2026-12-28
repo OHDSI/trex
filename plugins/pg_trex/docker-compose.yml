@@ -4,7 +4,8 @@ services:
       context: ../..
       dockerfile: plugins/pg_trex/Dockerfile
     ports:
-      - "45432:5432"
+      # Loopback only; set POSTGRES_BIND_ADDRESS=0.0.0.0 to publish it wider.
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:45432:5432"
     environment:
       POSTGRES_PASSWORD: test
       POSTGRES_HOST_AUTH_METHOD: trust

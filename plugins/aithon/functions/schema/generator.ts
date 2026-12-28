@@ -2,6 +2,7 @@
 // Port of plugins/fhir/src/schema/generator.rs
 
 import type { DefinitionRegistry, ElementInfo } from "../fhir/structure_definition.ts";
+import { escapeIdentifier } from "../sql_safety.ts";
 import { fhirToDuckdbType, isPrimitiveType } from "./type_mapping.ts";
 
 const MAX_RECURSION_DEPTH = 4;
@@ -16,7 +17,7 @@ export function generateDdl(
     throw new Error(`Unknown resource type: ${resourceType}`);
   }
 
-  const tableName = resourceType.toLowerCase();
+  const tableName = escapeIdentifier(resourceType.toLowerCase());
   const columns: string[] = [];
 
   columns.push("    _id VARCHAR NOT NULL");
@@ -34,7 +35,7 @@ export function generateDdl(
 
   columns.push("    PRIMARY KEY (_id)");
 
-  return `CREATE TABLE IF NOT EXISTS ${schemaName}."${tableName}"\n(\n${columns.join(",\n")}\n)`;
+  return `CREATE TABLE IF NOT EXISTS ${schemaName}.${tableName}\n(\n${columns.join(",\n")}\n)`;
 }
 
 function elementToColumn(
@@ -157,7 +158,7 @@ function quoteColumnName(name: string): string {
   // Strip FHIR choice type suffix [x] — not valid in SQL identifiers
   const clean = name.replace(/\[x\]$/, "");
   // Always quote to avoid SQL reserved word conflicts (when, for, end, etc.)
-  return `"${clean}"`;
+  return escapeIdentifier(clean);
 }
 
 function capitalize(s: string): string {

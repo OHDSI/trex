@@ -11,10 +11,11 @@ import { rotatePublishableKey, rotateSecretKey } from "../auth/sb-keys.ts";
 import { invalidateAuthKeysCache } from "../auth/api-keys.ts";
 import { sessionsQuery, sessionDetailQueries } from "./agent-runs-sql.ts";
 
-declare const Trex: any;
 declare const Deno: any;
 
+import { loadDatabaseCredential } from "../lib/database-credential.ts";
 import { escapeSql, validateInt } from "../lib/sql.ts";
+import { withTrexDb } from "../lib/trex-db.ts";
 
 function assertAdmin(context: any) {
   const role = context.pgSettings?.["app.user_role"];
@@ -459,8 +460,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexNodes(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute("SELECT * FROM trex_db_nodes()", []);
+            const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_nodes()", []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               nodeId: r.node_id || r[0] || "",
@@ -478,8 +478,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexServices(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute("SELECT * FROM trex_db_services()", []);
+            const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_services()", []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               nodeName: r.node_name || r[0] || "",
@@ -499,8 +498,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexClusterStatus(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute("SELECT * FROM trex_db_cluster_status()", []);
+            const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_db_cluster_status()", []));
             const rows = result?.rows || result || [];
             if (rows.length === 0) return null;
             const r = rows[0];
@@ -519,10 +517,9 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexDatabases(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(
+            const result = await withTrexDb("memory", (conn) => conn.execute(
               "SELECT database_name, database_oid, path, internal, type FROM duckdb_databases()", []
-            );
+            ));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               databaseName: r.database_name || r[0] || "",
@@ -540,10 +537,9 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexSchemas(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(
+            const result = await withTrexDb("memory", (conn) => conn.execute(
               "SELECT * FROM duckdb_schemas()", []
-            );
+            ));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               databaseName: r.database_name || r[0] || "",
@@ -560,7 +556,6 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexTables(_parent: any, args: { database?: string; schema?: string }, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
             let sql = "SELECT * FROM duckdb_tables()";
             const conditions: string[] = [];
             if (args.database) {
@@ -572,7 +567,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
             if (conditions.length > 0) {
               sql += " WHERE " + conditions.join(" AND ");
             }
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               databaseName: r.database_name || r[0] || "",
@@ -595,8 +590,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexExtensions(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute("SELECT * FROM duckdb_extensions()", []);
+            const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM duckdb_extensions()", []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               extensionName: r.extension_name || r[0] || "",
@@ -615,14 +609,13 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexMigrations(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
             const summaries: any[] = [];
 
             const schemaDir = Deno.env.get("SCHEMA_DIR");
             if (schemaDir) {
               try {
                 const sql = `SELECT version, name, status, applied_on, checksum FROM trex_migration_status_schema('${escapeSql(schemaDir)}', 'trexdb', '_config')`;
-                const result = await conn.execute(sql, []);
+                const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
                 const rows = result?.rows || result || [];
                 const migrations = rows.map((r: any) => ({
                   version: parseInt(r.version ?? r[0] ?? "0", 10),
@@ -661,8 +654,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async etlPipelines(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute("SELECT * FROM trex_etl_status()", []);
+            const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_etl_status()", []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -691,9 +683,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           const plugin = getTransformPlugins().find(p => p.pluginName === args.pluginName);
           if (!plugin) throw new Error(`Transform plugin '${args.pluginName}' not found`);
           try {
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_compile('${escapeSql(plugin.projectPath)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -718,9 +709,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const destSchema = `${args.destDb}.${args.destSchema}`;
             const sourceSchema = `${args.sourceSchema}`;
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_plan('${escapeSql(plugin.projectPath)}', '${escapeSql(destSchema)}', source_schema := '${escapeSql(sourceSchema)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -744,9 +734,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           if (!plugin) throw new Error(`Transform plugin '${args.pluginName}' not found`);
           try {
             const destSchema = `${args.destDb}.${args.destSchema}`;
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_freshness('${escapeSql(plugin.projectPath)}', '${escapeSql(destSchema)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -949,8 +938,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
             const sql = `SELECT install_results FROM trex_plugin_install('${escapeSql(packageSpec)}', '${escapeSql(dir)}')`;
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const parsed = rows.map((r: any) => {
               try {
@@ -982,8 +970,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
             const sql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const parsed = rows.map((r: any) => {
               try {
@@ -1009,14 +996,13 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
 
           try {
             const dir = Deno.env.get("PLUGINS_PATH") || "./plugins";
-            const conn = new Trex.TrexDB("memory");
 
             const delSql = `SELECT delete_results FROM trex_plugin_delete('${escapeSql(packageName)}', '${escapeSql(dir)}')`;
-            await conn.execute(delSql, []);
+            await withTrexDb("memory", (conn) => conn.execute(delSql, []));
 
             const spec = version ? `${packageName}@${escapeSql(version)}` : packageName;
             const installSql = `SELECT install_results FROM trex_plugin_install('${escapeSql(spec)}', '${escapeSql(dir)}')`;
-            const result = await conn.execute(installSql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(installSql, []));
             const rows = result?.rows || result || [];
             const parsed = rows.map((r: any) => {
               try {
@@ -1056,15 +1042,10 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
 
             const db = dbResult.rows[0];
 
-            const credResult = await mainPool.query(
-              `SELECT username, password FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-              [databaseId]
-            );
-            if (credResult.rows.length === 0) {
+            const cred = await loadDatabaseCredential(mainPool, databaseId);
+            if (!cred) {
               return { success: false, message: "No credentials configured" };
             }
-
-            const cred = credResult.rows[0];
 
             const testPool = new pg.Pool({
               host: db.host,
@@ -1111,8 +1092,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           const { extension, config } = args;
           try {
             const sql = `SELECT trex_db_start_service('${escapeSql(extension)}', '${escapeSql(config)}')`;
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const message = rows[0]?.[0] || rows[0]?.trex_db_start_service || "Service started";
             return { success: true, message, error: null };
@@ -1127,8 +1107,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           const { extension } = args;
           try {
             const sql = `SELECT trex_db_stop_service('${escapeSql(extension)}')`;
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const message = rows[0]?.[0] || rows[0]?.trex_db_stop_service || "Service stopped";
             return { success: true, message, error: null };
@@ -1142,13 +1121,12 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           assertAdmin(context);
           const { extension, config } = args;
           try {
-            const conn = new Trex.TrexDB("memory");
             // Stop the service first (ignore errors if not running)
             try {
-              await conn.execute(`SELECT trex_db_stop_service('${escapeSql(extension)}')`, []);
+              await withTrexDb("memory", (conn) => conn.execute(`SELECT trex_db_stop_service('${escapeSql(extension)}')`, []));
             } catch {}
             const sql = `SELECT trex_db_start_service('${escapeSql(extension)}', '${escapeSql(config)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const message = rows[0]?.[0] || rows[0]?.trex_db_start_service || "Service restarted";
             return { success: true, message, error: null };
@@ -1161,7 +1139,6 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async runPluginMigrations(_parent: any, args: { pluginName?: string }, context: any) {
           assertAdmin(context);
           try {
-            const conn = new Trex.TrexDB("memory");
             const allResults: any[] = [];
 
             type MigrationTarget = { name: string; path: string; schema: string; database: string };
@@ -1181,7 +1158,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
 
             for (const target of targets) {
               const sql = `SELECT version, name, status FROM trex_migration_run_schema('${escapeSql(target.path)}', '${escapeSql(target.schema)}', '${escapeSql(target.database)}')`;
-              const result = await conn.execute(sql, []);
+              const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
               const rows = result?.rows || result || [];
               for (const r of rows) {
                 allResults.push({
@@ -1242,21 +1219,17 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
             }
             const db = dbResult.rows[0];
 
-            const credResult = await mainPool.query(
-              `SELECT username, password FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-              [databaseId]
-            );
-            if (credResult.rows.length === 0) {
+            const cred = await loadDatabaseCredential(mainPool, databaseId);
+            if (!cred) {
               return { success: false, message: null, error: "No credentials configured for this database" };
             }
-            const cred = credResult.rows[0];
 
             const parts: string[] = [
               `host='${escapeSql(db.host)}'`,
               `port='${escapeSql(String(db.port))}'`,
               `dbname='${escapeSql(db.databaseName)}'`,
               `user='${escapeSql(cred.username)}'`,
-              `password='${escapeSql(cred.password)}'`,
+              `password='${escapeSql(cred.password ?? "")}'`,
             ];
 
             if (mode === "copy_and_cdc" || mode === "cdc_only") {
@@ -1280,8 +1253,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
               sql = `SELECT trex_etl_start('${escapeSql(name)}', '${escapeSql(connStr)}', '${escapeSql(mode)}')`;
             }
 
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const message = rows[0]?.[0] || rows[0]?.trex_etl_start || "Pipeline started";
             return { success: true, message, error: null };
@@ -1298,8 +1270,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           const { name } = args;
           try {
             const sql = `SELECT trex_etl_stop('${escapeSql(name)}')`;
-            const conn = new Trex.TrexDB("memory");
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const message = rows[0]?.[0] || rows[0]?.trex_etl_stop || "Pipeline stopped";
             return { success: true, message, error: null };
@@ -1320,9 +1291,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const destSchema = `${args.destDb}.${args.destSchema}`;
             const sourceSchema = `${args.sourceSchema}`;
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_run('${escapeSql(plugin.projectPath)}', '${escapeSql(destSchema)}', source_schema := '${escapeSql(sourceSchema)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const runResults = rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -1356,9 +1326,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           if (!plugin) throw new Error(`Transform plugin '${args.pluginName}' not found`);
           try {
             const destSchema = `${args.destDb}.${args.destSchema}`;
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_seed('${escapeSql(plugin.projectPath)}', '${escapeSql(destSchema)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -1383,9 +1352,8 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           try {
             const destSchema = `${args.destDb}.${args.destSchema}`;
             const sourceSchema = `${args.sourceSchema}`;
-            const conn = new Trex.TrexDB("memory");
             const sql = `SELECT * FROM trex_transform_test('${escapeSql(plugin.projectPath)}', '${escapeSql(destSchema)}', source_schema := '${escapeSql(sourceSchema)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               name: r.name || r[0] || "",
@@ -1402,8 +1370,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
           assertAdmin(context);
           const { extensionName } = args;
           try {
-            const conn = new Trex.TrexDB("memory");
-            await conn.execute(`LOAD '${escapeSql(extensionName)}'`, []);
+            await withTrexDb("memory", (conn) => conn.execute(`LOAD '${escapeSql(extensionName)}'`, []));
             return { success: true, message: `Extension '${extensionName}' loaded`, error: null };
           } catch (err: any) {
             console.error("loadExtension error:", err);

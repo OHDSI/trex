@@ -157,7 +157,7 @@ check-etl:
 
 test-etl: check-etl
 	@mkdir -p coverage
-	$(PYTEST) -v $(PYTEST_COV_ARGS) test_etl_standalone.py
+	$(PYTEST) -v $(PYTEST_COV_ARGS) test_etl_standalone.py test_etl_replication.py
 
 check-db:
 	@test -f $(DB_EXT) || (echo "Build db first: cd ../plugins/db && make configure && make debug" && exit 1)

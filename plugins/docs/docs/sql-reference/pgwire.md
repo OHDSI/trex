@@ -155,6 +155,24 @@ These mechanics are transparent — `psql` and JDBC drivers see a normal Postgre
 session. They matter if you're benchmarking pool sizing or debugging "lost"
 session-local state across statements.
 
+## Prepared Statements & Parameters
+
+Drivers that use the extended query protocol (pgJDBC, node-postgres with
+parameters, psycopg 3, asyncpg) can prepare, describe and execute statements.
+Describing a statement never runs it.
+
+- **Parameters.** `$1`, `$2`, … take the type the driver declares, else the type
+  the engine infers, else `text`. Text and binary values are accepted for
+  scalar types; binary arrays are not. Add a cast (`$1::date`) where nothing else
+  settles the type.
+- **Results** are available in text and binary format.
+- **One statement at a time.** Several statements separated by `;` need the
+  simple protocol, as in PostgreSQL.
+- **`trex_db_query`** runs its query to find out the columns, so it cannot be
+  described: call it through the simple protocol (`preferQueryMode=simple` in
+  pgJDBC, no parameters in node-postgres).
+- Parameters are not supported on connections routed to HANA.
+
 ## Supported Data Types
 
 The pgwire server encodes Arrow result columns into PostgreSQL wire types as

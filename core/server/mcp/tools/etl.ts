@@ -1,12 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pool } from "../../db.ts";
-import { decryptSecret } from "../../auth/crypto.ts";
+import { loadDatabaseCredential } from "../../lib/database-credential.ts";
 
-declare const Trex: any;
 declare const Deno: any;
 
 import { escapeSql, validateInt } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 export function registerEtlTools(server: McpServer) {
   server.tool(
@@ -15,8 +15,7 @@ export function registerEtlTools(server: McpServer) {
     {},
     async () => {
       try {
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute("SELECT * FROM trex_etl_status()", []);
+        const result = await withTrexDb("memory", (conn) => conn.execute("SELECT * FROM trex_etl_status()", []));
         const rows = result?.rows || result || [];
         const pipelines = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -65,24 +64,17 @@ export function registerEtlTools(server: McpServer) {
         }
         const db = dbResult.rows[0];
 
-        const credResult = await pool.query(
-          `SELECT username, password, password_encrypted FROM trexdb.database_credential WHERE "databaseId" = $1 LIMIT 1`,
-          [databaseId],
-        );
-        if (credResult.rows.length === 0) {
+        const cred = await loadDatabaseCredential(pool, databaseId);
+        if (!cred) {
           return { content: [{ type: "text", text: "Error: No credentials configured for this database" }], isError: true };
         }
-        const cred = credResult.rows[0];
-        const credPassword = cred.password_encrypted
-          ? await decryptSecret(cred.password_encrypted)
-          : cred.password;
 
         const parts: string[] = [
           `host='${escapeSql(db.host)}'`,
           `port='${escapeSql(String(db.port))}'`,
           `dbname='${escapeSql(db.databaseName)}'`,
           `user='${escapeSql(cred.username)}'`,
-          `password='${escapeSql(credPassword)}'`,
+          `password='${escapeSql(cred.password ?? "")}'`,
         ];
         if (mode === "copy_and_cdc" || mode === "cdc_only") {
           parts.push(`publication='${escapeSql(publication!)}'`);
@@ -103,8 +95,7 @@ export function registerEtlTools(server: McpServer) {
           sql = `SELECT trex_etl_start('${escapeSql(name)}', '${escapeSql(connStr)}', '${escapeSql(mode)}')`;
         }
 
-        const conn = new Trex.TrexDB("memory");
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_etl_start || "Pipeline started";
         return { content: [{ type: "text", text: message }] };
@@ -122,9 +113,8 @@ export function registerEtlTools(server: McpServer) {
     },
     async ({ name }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT trex_etl_stop('${escapeSql(name)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const message = rows[0]?.[0] || rows[0]?.trex_etl_stop || "Pipeline stopped";
         return { content: [{ type: "text", text: message }] };

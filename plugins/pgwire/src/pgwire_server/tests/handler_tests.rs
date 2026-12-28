@@ -1,4 +1,4 @@
-// W4 — auth source, salt, statement-row-desc, and encode_batches_safely.
+// W4 — auth source, salt, and encode_batches_safely.
 //
 // TrexQueryHandler is NOT exercised end-to-end here: it depends on
 // `trex_pool_client::create_session()`, which discovers the pool extension
@@ -96,13 +96,6 @@ async fn simple_auth_two_calls_different_salts() {
     assert_ne!(salt_a, salt_b);
     assert_ne!(a.password(), b.password());
 }
-
-// NOTE on row_desc_from_stmt: this function takes a `duckdb::Statement` which
-// can only be produced from a live `duckdb::Connection`. The duckdb crate in
-// this workspace is configured for `vtab-loadable` (loadable extension) mode,
-// so `Connection::open_in_memory()` panics in `cargo test` with
-// "DuckDB API not initialized". The function is exercised in production via
-// the loaded extension and covered by `test/sql/pgwire.test`.
 
 // ---------- encode_batches_safely ----------
 

@@ -86,6 +86,11 @@
       (is (re-find #"VARCHAR" ddl))
       (is (re-find #"NOT NULL" ddl)))))
 
+(deftest test-build-create-table-ddl-quotes-names
+  (is (= "CREATE TABLE IF NOT EXISTS \"db\".\"a\"\"b\".\"t\" (\"c\"\"d\" INTEGER)"
+         (batch/build-create-table-ddl "db.a\"b.t"
+                                       [{:name "c\"d" :trexsql-type "INTEGER" :nullable? true}]))))
+
 (deftest test-build-create-table-ddl-with-decimal
   (testing "CREATE TABLE with DECIMAL precision"
     (let [columns [{:name "amount" :trexsql-type "DECIMAL" :precision 18 :scale 2 :nullable? true}]

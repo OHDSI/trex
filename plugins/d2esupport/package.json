@@ -5,6 +5,8 @@
     "agents": [
       {
         "name": "d2esupport",
+        "requiredRole": "devx",
+        "serviceUser": "${D2ESUPPORT_USER_ID:-}",
         "dir": "agent",
         "env": {
           "D2ESUPPORT_MODEL_PROVIDER": "${D2ESUPPORT_MODEL_PROVIDER:-anthropic}",

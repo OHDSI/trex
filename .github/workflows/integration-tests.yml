@@ -257,7 +257,7 @@ jobs:
 
           - name: pgwire
             exts: pool db pgwire
-            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py test_pgwire_sessions.py
+            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py test_pgwire_sessions.py test_pgwire_describe.py
 
           - name: atlas
             exts: pool atlas
@@ -285,7 +285,7 @@ jobs:
 
           - name: etl
             exts: pool db etl
-            tests: test_etl_standalone.py test_etl_db.py
+            tests: test_etl_standalone.py test_etl_db.py test_etl_replication.py
 
           - name: migration
             exts: pool migration
@@ -502,6 +502,20 @@ jobs:
         if: failure()
         run: docker logs trex-pg-trex 2>&1 | tail -100
 
+  # Needs no build artifacts: psql runs the role statements and the core schema.
+  test-core-schema-roles:
+    name: "Test core schema (postgres ${{ matrix.postgres }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "16", "17"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: integration-tests/test_core_schema_roles.sh ${{ matrix.postgres }}
+
   # ===========================================================================
   # Layer 3: Status Gate
   # ===========================================================================
@@ -511,16 +525,18 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [build, test, test-pg-trex]
+    needs: [build, test, test-pg-trex, test-core-schema-roles]
     steps:
       - name: Check results
         run: |
           echo "build:        ${{ needs.build.result }}"
           echo "test:         ${{ needs.test.result }}"
           echo "test-pg-trex: ${{ needs.test-pg-trex.result }}"
+          echo "test-core-schema-roles: ${{ needs.test-core-schema-roles.result }}"
           if [[ "${{ needs.build.result }}" == "failure" ||
                 "${{ needs.test.result }}" == "failure" ||
-                "${{ needs.test-pg-trex.result }}" == "failure" ]]; then
+                "${{ needs.test-pg-trex.result }}" == "failure" ||
+                "${{ needs.test-core-schema-roles.result }}" == "failure" ]]; then
             echo "::error::One or more integration test jobs failed"
             exit 1
           fi

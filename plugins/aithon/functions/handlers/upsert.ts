@@ -5,6 +5,7 @@ import { Conn } from "../db.ts";
 import { AppState } from "../state.ts";
 import { ResourceRegistry } from "../fhir/resource_registry.ts";
 import { buildInsertSql, buildUpdateSql } from "../schema/sql_builder.ts";
+import { retainStoredMeta, stampResourceMeta } from "./crud.ts";
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -16,13 +17,7 @@ import { buildInsertSql, buildUpdateSql } from "../schema/sql_builder.ts";
  * Mirrors Rust: stamp_upsert_meta
  */
 export function stampUpsertMeta(resource: any, id: string, version: number, now: string): void {
-  if (resource !== null && typeof resource === "object" && !Array.isArray(resource)) {
-    resource.id = id;
-    resource.meta = {
-      versionId: String(version),
-      lastUpdated: now,
-    };
-  }
+  stampResourceMeta(resource, id, version, now);
 }
 
 /**
@@ -50,8 +45,8 @@ export interface UpsertResult {
  * Shared upsert logic: reads current version, writes history if existing,
  * stamps meta, then inserts or updates.
  *
- * Does NOT issue BEGIN/COMMIT — the caller (bundle transaction) owns the
- * transaction. This mirrors the Rust upsert_resource_inner behaviour when
+ * Does NOT issue BEGIN/COMMIT — the caller owns the transaction (see
+ * inTransaction). This mirrors the Rust upsert_resource_inner behaviour when
  * called with outer_conn = Some(conn) (owns_transaction = false).
  *
  * Mirrors Rust: upsert_resource / upsert_resource_inner
@@ -96,6 +91,7 @@ export async function upsertResource(
 
   // --- Stamp meta onto a deep copy of body ---
   const resource = JSON.parse(JSON.stringify(body));
+  if (!isNew) retainStoredMeta(resource, currentRaw);
   stampUpsertMeta(resource, resourceId, newVersion, now);
 
   let rawJson: string;

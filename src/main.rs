@@ -139,24 +139,25 @@ fn collect_extension_paths(dirs: &[String]) -> Vec<PathBuf> {
 /// them here first, each in its own transaction, closes that window — once
 /// they exist before V1 starts, V1's guards see them and skip.
 ///
-/// Either failure mode shows up the same way downstream: `relation
+/// On managed Postgres the migration role is not a superuser either, so V1's
+/// `supabase_admin` and service_role's BYPASSRLS need the fallbacks in the file.
+///
+/// Every failure mode shows up the same way downstream: `relation
 /// "trexdb.event_log" does not exist`, then a fatal `kek_wrapped_dek not
 /// present`, and a trex container that never reports healthy.
 ///
 /// None of this can be fixed in V1 itself: editing an applied migration trips
 /// the checksum guard in plugins/migration and would refuse to boot every
 /// existing install.
-fn pre_migration_role_statements() -> Vec<&'static str> {
-    vec![
-        // Only ever a GRANT target in V1, so NOLOGIN suffices.
-        "CREATE ROLE postgres NOLOGIN",
-        "CREATE ROLE anon NOLOGIN NOINHERIT",
-        "CREATE ROLE authenticated NOLOGIN NOINHERIT",
-        "CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS",
-        // V1 sets the password with an unconditional ALTER ROLE right after its
-        // own guard, so the password stays defined in exactly one place.
-        "CREATE ROLE authenticator NOINHERIT LOGIN",
-    ]
+fn pre_migration_role_statements() -> Vec<String> {
+    include_str!("pre_migration_roles.sql")
+        .split("\n\n")
+        .map(|chunk| {
+            let lines: Vec<&str> = chunk.lines().filter(|l| !l.starts_with("--")).collect();
+            lines.join("\n").trim().to_string()
+        })
+        .filter(|stmt| !stmt.is_empty())
+        .collect()
 }
 
 fn main() {
@@ -308,7 +309,10 @@ fn main() {
 
     if is_data_node() {
         for stmt in pre_migration_role_statements() {
-            let sql = format!("CALL postgres_execute('_config', '{stmt}', prepare = false)");
+            let sql = format!(
+                "CALL postgres_execute('_config', '{}', prepare = false)",
+                stmt.replace('\'', "''")
+            );
             if let Err(e) = conn.execute(&sql, []) {
                 let msg = e.to_string();
                 // Already present is the normal case on every boot after the
@@ -317,6 +321,18 @@ fn main() {
                     println!("WARN: could not ensure a role exists: {msg}");
                 }
             }
+        }
+        let bypassrls = conn.query_row(
+            "SELECT rolbypassrls FROM postgres_query('_config', \
+             'SELECT rolbypassrls FROM pg_roles WHERE rolname = ''service_role''')",
+            [],
+            |row| row.get::<usize, bool>(0),
+        );
+        if let Ok(false) = bypassrls {
+            println!(
+                "WARN: service_role has no BYPASSRLS: tables with row level security \
+                 only show it the rows their policies allow"
+            );
         }
     }
 
@@ -468,14 +484,26 @@ mod tests {
         let mut expected: Vec<String> = block.lines().filter_map(role_of).collect();
         assert!(!expected.is_empty(), "parsed no roles out of V1");
         expected.push("postgres".to_string());
+        // Created further down in V1, with an attribute only a superuser may grant.
+        expected.push("supabase_admin".to_string());
 
         let mut actual: Vec<String> = pre_migration_role_statements()
             .iter()
             .filter_map(|s| role_of(s))
+            .map(|role| role.trim_end_matches(';').to_string())
             .collect();
         expected.sort();
         actual.sort();
 
         assert_eq!(actual, expected);
+    }
+
+    /// The role file is split on blank lines, so one inside a DO block would cut it.
+    #[test]
+    fn pre_migration_role_statements_are_complete() {
+        for stmt in pre_migration_role_statements() {
+            assert!(stmt.ends_with(';'), "incomplete statement: {stmt}");
+            assert_eq!(stmt.matches("$$").count() % 2, 0, "cut DO block: {stmt}");
+        }
     }
 }

@@ -75,7 +75,7 @@ Internet → ALB (HTTPS 443) → ECS Fargate Task
 Internet → Container Apps Ingress (HTTPS 443) → Container App
                                                     └── trex container (port 8000)
                                                   PostgreSQL Flexible Server
-                                                  Blob Storage (S3-compatible)
+                                                  Blob Storage (not used for uploads yet)
 ```
 
 ## Configuration

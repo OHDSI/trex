@@ -20,6 +20,35 @@ The coder's tools run through `@trex/devx-ext`, a Rust DuckDB extension that
 provides git, npm/tsc, command execution and background-process management
 (`trex_devx_*` table functions).
 
+## Access
+
+The devx UI's API, `devx-agent`, claw and d2esupport accept only users with the
+**`devx`** application role; trex admins always have access. Anyone else sees a
+page saying which role to ask for. Editing the support settings (Slack allowlist,
+GitHub-to-Discord map) needs an admin.
+
+**Upgrading:** Trex creates the role at boot and grants it to the accounts in
+`CLAW_CODE_USER_ID` and `D2ESUPPORT_USER_ID`. Give it to every other non-admin
+devx user yourself: in the admin UI under **Users → (user) → Roles**, with
+`POST /trex/admin/roles/assign` (`{"userId": "...", "role": "devx"}`), or for everyone who has
+used devx before:
+
+```sql
+INSERT INTO trexdb.user_role ("userId", "roleId")
+SELECT DISTINCT c.user_id::text, r.id
+  FROM devx.chats c
+  JOIN trexdb."user" u ON u.id = c.user_id::text
+  JOIN trexdb.role r ON r.name = 'devx'
+ON CONFLICT DO NOTHING;
+```
+
+**App functions.** Trex serves an app's own functions once an admin has
+registered the app: by starting its dev server as an admin, or with
+`POST /trex/api/plugins/register`. Registered apps are served again after a
+restart; apps owned by admins stay registered across the upgrade. App functions
+see only a short list of host variables, extended with `DEVX_APP_ENV_ALLOWLIST`
+(see [Function Plugins](../plugins/function-plugins#environment-variables)).
+
 ## Workspaces and worktrees
 
 Each user has a workspace directory, `<base>/<userId>`, and each app lives in
@@ -299,6 +328,10 @@ config decides how each turn runs:
   settings (stored encrypted with `DEVX_ENCRYPTION_KEY`). Bedrock supports a
   bearer token only. A user with no provider configured gets an error: the
   coder never falls back to the operator's API keys.
+  A config with a custom base URL needs an API key of its own; without one the
+  turn fails with a message saying so. The exception is an `openai-compatible`
+  server on a local or private address (`localhost`, a container name such as
+  `ollama`, `192.168.x.x`), which may run without a key.
 - **`claude-code` engine.** The turn is handed to a sidecar
   (`plugins/devx/fn-claude-code`) that runs its own agent loop with the user's
   subscription token. Only `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`,

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::cql::elm_types::*;
+use crate::sql_safety::{escape_identifier, escape_string};
 
 pub struct CompilationContext {
     pub schema_name: String,
@@ -121,6 +122,9 @@ pub fn compile_expression(
                 }
             }
 
+            if resource_type.is_empty() || !resource_type.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(format!("Invalid resource type: '{}'", resource_type));
+            }
             let table_name = resource_type.to_lowercase();
             let qualified = format!(
                 "{}.\"{}\"",
@@ -141,7 +145,7 @@ pub fn compile_expression(
                 let prop = code_property.as_deref().unwrap_or("code");
                 Ok(format!(
                     "{} AND json_extract_string(_raw, '$.{}.coding[0].code') IN ({})",
-                    query, prop, code_sql
+                    query, escape_string(prop), code_sql
                 ))
             } else {
                 Ok(query)
@@ -149,10 +153,11 @@ pub fn compile_expression(
         }
 
         ElmExpression::Property { source, path, scope, .. } => {
+            let path = escape_string(path);
             if let Some(scope_name) = scope {
                 Ok(format!(
                     "json_extract_string({}.\"_raw\", '$.{}')",
-                    scope_name, path
+                    identifier(scope_name), path
                 ))
             } else if let Some(src) = source {
                 let src_sql = compile_expression(src, ctx)?;
@@ -200,7 +205,10 @@ pub fn compile_expression(
                 "ToLong" => Ok(format!("CAST({} AS BIGINT)", args.first().unwrap_or(&"NULL".to_string()))),
                 "ToTime" => Ok(format!("CAST({} AS TIME)", args.first().unwrap_or(&"NULL".to_string()))),
                 "ToConcept" => Ok(args.first().unwrap_or(&"NULL".to_string()).clone()),
-                _ => Ok(format!("{}({})", name, args.join(", "))),
+                _ if SCALAR_FUNCTIONS.contains(&name.to_lowercase().as_str()) => {
+                    Ok(format!("{}({})", name, args.join(", ")))
+                }
+                _ => Err(format!("Unsupported function: '{}'", name)),
             }
         }
 
@@ -217,10 +225,10 @@ pub fn compile_expression(
 
             let src = &source[0];
             let src_sql = compile_expression(&src.expression, ctx)?;
-            let alias = &src.alias;
+            let alias = identifier(&src.alias);
 
             ctx.aliases
-                .insert(alias.clone(), ("unknown".to_string(), alias.clone()));
+                .insert(src.alias.clone(), ("unknown".to_string(), alias.clone()));
 
             let mut sql = format!("SELECT ");
 
@@ -245,7 +253,7 @@ pub fn compile_expression(
                             let rel_sql = compile_expression(rel_expr, ctx)?;
                             sql.push_str(&format!(
                                 " INNER JOIN ({}) AS {} ON ",
-                                rel_sql, rel_alias
+                                rel_sql, identifier(rel_alias)
                             ));
                             if let Some(st) = such_that {
                                 let st_sql = compile_expression(st, ctx)?;
@@ -262,7 +270,7 @@ pub fn compile_expression(
                             let rel_sql = compile_expression(rel_expr, ctx)?;
                             sql.push_str(&format!(
                                 " LEFT JOIN ({}) AS {} ON ",
-                                rel_sql, rel_alias
+                                rel_sql, identifier(rel_alias)
                             ));
                             if let Some(st) = such_that {
                                 let st_sql = compile_expression(st, ctx)?;
@@ -270,7 +278,7 @@ pub fn compile_expression(
                             } else {
                                 sql.push_str("TRUE");
                             }
-                            sql.push_str(&format!(" WHERE {}.\"_id\" IS NULL", rel_alias));
+                            sql.push_str(&format!(" WHERE {}.\"_id\" IS NULL", identifier(rel_alias)));
                             has_where = true;
                         }
                     }
@@ -289,7 +297,7 @@ pub fn compile_expression(
             Ok(sql)
         }
 
-        ElmExpression::AliasRef { name } => Ok(name.clone()),
+        ElmExpression::AliasRef { name } => Ok(identifier(name)),
 
         ElmExpression::Literal { value_type, value } => {
             let val = value.as_deref().unwrap_or("NULL");
@@ -299,11 +307,18 @@ pub fn compile_expression(
 
             let type_str = value_type.as_deref().unwrap_or("");
             if type_str.contains("Boolean") {
-                Ok(val.to_string())
+                val.parse::<bool>()
+                    .map(|v| v.to_string())
+                    .map_err(|_| format!("Invalid Boolean literal: '{}'", val))
             } else if type_str.contains("Integer") || type_str.contains("Long") {
-                Ok(val.to_string())
+                val.parse::<i64>()
+                    .map(|_| val.to_string())
+                    .map_err(|_| format!("Invalid integer literal: '{}'", val))
             } else if type_str.contains("Decimal") {
-                Ok(val.to_string())
+                match val.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Ok(val.to_string()),
+                    _ => Err(format!("Invalid Decimal literal: '{}'", val)),
+                }
             } else if type_str.contains("Date") || type_str.contains("DateTime") {
                 Ok(format!("'{}'", val.replace('\'', "''")))
             } else {
@@ -326,7 +341,7 @@ pub fn compile_expression(
                 .iter()
                 .map(|e| {
                     let val = compile_expression(&e.value, ctx)?;
-                    Ok(format!("'{}': {}", e.name, val))
+                    Ok(format!("'{}': {}", escape_string(&e.name), val))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(format!("{{{}}}", fields.join(", ")))
@@ -422,7 +437,7 @@ pub fn compile_expression(
                 let resource_type = extract_resource_type(t);
                 Ok(format!(
                     "(json_extract_string(({})._raw, '$.resourceType') = '{}')",
-                    inner, resource_type
+                    inner, escape_string(resource_type)
                 ))
             } else {
                 Ok(format!("({} IS NOT NULL)", inner))
@@ -512,11 +527,11 @@ pub fn compile_expression(
                     ctx.schema_name
                 ))
             } else {
-                Ok(format!("\"{}\"", name))
+                Ok(escape_identifier(name))
             }
         }
         ElmExpression::ParameterRef { name, .. } => {
-            Ok(format!("@{}", name))
+            Ok(format!("@{}", identifier(name)))
         }
         ElmExpression::ValueSetRef { name, .. } => {
             if let Some(url) = ctx.valueset_urls.get(name) {
@@ -793,20 +808,20 @@ pub fn compile_expression(
         ElmExpression::DurationBetween { operand, precision } => {
             let left = compile_expression(&operand[0], ctx)?;
             let right = compile_expression(&operand[1], ctx)?;
-            let prec = precision.as_deref().unwrap_or("day");
-            Ok(format!("DATE_DIFF('{}', {}, {})", prec.to_lowercase(), left, right))
+            let prec = date_part(precision.as_deref().unwrap_or("day"))?;
+            Ok(format!("DATE_DIFF('{}', {}, {})", prec, left, right))
         }
         ElmExpression::DifferenceBetween { operand, precision } => {
             let left = compile_expression(&operand[0], ctx)?;
             let right = compile_expression(&operand[1], ctx)?;
-            let prec = precision.as_deref().unwrap_or("day");
-            Ok(format!("DATE_DIFF('{}', {}, {})", prec.to_lowercase(), left, right))
+            let prec = date_part(precision.as_deref().unwrap_or("day"))?;
+            Ok(format!("DATE_DIFF('{}', {}, {})", prec, left, right))
         }
         ElmExpression::CalculateAge { operand, precision } => {
-            let prec = precision.as_deref().unwrap_or("Year");
+            let prec = date_part(precision.as_deref().unwrap_or("Year"))?;
             // Check if the operand is a Property path on Patient (common pattern from cql2elm)
             if let ElmExpression::Property { path, source, .. } = operand.as_ref() {
-                let clean_path = path.strip_suffix(".value").unwrap_or(path);
+                let clean_path = escape_string(path.strip_suffix(".value").unwrap_or(path));
                 if let Some(src) = source {
                     if let ElmExpression::ExpressionRef { name, .. } = src.as_ref() {
                         if name == "Patient" {
@@ -818,20 +833,20 @@ pub fn compile_expression(
                             };
                             return Ok(format!(
                                 "DATE_DIFF('{}', CAST(json_extract_string({}, '$.{}') AS DATE), CURRENT_DATE)",
-                                prec.to_lowercase(), raw_ref, clean_path
+                                prec, raw_ref, clean_path
                             ));
                         }
                     }
                 }
             }
             let birth = compile_expression(operand, ctx)?;
-            Ok(format!("DATE_DIFF('{}', CAST({} AS DATE), CURRENT_DATE)", prec.to_lowercase(), birth))
+            Ok(format!("DATE_DIFF('{}', CAST({} AS DATE), CURRENT_DATE)", prec, birth))
         }
         ElmExpression::CalculateAgeAt { operand, precision } => {
-            let prec = precision.as_deref().unwrap_or("Year");
+            let prec = date_part(precision.as_deref().unwrap_or("Year"))?;
             // Check if first operand is a Property path on Patient (common pattern from cql2elm)
             if let ElmExpression::Property { path, source, .. } = operand[0].as_ref() {
-                let clean_path = path.strip_suffix(".value").unwrap_or(path);
+                let clean_path = escape_string(path.strip_suffix(".value").unwrap_or(path));
                 if let Some(src) = source {
                     if let ElmExpression::ExpressionRef { name, .. } = src.as_ref() {
                         if name == "Patient" {
@@ -843,7 +858,7 @@ pub fn compile_expression(
                             let as_of = compile_expression(&operand[1], ctx)?;
                             return Ok(format!(
                                 "DATE_DIFF('{}', CAST(json_extract_string({}, '$.{}') AS DATE), {})",
-                                prec.to_lowercase(), raw_ref, clean_path, as_of
+                                prec, raw_ref, clean_path, as_of
                             ));
                         }
                     }
@@ -851,7 +866,7 @@ pub fn compile_expression(
             }
             let birth = compile_expression(&operand[0], ctx)?;
             let as_of = compile_expression(&operand[1], ctx)?;
-            Ok(format!("DATE_DIFF('{}', CAST({} AS DATE), {})", prec.to_lowercase(), birth, as_of))
+            Ok(format!("DATE_DIFF('{}', CAST({} AS DATE), {})", prec, birth, as_of))
         }
 
         // Set operations
@@ -886,6 +901,33 @@ fn binary_op(
     let l = compile_expression(left, ctx)?;
     let r = compile_expression(right, ctx)?;
     Ok(format!("({} {} {})", l, op, r))
+}
+
+/// Scalar functions a library can call by name; CQL system operators have their own ELM nodes.
+const SCALAR_FUNCTIONS: [&str; 17] = [
+    "abs", "ceil", "ceiling", "coalesce", "concat", "exp", "floor", "greatest", "least", "length",
+    "ln", "lower", "power", "round", "substring", "trim", "upper",
+];
+
+/// Quotes a name from the library unless it is a plain identifier.
+fn identifier(name: &str) -> String {
+    let plain = !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        name.to_string()
+    } else {
+        escape_identifier(name)
+    }
+}
+
+/// Validates an ELM precision and returns the DuckDB date part.
+fn date_part(precision: &str) -> Result<String, String> {
+    let part = precision.to_lowercase();
+    match part.as_str() {
+        "year" | "month" | "week" | "day" | "hour" | "minute" | "second" | "millisecond" => Ok(part),
+        _ => Err(format!("Unsupported precision: '{}'", precision)),
+    }
 }
 
 fn extract_resource_type(data_type: &str) -> &str {
@@ -1463,5 +1505,78 @@ mod tests {
         assert!(sql.contains("\"B\""));
         // Last def becomes the SELECT target
         assert!(sql.ends_with("SELECT * FROM \"B\""));
+    }
+
+    fn compile(expr: serde_json::Value) -> Result<String, String> {
+        let expr: ElmExpression = serde_json::from_value(expr).unwrap();
+        compile_expression(&expr, &mut CompilationContext::new("s"))
+    }
+
+    fn literal(value_type: &str, value: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "Literal", "valueType": format!("{{urn:hl7-org:elm-types:r1}}{value_type}"), "value": value
+        })
+    }
+
+    #[test]
+    fn literals_must_match_their_type() {
+        assert_eq!(compile(literal("Boolean", "true")).unwrap(), "true");
+        assert_eq!(compile(literal("Integer", "-5")).unwrap(), "-5");
+        assert_eq!(compile(literal("Decimal", "3.14")).unwrap(), "3.14");
+        for (value_type, value) in [("Boolean", "yes"), ("Integer", "1 + 1"), ("Decimal", "NaN"), ("Long", "x")] {
+            assert!(compile(literal(value_type, value)).is_err(), "{value_type} {value}");
+        }
+    }
+
+    #[test]
+    fn retrieve_requires_a_plain_resource_type() {
+        let retrieve = |t: &str| compile(serde_json::json!({"type": "Retrieve", "dataType": t}));
+        assert!(retrieve("{http://hl7.org/fhir}Patient").is_ok());
+        assert!(retrieve("{http://hl7.org/fhir}Pat\"ient").is_err());
+        assert!(retrieve("_history").is_err());
+    }
+
+    #[test]
+    fn property_paths_and_scopes_are_quoted() {
+        let property = serde_json::json!({"type": "Property", "path": "a'b", "scope": "E x"});
+        assert_eq!(compile(property).unwrap(), "json_extract_string(\"E x\".\"_raw\", '$.a''b')");
+        let property = serde_json::json!({"type": "Property", "path": "code.text", "scope": "E"});
+        assert_eq!(compile(property).unwrap(), "json_extract_string(E.\"_raw\", '$.code.text')");
+    }
+
+    #[test]
+    fn query_aliases_are_quoted() {
+        let retrieve = serde_json::json!({"type": "Retrieve", "dataType": "Condition"});
+        let query = |alias: &str| {
+            compile(serde_json::json!({
+                "type": "Query",
+                "source": [{"alias": alias, "expression": retrieve}],
+                "relationship": [{"type": "Without", "alias": alias, "expression": retrieve}]
+            }))
+            .unwrap()
+        };
+        let plain = query("C");
+        assert!(plain.starts_with("SELECT C.* FROM (") && plain.contains(") AS C LEFT JOIN"), "{plain}");
+        let quoted = query("my C");
+        assert_eq!(quoted, plain.replace("C.", "\"my C\".").replace("AS C ", "AS \"my C\" "));
+    }
+
+    #[test]
+    fn functions_and_precisions_are_limited_to_supported_ones() {
+        let call = |name: &str| {
+            compile(serde_json::json!({"type": "FunctionRef", "name": name, "operand": [literal("Integer", "1")]}))
+        };
+        assert_eq!(call("ToDecimal").unwrap(), "CAST(1 AS DOUBLE)");
+        assert_eq!(call("Abs").unwrap(), "Abs(1)");
+        assert!(call("getenv").unwrap_err().contains("Unsupported function"));
+
+        let difference = |precision: &str| {
+            let today = serde_json::json!({"type": "Today"});
+            compile(serde_json::json!({
+                "type": "DifferenceBetween", "precision": precision, "operand": [today, today]
+            }))
+        };
+        assert_eq!(difference("Month").unwrap(), "DATE_DIFF('month', CURRENT_DATE, CURRENT_DATE)");
+        assert!(difference("month'").unwrap_err().contains("Unsupported precision"));
     }
 }

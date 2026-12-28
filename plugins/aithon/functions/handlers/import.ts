@@ -1,7 +1,7 @@
 // @ts-nocheck - Deno edge function
 // Port of plugins/fhir/src/handlers/import.rs
 
-import { Conn } from "../db.ts";
+import { Conn, inTransaction } from "../db.ts";
 import { AppState } from "../state.ts";
 import { FhirError } from "../error.ts";
 import { validateDatasetId, validateFhirId } from "../sql_safety.ts";
@@ -78,8 +78,7 @@ export function classifyImportLine(
  * POST /{ds}/$import — body is NDJSON (newline-delimited FHIR resources, possibly mixed types)
  * Mirrors Rust: import_ndjson
  *
- * No transaction wrapper — each resource is upserted independently (matches Rust which
- * calls upsert_resource per line without wrapping in an outer transaction).
+ * Each resource is upserted in its own transaction, as in Rust.
  */
 export async function importNdjson(
   datasetId: string,
@@ -145,7 +144,10 @@ export async function importNdjson(
     }
 
     try {
-      await upsertResource(conn, state, schemaName, resourceType, id, resource, now);
+      await inTransaction(
+        conn,
+        () => upsertResource(conn, state, schemaName, resourceType, id, resource, now),
+      );
       totalSuccess += 1;
       successCounts[resourceType] = (successCounts[resourceType] ?? 0) + 1;
     } catch (e) {

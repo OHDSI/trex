@@ -767,6 +767,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
  "trex-pool-client",
  "uuid",
@@ -1919,7 +1920,6 @@ dependencies = [
 [[package]]
 name = "postgres-replication"
 version = "0.6.7"
-source = "git+https://github.com/supabase/rust-postgres?rev=ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b#ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b"
 dependencies = [
  "byteorder",
  "bytes",

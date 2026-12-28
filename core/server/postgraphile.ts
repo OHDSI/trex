@@ -1,3 +1,4 @@
+import { withAuthenticatorPassword } from "./lib/db-url.ts";
 import { postgraphile } from "postgraphile";
 import { PostGraphileAmberPreset } from "postgraphile/presets/amber";
 import { PgV4SimpleSubscriptionsPlugin } from "postgraphile/presets/v4";
@@ -6,7 +7,9 @@ import { PostGraphileConnectionFilterPreset } from "postgraphile-plugin-connecti
 import { makeJSONPgSmartTagsPlugin } from "graphile-utils";
 import { BASE_PATH } from "./config.ts";
 import { toAuthenticatorUrl } from "./lib/db-url.ts";
+import { credentialEncryptionPlugin } from "./graphql/credential-encryption.ts";
 import { pluginOperationsPlugin } from "./graphql/plugin-operations.ts";
+import { pool } from "./db.ts";
 
 // Defence-in-depth: even if a SQL `COMMENT ON ... @omit` migration hasn't run
 // (or somebody adds a sensitive table without one), keep secret-bearing tables
@@ -28,16 +31,18 @@ export function createPostGraphile(databaseUrl: string, schemas: string[]) {
   // Connect as the unprivileged `authenticator` role (Supabase model) so the
   // trexdb RLS policies are enforced. Per-request, `authContext` sets a `role`
   // in pgSettings to SET LOCAL ROLE anon/authenticated/service_role.
-  // GRAPHQL_DATABASE_URL overrides the derived URL (e.g. when the deploy uses a
-  // randomized authenticator password).
-  const connectionString =
-    Deno.env.get("GRAPHQL_DATABASE_URL") || toAuthenticatorUrl(databaseUrl);
+  // GRAPHQL_DATABASE_URL overrides the derived URL.
+  const configuredUrl = Deno.env.get("GRAPHQL_DATABASE_URL");
+  const connectionString = configuredUrl
+    ? withAuthenticatorPassword(configuredUrl)
+    : toAuthenticatorUrl(databaseUrl);
 
   return postgraphile({
     extends: [PostGraphileAmberPreset, PostGraphileConnectionFilterPreset],
     plugins: [
       omitSensitivePlugin,
       pluginOperationsPlugin,
+      credentialEncryptionPlugin(pool),
       PgV4SimpleSubscriptionsPlugin,
     ],
     pgServices: [

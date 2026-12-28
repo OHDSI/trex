@@ -1,11 +1,12 @@
 // @ts-nocheck - Deno edge function
 // Port of plugins/fhir/src/handlers/dataset.rs
 
-import { Conn } from "../db.ts";
+import { Conn, inTransaction } from "../db.ts";
 import { FhirError } from "../error.ts";
 import { AppState } from "../state.ts";
 import {
   validateDatasetId,
+  escapeString,
   toQualifiedMetaSchema,
   toQualifiedSchema,
 } from "../sql_safety.ts";
@@ -65,16 +66,66 @@ export function validateCreateDatasetId(id: string): void {
 }
 
 /** Build the DDL that creates the `_history` table inside a dataset schema. */
-export function buildHistoryDdl(qualifiedSchema: string): string {
-  return `CREATE TABLE IF NOT EXISTS ${qualifiedSchema}._history (
+export function buildHistoryDdl(qualifiedSchema: string, table = "_history"): string {
+  return `CREATE TABLE IF NOT EXISTS ${qualifiedSchema}.${table} (
             _id VARCHAR NOT NULL,
             _resource_type VARCHAR NOT NULL,
             _version_id INTEGER NOT NULL,
             _last_updated TIMESTAMP NOT NULL,
             _raw JSON NOT NULL,
             _is_deleted BOOLEAN NOT NULL DEFAULT false,
-            PRIMARY KEY (_id, _version_id)
+            PRIMARY KEY (_resource_type, _id, _version_id)
         )`;
+}
+
+/** Build the SELECT that tells whether the key of `_history` includes `_resource_type`. */
+export function buildHistoryKeyCheckSql(dbName: string, datasetId: string): string {
+  return `SELECT list_contains(constraint_column_names, '_resource_type')::VARCHAR AS is_current FROM duckdb_constraints() WHERE database_name = '${escapeString(dbName)}' AND lower(schema_name) = '${escapeString(schemaKey(datasetId))}' AND table_name = '_history' AND constraint_type = 'PRIMARY KEY'`;
+}
+
+/** Build the statements that rebuild `_history` with the current key; run them in one transaction. */
+export function buildHistoryRebuildSql(qualifiedSchema: string): string[] {
+  const cols = "_id, _resource_type, _version_id, _last_updated, _raw, _is_deleted";
+  return [
+    buildHistoryDdl(qualifiedSchema, "_history_rebuild"),
+    `INSERT INTO ${qualifiedSchema}._history_rebuild (${cols}) SELECT ${cols} FROM ${qualifiedSchema}._history`,
+    `DROP TABLE ${qualifiedSchema}._history`,
+    `ALTER TABLE ${qualifiedSchema}._history_rebuild RENAME TO _history`,
+  ];
+}
+
+const historyKeyChecked = new Set<string>();
+
+/**
+ * Give the `_history` table of a dataset created by an earlier version the current key.
+ * Checked once per dataset and process, before the first write.
+ */
+export async function ensureHistoryKey(datasetId: string, conn: Conn, state: AppState): Promise<void> {
+  validateDatasetId(datasetId);
+  const key = `${state.dbName}/${datasetId}`;
+  if (historyKeyChecked.has(key)) return;
+
+  const readKey = async () =>
+    (await conn.query(buildHistoryKeyCheckSql(state.dbName, datasetId)))[0]?.is_current;
+  let isCurrent = await readKey();
+  if (isCurrent === undefined) return; // no such dataset; the handler reports it
+  if (isCurrent !== "true") {
+    try {
+      await inTransaction(conn, async () => {
+        for (const sql of buildHistoryRebuildSql(toQualifiedSchema(state.dbName, datasetId))) {
+          await conn.query(sql);
+        }
+      });
+    } catch (e) {
+      // Another worker may have rebuilt it at the same time.
+      isCurrent = await readKey();
+      if (isCurrent !== "true") {
+        console.error(`[fhir] Failed to rebuild _history of dataset ${datasetId}: ${e}`);
+        throw FhirError.internal("Failed to prepare the dataset history");
+      }
+    }
+  }
+  historyKeyChecked.add(key);
 }
 
 /** Build the DDL that creates the `_valueset_expansion` table. */
@@ -149,6 +200,11 @@ export function isDuplicateDatasetError(msg: string): boolean {
   return msg.includes("Duplicate") || msg.includes("duplicate") || msg.includes("UNIQUE");
 }
 
+/** Determine whether a CREATE SCHEMA error means the schema exists or is being created elsewhere. */
+export function isExistingSchemaError(msg: string): boolean {
+  return msg.includes("already exists") || msg.includes("write-write conflict");
+}
+
 /** Build the SELECT that returns a dataset's columns for get queries. */
 export function buildSelectDatasetSql(metaSchema: string, datasetId: string): string {
   return `SELECT id, name, status, created_at, resource_types FROM ${metaSchema}._datasets WHERE id = '${datasetId.replaceAll("'", "''")}'`;
@@ -157,6 +213,16 @@ export function buildSelectDatasetSql(metaSchema: string, datasetId: string): st
 /** Build the SELECT used by `deleteDataset` to fetch the status column. */
 export function buildSelectDatasetStatusSql(metaSchema: string, datasetId: string): string {
   return `SELECT status FROM ${metaSchema}._datasets WHERE id = '${datasetId.replaceAll("'", "''")}'`;
+}
+
+/** The schema name of a dataset as DuckDB compares it: ids differing in case or `-`/`_` share it. */
+function schemaKey(datasetId: string): string {
+  return datasetId.replaceAll("-", "_").toLowerCase();
+}
+
+/** Build the SELECT that lists the registered datasets stored in the same schema as `datasetId`. */
+export function buildSchemaOwnersSql(metaSchema: string, datasetId: string): string {
+  return `SELECT id FROM ${metaSchema}._datasets WHERE lower(replace(id, '-', '_')) = '${escapeString(schemaKey(datasetId))}'`;
 }
 
 /** Build the UPDATE that marks a dataset row as `status = 'deleting'`. */
@@ -237,6 +303,11 @@ export function parseCustomDefinitions(
   if (names.length === 0) {
     throw FhirError.badRequest("No valid resource StructureDefinitions found in Bundle");
   }
+  for (const name of names) {
+    if (!/^[a-zA-Z0-9]{1,64}$/.test(name)) {
+      throw FhirError.badRequest(`Invalid resource type: '${name}'`);
+    }
+  }
 
   return { names, customDefs: registry };
 }
@@ -286,15 +357,49 @@ export async function createDataset(
   }
 
   const qualifiedSchema = toQualifiedSchema(state.dbName, id);
+  const metaSchema = toQualifiedMetaSchema(state.dbName);
 
-  // CREATE SCHEMA
+  let owners: any[];
   try {
-    await exec(conn, `CREATE SCHEMA IF NOT EXISTS ${qualifiedSchema}`);
+    owners = await conn.query(buildSchemaOwnersSql(metaSchema, id));
   } catch (e) {
+    console.error("[fhir] Failed to check datasets:", e);
+    throw FhirError.internal("Failed to check datasets");
+  }
+  if (owners.length > 0) {
+    throw FhirError.badRequest(`Dataset '${owners[0].id}' already exists`);
+  }
+
+  // No IF NOT EXISTS: a schema this call did not create belongs to someone else.
+  try {
+    await exec(conn, `CREATE SCHEMA ${qualifiedSchema}`);
+  } catch (e) {
+    if (isExistingSchemaError(String(e))) {
+      throw FhirError.conflict(`A schema for dataset '${id}' already exists`);
+    }
     console.error("[fhir] Failed to create schema:", e);
     throw FhirError.internal("Failed to create schema");
   }
 
+  try {
+    return await createDatasetTables(id, name, resourceTypeNames, customDefs, qualifiedSchema, metaSchema, conn, state);
+  } catch (e) {
+    try { await exec(conn, buildDropSchemaSql(qualifiedSchema)); } catch { /* best-effort */ }
+    throw e;
+  }
+}
+
+/** Create the tables of a dataset in its new schema and register it. */
+async function createDatasetTables(
+  id: string,
+  name: string,
+  resourceTypeNames: string[],
+  customDefs: DefinitionRegistry | undefined,
+  qualifiedSchema: string,
+  metaSchema: string,
+  conn: Conn,
+  state: AppState,
+): Promise<Response> {
   // CREATE _history table
   try {
     await exec(conn, buildHistoryDdl(qualifiedSchema));
@@ -348,14 +453,11 @@ export async function createDataset(
   }
 
   if (createdTypes.length === 0) {
-    // Best-effort cleanup
-    try { await exec(conn, `DROP SCHEMA IF EXISTS ${qualifiedSchema} CASCADE`); } catch { /* ignore */ }
     console.error("[fhir] Failed to create any resource tables:", errors.join("; "));
     throw FhirError.internal("Failed to create any resource tables");
   }
 
   const resourceTypesSql = buildResourceTypesSqlList(createdTypes);
-  const metaSchema = toQualifiedMetaSchema(state.dbName);
   const insertSql = buildInsertDatasetSql(metaSchema, resourceTypesSql);
 
   try {
@@ -513,10 +615,13 @@ export async function deleteDataset(
     await exec(conn, buildMarkDeletingSql(metaSchema, datasetId));
   } catch { /* best-effort */ }
 
-  // Drop schema
+  // Drop schema, unless another registered dataset is stored in the same one
   const qualifiedSchema = toQualifiedSchema(state.dbName, datasetId);
   try {
-    await exec(conn, buildDropSchemaSql(qualifiedSchema));
+    const owners = await conn.query(buildSchemaOwnersSql(metaSchema, datasetId));
+    if (owners.every((row) => row.id === datasetId)) {
+      await exec(conn, buildDropSchemaSql(qualifiedSchema));
+    }
   } catch (e) {
     console.error("[fhir] Failed to drop schema:", e);
     throw FhirError.internal("Failed to drop schema");

@@ -500,6 +500,13 @@ Deno.test("a re-attach to a turn parked on a gate it never saw live renders that
   assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-20/pending-approval`);
 });
 
+Deno.test("a gate found by the pending-approval query carries its arguments when the server reports them", async () => {
+  const { response: stream } = openStream();
+  const { client } = fakeClient([stream], { pendingApproval: { requestId: "req-9", tool: "Bash", input: { command: "ls" } } });
+  const res = await reattachCodeTurn(client, { codeSessionId: "code-22", startCursor: 0 });
+  assertEquals(res.pending, [{ requestId: "req-9", toolName: "Bash", input: { command: "ls" } }]);
+});
+
 // The dedup guarantee: a gate that is BOTH sitting live on the stream AND
 // visible to the pending-approval query must still surface exactly once.
 // resultOrPendingGate runs before the first read, so when it finds something

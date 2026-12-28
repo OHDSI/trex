@@ -70,6 +70,7 @@ sub-path (`{source}` and `{source}/*`). For trusted-scope plugins the path is
 | `imports` | string | Path to a Deno import map / `deno.json`. Values containing `:` (URLs, specifiers) are passed through; anything else is resolved against the plugin directory. |
 | `eszip` | string | Path to a prebuilt ESZIP bundle, relative to the plugin directory. When set and the file exists, the worker loads from the bundle instead of source; a missing bundle falls back to source. |
 | `allowHostFsAccess` | bool | Host filesystem access for the worker. **Default `true`** — set `false` to opt out. |
+| `requiredRole` | string | Only users holding this application role, admins and the service role may call this route or anything under it. Trex creates the role at boot. Applies to `@trex` and `@ohdsi` plugins. |
 | `adminOnly` | bool | Only admins and the service role may call this route. Applies to `@trex` and `@ohdsi` plugins. Default `false`. |
 | `permissions` | object | Deno permissions object passed straight to the worker (e.g. `{ net: [...], read: [...] }`). |
 | `memoryLimitMb` | number | Per-worker memory cap. Default `4096`. |
@@ -172,6 +173,12 @@ Plugin workers do **not** receive auto-injected database secrets. The 30s-TTL
 decrypted-secrets injection (from `trexdb.secret`) applies to the trex serverless
 functions runtime, not to plugin workers — surface any secrets a plugin needs
 through `_shared` / the `env` block with `${VAR}` substitution.
+
+A plugin registered at runtime (a devx app, `POST /trex/api/plugins/register`)
+can only substitute `BASE_PATH`, `PLUGINS_BASE_PATH`, `BETTER_AUTH_URL`,
+`PUBLIC_FQDN`, `NODE_ENV`, `LOG_LEVEL`, `TZ` and the names listed in
+`DEVX_APP_ENV_ALLOWLIST`; anything else counts as unset. Installed plugins are
+not limited.
 
 Substitution syntax (in the plugin config — not at runtime in the worker):
 

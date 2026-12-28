@@ -63,7 +63,8 @@ The role model mirrors PostgREST:
 | GET / HEAD / POST | `/rest/v1/rpc/:fn` | Call a stored function. |
 | GET / HEAD | `/rest/v1/` | Generated OpenAPI spec for the exposed schema. |
 | OPTIONS | any | Allow-header info; CORS preflight. |
-| GET / HEAD | `/rest/v1/admin/live`, `/rest/v1/admin/ready`, `/rest/v1/admin/config` | Liveness, readiness (`503` until the schema cache has loaded), and the effective config as JSON (JWT secret redacted). |
+| GET / HEAD | `/rest/v1/admin/live`, `/rest/v1/admin/ready` | Liveness and readiness (`503` until the schema cache has loaded). No token needed. |
+| GET / HEAD | `/rest/v1/admin/config` | The effective config as JSON, with secret values redacted. Needs the service-role key or an admin's token. |
 
 ### Query features
 
@@ -136,7 +137,7 @@ Precedence, lowest to highest: built-in defaults, `PGRST_*` env vars,
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PGRST_DB_URI` | (required) | Postgres connection string. |
+| `PGRST_DB_URI` | (required) | Postgres connection string. With `TREX_AUTHENTICATOR_PASSWORD` set, the server replaces the built-in `authenticator` password in it. |
 | `PGRST_DB_SCHEMAS` | `public` | Comma-separated exposed schemas; the first is the default. |
 | `PGRST_DB_ANON_ROLE` | `anon` | Role for unauthenticated requests. |
 | `PGRST_JWT_SECRET` | — | JWT secret / JWK / JWKS for verification. |

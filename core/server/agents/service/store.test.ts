@@ -252,6 +252,14 @@ Deno.test("getSinglePendingApproval omits options when input carries none", asyn
   assertEquals(await store.getSinglePendingApproval("s-9"), { requestId: "r-7", tool: "dangerous_tool" });
 });
 
+Deno.test("getApprovalInput returns the gated call's arguments", async () => {
+  const { fn, calls } = fakeQuery([{ rows: [{ input: { command: "ls" } }] }, { rows: [] }]);
+  const store = createStore(fn as never);
+  assertEquals(await store.getApprovalInput("r-7"), { command: "ls" });
+  assertEquals(calls[0].params, ["r-7"]);
+  assertEquals(await store.getApprovalInput("r-8"), null);
+});
+
 // The "one turn at a time" seam. A busy session's running turn (or lack
 // thereof) — see discord-messages.ts's folding logic and service/handler.ts's
 // startTurn, which both key off this.

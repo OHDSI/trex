@@ -314,6 +314,13 @@ async function insertRefreshToken(
   return { token, id: result.rows[0].id };
 }
 
+/** A session as a sign-in leaves it: one refresh token that is not revoked. */
+async function liveSession(pool: PgPool, userId: string): Promise<string> {
+  const sessionId = crypto.randomUUID();
+  await insertRefreshToken(pool, userId, sessionId);
+  return sessionId;
+}
+
 async function refreshTokenRow(pool: PgPool, token: string): Promise<Json> {
   const result = await pool.query(
     `SELECT * FROM trexdb.refresh_token WHERE token_hash = $1`,
@@ -1042,6 +1049,131 @@ contractTest("POST /token refresh grant consumes an expired token as it rejects 
   assertEquals((await refreshTokenRow(pool, token)).revoked, true);
 });
 
+contractTest("POST /token refresh grant rejects a token idle past SESSION_IDLE_TIMEOUT_MINUTES", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - INTERVAL '31 minutes' WHERE token_hash = $1`,
+    [await hashRefreshToken(token)],
+  );
+
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 400);
+    assertEquals(await res.json(), { error: "invalid_grant", error_description: "Session expired" });
+  });
+});
+
+contractTest("POST /token refresh grant accepts a client that refreshes only after its access token expired", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
+  // Access tokens last 15 of the 30 minutes, so 20 minutes on the token is expired yet still inside the window.
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - INTERVAL '20 minutes' WHERE token_hash = $1`,
+    [await hashRefreshToken(token)],
+  );
+
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 200);
+    assertEquals((await res.json()).expires_in, 900);
+  });
+});
+
+async function signedInAgo(pool: PgPool, userId: string, sessionId: string, interval: string): Promise<string> {
+  const first = await insertRefreshToken(pool, userId, sessionId);
+  await pool.query(
+    `UPDATE trexdb.refresh_token SET "createdAt" = NOW() - $2::interval, revoked = true WHERE token_hash = $1`,
+    [await hashRefreshToken(first.token), interval],
+  );
+  return (await insertRefreshToken(pool, userId, sessionId)).token;
+}
+
+contractTest("POST /token refresh grant rejects a session past SESSION_MAX_LIFETIME_HOURS", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const token = await signedInAgo(pool, user.id, crypto.randomUUID(), "13 hours");
+
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 400);
+    assertEquals(await res.json(), { error: "invalid_grant", error_description: "Session expired" });
+  });
+});
+
+contractTest("POST /token refresh grant within the limits caps the access token at the time left", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const token = await signedInAgo(pool, user.id, crypto.randomUUID(), "11 hours 50 minutes");
+
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30", SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const res = await post(`${url}/token?grant_type=refresh_token`, { refresh_token: token });
+    assertEquals(res.status, 200);
+    const body = await res.json();
+    assertEquals(body.expires_in > 580 && body.expires_in <= 600, true);
+    const claims = decodeJwt(body.access_token);
+    assertEquals(claims.exp - claims.iat, body.expires_in);
+  });
+});
+
+contractTest("POST /token refresh grant keeps one engine session across idle windows", async ({ url, pool }) => {
+  // The idle check lives in the engine guard, which production always installs beside this router.
+  await (await import("./oidc/mount.ts")).installSoftDeleteGuard();
+  const user = await createUser(pool);
+  const sid = crypto.randomUUID();
+  let { token } = await insertRefreshToken(pool, user.id, sid);
+  const synced = await post(`${url}/sync-cookie`, undefined, await tokenFor(user, sid));
+  assertEquals(synced.status, 204);
+  await drain(synced);
+  const cookie = setCookie(synced, "better-auth.session_token")!.split(";")[0];
+  const { rows: [{ id: engineId }] } = await pool.query(`SELECT id FROM trexdb.session WHERE "userId" = $1`, [user.id]);
+  await pool.query(`UPDATE trexdb.refresh_token SET engine_session_id = $1 WHERE session_id = $2`, [engineId, sid]);
+
+  await withEnv({ SESSION_IDLE_TIMEOUT_MINUTES: "30" }, async () => {
+    for (let window = 0; window < 3; window++) {
+      // 20 minutes pass between refreshes; without a slide they add up past the idle window.
+      await pool.query(`UPDATE trexdb.session SET "updatedAt" = "updatedAt" - INTERVAL '20 minutes' WHERE id = $1`, [engineId]);
+      const res = await fetch(`${url}/token?grant_type=refresh_token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ refresh_token: token }),
+      });
+      assertEquals(res.status, 200);
+      token = (await res.json()).refresh_token;
+      assertEquals(await engineSessionCount(pool, user.id), 1);
+    }
+  });
+});
+
+contractTest("POST /sync-cookie mints no engine session past SESSION_MAX_LIFETIME_HOURS", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const sid = crypto.randomUUID();
+  await signedInAgo(pool, user.id, sid, "13 hours");
+
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const res = await post(`${url}/sync-cookie`, undefined, await tokenFor(user, sid));
+    assertEquals(res.status, 204);
+    await drain(res);
+    assertEquals(setCookie(res, "better-auth.session_token"), undefined);
+    assertEquals(await engineSessionCount(pool, user.id), 0);
+  });
+});
+
+contractTest("POST /sync-cookie carries the original sign-in time onto a new engine session", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const sid = crypto.randomUUID();
+  await signedInAgo(pool, user.id, sid, "2 hours");
+
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const res = await post(`${url}/sync-cookie`, undefined, await tokenFor(user, sid));
+    assertEquals(res.status, 204);
+    await drain(res);
+    const { rows: [{ age }] } = await pool.query(
+      `SELECT EXTRACT(EPOCH FROM NOW() - "createdAt") AS age FROM trexdb.session WHERE "userId" = $1`,
+      [user.id],
+    );
+    assertEquals(Math.abs(Number(age) - 2 * 3600) < 60, true);
+  });
+});
+
 contractTest("POST /token refresh grant is 400 invalid_grant for a banned user", async ({ url, pool }) => {
   const user = await createUser(pool, { banned: true });
   const { token } = await insertRefreshToken(pool, user.id, crypto.randomUUID());
@@ -1117,7 +1249,7 @@ contractTest("POST /sync-cookie is 204 with the cookie lifetime taken from exp",
     aud: "authenticated",
     exp: now + 120,
     iat: now,
-    session_id: crypto.randomUUID(),
+    session_id: await liveSession(pool, user.id),
   });
 
   // Secure is asserted below, and TREX_FORCE_SECURE_COOKIES forces it on
@@ -2337,7 +2469,7 @@ contractTest(
       aud: "authenticated",
       exp: now + 3600,
       iat: now,
-      session_id: crypto.randomUUID(),
+      session_id: await liveSession(pool, user.id),
     });
 
     const res = await post(`${url}/sync-cookie`, undefined, token);
@@ -2378,7 +2510,7 @@ contractTest(
       aud: "authenticated",
       exp: now + 3600,
       iat: now,
-      session_id: crypto.randomUUID(),
+      session_id: await liveSession(pool, user.id),
     });
 
     const first = await post(`${url}/sync-cookie`, undefined, token);
@@ -2423,7 +2555,7 @@ contractTest(
       aud: "authenticated",
       exp: now + 3600,
       iat: now,
-      session_id: crypto.randomUUID(),
+      session_id: await liveSession(pool, user.id),
     });
 
     const synced = await post(`${url}/sync-cookie`, undefined, token);
@@ -2484,6 +2616,81 @@ contractTest(
     assertEquals(res.headers.getSetCookie(), []);
   },
 );
+
+contractTest(
+  "POST /sync-cookie follows a password sign-in, and refuses its token once the session has ended",
+  async ({ url, pool }) => {
+    const endings: Record<string, (user: Fixture, token: string) => Promise<unknown>> = {
+      logout: (_user, token) => post(`${url}/logout`, undefined, token).then(drain),
+      ban: (user) => pool.query(`UPDATE trexdb."user" SET banned = true WHERE id = $1`, [user.id]),
+      "password change": (user, token) =>
+        post(`${url}/change-password`, { currentPassword: user.password, newPassword: "a-new-correct-horse" }, token)
+          .then(drain),
+    };
+    await withEnv({ TREX_NATIVE_PASSWORD_LOGIN_ENABLED: undefined }, async () => {
+      for (const [ending, end] of Object.entries(endings)) {
+        const user = await createUser(pool);
+        const signedIn = await post(`${url}/token?grant_type=password`, { email: user.email, password: user.password });
+        assertEquals(signedIn.status, 200);
+        const { access_token } = await signedIn.json();
+
+        const synced = await post(`${url}/sync-cookie`, undefined, access_token);
+        await drain(synced);
+        assertEquals(synced.status, 204, ending);
+
+        await end(user, access_token);
+        const before = await engineSessionCount(pool, user.id);
+        const refused = await post(`${url}/sync-cookie`, undefined, access_token);
+        assertEquals(refused.status, 401, ending);
+        assertEquals(await refused.json(), { error: "not_authenticated" });
+        assertEquals(refused.headers.getSetCookie(), [], ending);
+        assertEquals(await engineSessionCount(pool, user.id), before, ending);
+      }
+    });
+  },
+);
+
+contractTest("POST /sync-cookie refuses a banned user whose session is still open", async ({ url, pool }) => {
+  const user = await createUser(pool, { banned: true });
+  const token = await tokenFor(user, await liveSession(pool, user.id));
+  const res = await post(`${url}/sync-cookie`, undefined, token);
+  assertEquals(res.status, 401);
+  assertEquals(await res.json(), { error: "not_authenticated" });
+  assertEquals(res.headers.getSetCookie(), []);
+});
+
+contractTest("POST /sync-cookie refuses a token that names no session of its user", async ({ url, pool }) => {
+  const [user, other] = [await createUser(pool), await createUser(pool)];
+  for (const sessionId of [crypto.randomUUID(), "vouched:issuer", await liveSession(pool, other.id)]) {
+    const res = await post(`${url}/sync-cookie`, undefined, await tokenFor(user, sessionId));
+    assertEquals(res.status, 401, sessionId);
+    assertEquals(await res.json(), { error: "not_authenticated" });
+    assertEquals(res.headers.getSetCookie(), []);
+  }
+});
+
+contractTest("POST /sync-cookie accepts the previous access token while and after a refresh runs", async ({ url, pool }) => {
+  const user = await createUser(pool);
+  const sessionId = crypto.randomUUID();
+  const { id } = await insertRefreshToken(pool, user.id, sessionId);
+  const token = await tokenFor(user, sessionId);
+
+  // Held between the two statements of a refresh: old row revoked, next one not yet inserted.
+  await pool.query(`UPDATE trexdb.refresh_token SET revoked = true WHERE id = $1`, [id]);
+  const during = post(`${url}/sync-cookie`, undefined, token);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const next = await insertRefreshToken(pool, user.id, sessionId);
+  const res = await during;
+  await drain(res);
+  assertEquals(res.status, 204);
+
+  const [refreshed, synced] = await Promise.all([
+    post(`${url}/token?grant_type=refresh_token`, { refresh_token: next.token }),
+    post(`${url}/sync-cookie`, undefined, token),
+  ]);
+  await Promise.all([drain(refreshed), drain(synced)]);
+  assertEquals([refreshed.status, synced.status], [200, 204]);
+});
 
 // A refresh completes an authentication, and it was the last route that
 // completed one without an engine session. The clock is what makes it matter:
@@ -2567,7 +2774,7 @@ contractTest(
       aud: "authenticated",
       exp: now + 3600,
       iat: now,
-      session_id: crypto.randomUUID(),
+      session_id: await liveSession(pool, user.id),
     });
 
     const first = await post(`${url}/sync-cookie`, undefined, token);
