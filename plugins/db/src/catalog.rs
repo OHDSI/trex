@@ -54,6 +54,57 @@ fn parse_flight_endpoint(json_value: &str) -> Option<String> {
     }
 }
 
+pub fn node_flight_endpoint(node: &NodeKeyValueInfo) -> Option<String> {
+    node.key_values
+        .iter()
+        .find(|(k, _)| k == "service:flight")
+        .and_then(|(_, v)| parse_flight_endpoint(v))
+}
+
+/// Prefix of helper tables that are not part of the catalog.
+pub const INTERNAL_TABLE_PREFIX: &str = "_trex_part_";
+
+/// (endpoint, node) of every shard. A shard that cannot be reached would
+/// silently be missing from the result, so it is an error.
+pub fn shard_endpoints(
+    table_name: &str,
+    entries: &[CatalogEntry],
+) -> Result<Vec<(String, String)>, String> {
+    let missing: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.flight_endpoint.is_none())
+        .map(|e| e.node_name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "No Flight endpoints available for table '{table_name}' on {} of {} node(s): {}",
+            missing.len(),
+            entries.len(),
+            missing.join(", "),
+        ));
+    }
+    Ok(entries
+        .iter()
+        .filter_map(|e| e.flight_endpoint.clone().map(|ep| (ep, e.node_name.clone())))
+        .collect())
+}
+
+/// Every node that was assigned a partition must be in the catalog.
+pub fn check_partitions_present(
+    table_name: &str,
+    meta: &crate::partition::PartitionMetadata,
+    entries: &[CatalogEntry],
+) -> Result<(), String> {
+    match meta.assignments.iter().find(|a| !entries.iter().any(|e| e.node_name == a.node_name)) {
+        None => Ok(()),
+        Some(a) => Err(format!(
+            "Partition {} of table '{table_name}' is on node '{}', which does not advertise it; \
+             if the table was created anew, partition it again",
+            a.partition_id, a.node_name,
+        )),
+    }
+}
+
 fn parse_catalog_value(json_value: &str) -> Option<CatalogValue> {
     serde_json::from_str(json_value).ok()
 }
@@ -293,7 +344,9 @@ pub fn advertise_local_tables() -> Result<usize, String> {
             .downcast_ref::<arrow_array::StringArray>()
             .ok_or_else(|| "SHOW TABLES did not return string column".to_string())?;
         for i in 0..string_array.len() {
-            if !string_array.is_null(i) {
+            if !string_array.is_null(i)
+                && !string_array.value(i).starts_with(INTERNAL_TABLE_PREFIX)
+            {
                 names.push(string_array.value(i).to_string());
             }
         }
@@ -362,12 +415,20 @@ pub fn advertise_local_tables() -> Result<usize, String> {
         Ok(table_info)
     })?;
 
+    let gossip = GossipRegistry::instance();
+
+    // Tables that are gone must not be resolved to this node any more.
+    for key in gossip.list_keys_with_prefix("catalog:").unwrap_or_default() {
+        if !table_data.iter().any(|(table, _, _)| key.strip_prefix("catalog:") == Some(table)) {
+            let _ = gossip.delete_key(&key);
+        }
+    }
+
     if table_data.is_empty() {
         SwarmLogger::debug("catalog", "No local tables to advertise");
         return Ok(0);
     }
 
-    let gossip = GossipRegistry::instance();
     let mut count = 0;
 
     for (table, row_count, schema_hash) in &table_data {
