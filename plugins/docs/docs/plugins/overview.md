@@ -90,6 +90,6 @@ Plugins can define custom roles and scopes for fine-grained access control:
 ```
 
 - Roles are auto-created in the `trexdb.role` database table at startup
-- Scope `path` values are regular expressions matched against the request URL
+- Scope `path` values are regular expressions matched against the request path (ignoring case on `@trex/` and `@ohdsi/` routes)
 - Admin users bypass all scope checks
 - Plugin routes are protected by auth context and authorization middleware; see [Function Plugins → Roles & Scopes](function-plugins#roles--scopes) for the exact rules

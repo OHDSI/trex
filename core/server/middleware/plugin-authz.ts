@@ -6,12 +6,35 @@ import { type D2eIdp, d2eIdp, isSystemAdminClaims } from "../d2e-compat/idp.ts";
 import { fetchUserGroups } from "../d2e-compat/lib/usermgmt.ts";
 import { extractDatasetIds } from "./dataset-id.ts";
 
+// Express routes ignore case, so a rule must cover every casing of its path. The
+// exact pattern is still tried: under "i" a negated class can match less.
+const urlPatterns = new Map<string, [RegExp, RegExp]>();
+export function matchesUrlPattern(pattern: string, path: string): boolean {
+  let compiled = urlPatterns.get(pattern);
+  if (!compiled) {
+    urlPatterns.set(pattern, compiled = [new RegExp(pattern), new RegExp(pattern, "i")]);
+  }
+  return compiled.some((re) => re.test(path));
+}
+
+/** Scopes granted by the application roles authContext resolved for the caller. */
+function grantedScopes(req: Request): Set<string> {
+  const roles: string[] = (req as any).applicationRoles || [];
+  return new Set(roles.flatMap((role) => ROLE_SCOPES[role] ?? []));
+}
+
+/** Whether a caller authenticated by authContext is an admin or holds `scope`. */
+export function hasScope(req: Request, scope: string): boolean {
+  return (req as any).pgSettings?.["app.user_role"] === "admin" || grantedScopes(req).has(scope);
+}
+
 // Compare scope rules using the same resolved grants. Never fetch extra
 // groups, consume a body, or change the authoritative dataset decision.
 export function compareScopes(path: string, method: string, granted: Set<string>) {
-  const entries = REQUIRED_URL_SCOPES.filter((e) => new RegExp(e.path).test(path));
-  const scopes = entries.flatMap((e) => e.scopes);
-  const rule = entries.find((e) => !e.httpMethods || e.httpMethods.includes(method));
+  const scopes = REQUIRED_URL_SCOPES.filter((e) => matchesUrlPattern(e.path, path)).flatMap((e) => e.scopes);
+  const rule = REQUIRED_URL_SCOPES.find((e) =>
+    new RegExp(e.path).test(path) && (!e.httpMethods || e.httpMethods.includes(method))
+  );
   return {
     native: !scopes.length || scopes.some((s) => granted.has(s)),
     d2e: !!rule && rule.scopes.every((s) => granted.has(s)),
@@ -53,26 +76,15 @@ export function pluginAuthz(
   const requestPath = (req.originalUrl || req.path).split("?")[0];
   const requiredScopes: string[] = [];
   for (const entry of REQUIRED_URL_SCOPES) {
-    if (new RegExp(entry.path).test(requestPath)) {
+    if (matchesUrlPattern(entry.path, requestPath)) {
       requiredScopes.push(...entry.scopes);
     }
   }
 
-  const applicationRoles: string[] = (req as any).applicationRoles || [];
-  const userScopes = new Set<string>();
-  for (const roleName of applicationRoles) {
-    const scopes = ROLE_SCOPES[roleName];
-    if (scopes) {
-      for (const scope of scopes) {
-        userScopes.add(scope);
-      }
-    }
-  }
-
+  const userScopes = grantedScopes(req);
   shadow("native", requestPath, req.method, userScopes);
   if (!requiredScopes.length) return next();
-  const hasScope = requiredScopes.some((scope) => userScopes.has(scope));
-  if (!hasScope) {
+  if (!requiredScopes.some((scope) => userScopes.has(scope))) {
     res.status(403).json({ error: "Forbidden: insufficient scopes" });
     return;
   }

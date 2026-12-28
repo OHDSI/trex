@@ -7,7 +7,7 @@ import { canonicalRequest, canonicalUrl, isStudioApiPath, requireAdmin } from ".
 if (!Deno.env.get("DATABASE_URL")) Deno.env.set("DATABASE_URL", "postgres://u:p@127.0.0.1:1/none");
 const { applyD2eCompatEarly } = await import("../d2e-compat/index.ts");
 const { pluginAuthz } = await import("../middleware/plugin-authz.ts");
-const { _addFunction, fnmap, REQUIRED_URL_SCOPES, ROLE_SCOPES } = await import("./function.ts");
+const { _addFunction, addPlugin, fnmap, REQUIRED_URL_SCOPES, ROLE_SCOPES } = await import("./function.ts");
 
 Deno.test("canonicalUrl resolves equivalent spellings to one path", () => {
   const cases: [string, string][] = [
@@ -176,10 +176,27 @@ Deno.test("pluginAuthz matches scope patterns against the path only", () => {
     assertEquals(run("/reports?a=1"), 403);
     assertEquals(run("/reports?a=/public-ish"), 403);
     assertEquals(run("/public-ish?a=1"), 200);
+    assertEquals(run("/Reports"), 403);
+    assertEquals(run("/Public-Ish"), 200);
+
+    // A negated class still covers what it names exactly.
+    REQUIRED_URL_SCOPES.push({ path: "^/items/[^A-Z]+$", scopes: ["items.read"] });
+    assertEquals(run("/items/abc"), 403);
   } finally {
     REQUIRED_URL_SCOPES.splice(0, REQUIRED_URL_SCOPES.length, ...savedScopes);
     delete ROLE_SCOPES["route-test"];
   }
+});
+
+Deno.test("a plugin with a scope path that does not compile is skipped", async () => {
+  const { default: express } = await import("express");
+  const count = REQUIRED_URL_SCOPES.length;
+  await addPlugin(express(), {
+    scopes: [{ path: "^/ok", scopes: ["a"] }, { path: "^/broken/(", scopes: ["b"] }],
+    api: [{ source: "/broken", function: "/broken" }],
+  }, "/tmp", "@trex/broken-fixture", false);
+  assertEquals(REQUIRED_URL_SCOPES.length, count);
+  assertEquals(Object.keys(fnmap).some((k) => k.includes("broken-fixture")), false);
 });
 
 Deno.test("requireAdmin", () => {
