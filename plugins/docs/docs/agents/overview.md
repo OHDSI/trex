@@ -172,7 +172,9 @@ Cache reads and writes are reported in the turn's usage (see
 
 The runtime is provider-agnostic and uses the AI SDK. A model is a
 `provider/model-id` string in `agent.ts`, or the result of the
-`resolveModel` hook (a string or `{ provider, modelId, apiKey?, baseURL? }`).
+`resolveModel` hook (a string or `{ provider, modelId, apiKey?, baseURL? }`). A
+`baseURL` returned by the hook needs an `apiKey` with it: the keys below are only
+sent to the endpoints the environment names.
 With neither, `TREX_AGENTS_DEFAULT_MODEL` is used.
 
 | Prefix | Credentials (env) | Notes |

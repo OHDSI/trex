@@ -328,6 +328,10 @@ config decides how each turn runs:
   settings (stored encrypted with `DEVX_ENCRYPTION_KEY`). Bedrock supports a
   bearer token only. A user with no provider configured gets an error: the
   coder never falls back to the operator's API keys.
+  A config with a custom base URL needs an API key of its own; without one the
+  turn fails with a message saying so. The exception is an `openai-compatible`
+  server on a local or private address (`localhost`, a container name such as
+  `ollama`, `192.168.x.x`), which may run without a key.
 - **`claude-code` engine.** The turn is handed to a sidecar
   (`plugins/devx/fn-claude-code`) that runs its own agent loop with the user's
   subscription token. Only `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`,
