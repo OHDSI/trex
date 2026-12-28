@@ -5,11 +5,75 @@ use duckdb::{
 };
 use duckdb::vtab::arrow::WritableVector;
 use std::{
+    collections::HashMap,
     ffi::CString,
     sync::atomic::{AtomicBool, Ordering},
+    sync::{LazyLock, Mutex},
 };
 
 use crate::gossip::GossipRegistry;
+
+/// Config fields that are shared with the cluster. Everything else (passwords,
+/// tokens, connection strings, unknown fields) stays on the node.
+const PUBLISHED_CONFIG_FIELDS: &[&str] = &[
+    "host",
+    "port",
+    "tls_port",
+    "disable_ssl",
+    "main_service_path",
+    "event_worker_path",
+    "data_path",
+    "pipeline_name",
+    "mode",
+    "publication",
+    "rows_replicated",
+    "error",
+    "batch_size",
+    "batch_timeout_ms",
+    "retry_delay_ms",
+    "retry_max_attempts",
+];
+
+/// The part of a service config that may be published.
+pub fn published_config(config: &serde_json::Value) -> serde_json::Value {
+    if config.is_null() {
+        return serde_json::Value::Null;
+    }
+    let fields = config
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            PUBLISHED_CONFIG_FIELDS.contains(&k.as_str()) && !v.is_object() && !v.is_array()
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::Value::Object(fields)
+}
+
+/// Full configs of the services this process started, by extension name.
+static LOCAL_CONFIGS: LazyLock<Mutex<HashMap<String, serde_json::Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn remember_local_config(extension: &str, config: &serde_json::Value) {
+    if let Ok(mut configs) = LOCAL_CONFIGS.lock() {
+        configs.insert(extension.to_string(), config.clone());
+    }
+}
+
+/// Restarting a service passes back the config listed by trex_db_services().
+/// Return the full config it stands for, or the given one if it differs.
+fn resolve_local_config(extension: &str, config_json: &str) -> String {
+    let Ok(given) = serde_json::from_str::<serde_json::Value>(config_json) else {
+        return config_json.to_string();
+    };
+    LOCAL_CONFIGS
+        .lock()
+        .ok()
+        .and_then(|configs| configs.get(extension).cloned())
+        .filter(|full| published_config(full) == given)
+        .map_or_else(|| config_json.to_string(), |full| full.to_string())
+}
 
 /// Parsed gossip `service:*` JSON advertisement.
 #[derive(Debug, Clone)]
@@ -52,7 +116,8 @@ pub fn parse_service_json(json: &str) -> Option<ServiceInfo> {
 
     let config = obj
         .get("config")
-        .map(|v| v.to_string())
+        // Peers on an earlier version publish the whole config.
+        .map(|v| published_config(v).to_string())
         .unwrap_or_else(|| "{}".to_string());
 
     Some(ServiceInfo {
@@ -357,6 +422,7 @@ impl VScalar for SwarmStartServiceScalar {
         let config_json = duckdb::types::DuckString::new(&mut { cfg_slice[0] })
             .as_str()
             .to_string();
+        let config_json = resolve_local_config(&extension, &config_json);
 
         let sql = match get_start_service_sql(&extension, &config_json) {
             Ok(Some(sql)) => sql,
@@ -386,13 +452,14 @@ impl VScalar for SwarmStartServiceScalar {
         let config: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_default();
         let host = config["host"].as_str().unwrap_or("");
         let port = config["port"].as_u64().unwrap_or(0);
+        remember_local_config(&extension, &config);
 
         let service_json = serde_json::json!({
             "host": host,
             "port": port,
             "status": "running",
             "uptime": 0,
-            "config": config
+            "config": published_config(&config)
         })
         .to_string();
 
@@ -895,11 +962,55 @@ mod tests {
         assert!(result.to_lowercase().contains("swarm_config"), "got: {result}");
     }
 
+    // ---------- published config ----------
+
+    #[test]
+    fn published_config_keeps_only_listed_scalar_fields() {
+        let config = serde_json::json!({
+            "host": {"nested": "x"},
+            "port": 5432,
+            "password": "p",
+            "db_credentials": "c",
+            "token": "t",
+            "connection_string": "host=h password=p",
+            "ssl_key_file": "/k",
+            "some_new_field": "v",
+            "pipeline_name": "etl1",
+        });
+        assert_eq!(
+            published_config(&config),
+            serde_json::json!({"port": 5432, "pipeline_name": "etl1"})
+        );
+        assert_eq!(published_config(&serde_json::json!("text")), serde_json::json!({}));
+    }
+
+    #[test]
+    fn listed_config_of_other_peers_is_reduced_too() {
+        let json = r#"{"host":"h","port":1,"config":{"port":1,"password":"p"}}"#;
+        assert_eq!(parse_service_json(json).unwrap().config, r#"{"port":1}"#);
+    }
+
+    #[test]
+    fn restart_with_the_listed_config_uses_the_full_local_config() {
+        let full = serde_json::json!({"host": "0.0.0.0", "port": 5432, "password": "p"});
+        remember_local_config("restart-test", &full);
+
+        let listed = published_config(&full).to_string();
+        let resolved = resolve_local_config("restart-test", &listed);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&resolved).unwrap(), full);
+
+        // Anything else is a new configuration and is used as given.
+        for given in [r#"{"host":"0.0.0.0","port":5433}"#, "{}", "not json"] {
+            assert_eq!(resolve_local_config("restart-test", given), given);
+        }
+        assert_eq!(resolve_local_config("never-started", &listed), listed);
+    }
+
     // ---------- parse_service_json ----------
 
     #[test]
     fn parse_service_json_full_object() {
-        let json = r#"{"host":"1.2.3.4","port":8815,"status":"running","uptime":42,"config":{"a":1}}"#;
+        let json = r#"{"host":"1.2.3.4","port":8815,"status":"running","uptime":42,"config":{"port":1}}"#;
         let info = parse_service_json(json).expect("should parse");
         assert_eq!(info.host, "1.2.3.4");
         assert_eq!(info.port, "8815");
@@ -907,7 +1018,7 @@ mod tests {
         assert_eq!(info.uptime_seconds, "42");
         // config is re-serialized — verify it parses back as JSON.
         let v: serde_json::Value = serde_json::from_str(&info.config).expect("config is JSON");
-        assert_eq!(v["a"], 1);
+        assert_eq!(v["port"], 1);
     }
 
     #[test]
@@ -1212,11 +1323,11 @@ mod tests {
 
     #[test]
     fn parse_service_json_config_object_is_serialized() {
-        let json = r#"{"host":"h","port":1,"config":{"key":"value"}}"#;
+        let json = r#"{"host":"h","port":1,"config":{"pipeline_name":"value"}}"#;
         let info = parse_service_json(json).expect("should parse");
         // config is round-tripped via to_string() of the JSON value.
         let v: serde_json::Value = serde_json::from_str(&info.config).unwrap();
-        assert_eq!(v["key"], "value");
+        assert_eq!(v["pipeline_name"], "value");
     }
 
     #[test]
