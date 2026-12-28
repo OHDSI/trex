@@ -165,6 +165,20 @@ There is **no** standalone `trex` service in the base file — that exists only 
 [`docker-compose.yml`](https://github.com/OHDSI/trex/blob/HEAD/docker-compose.yml)
 for the full definition.
 
+## Managed Postgres
+
+`DATABASE_URL` does not have to name a superuser. The role needs `LOGIN`,
+`CREATEROLE` and ownership of the database. At boot trex creates the roles its
+schema needs (`anon`, `authenticated`, `service_role`, `authenticator`) and grants
+its own role membership in the first three.
+
+Only a superuser, or on Postgres 16+ a role that has `BYPASSRLS` itself, can create
+`service_role` with `BYPASSRLS`. Otherwise it is created without, and trex logs a
+warning at boot. The `trexdb` tables work either way. Other tables with row level
+security then need a policy for `service_role`: your own ones, and
+`storage.buckets` and `storage.objects` if you use Storage. For example
+`CREATE POLICY service_all ON storage.objects TO service_role USING (true) WITH CHECK (true)`.
+
 ## Development Stack
 
 For live source mounts during plugin / server development, use the dev file
