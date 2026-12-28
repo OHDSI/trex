@@ -15,7 +15,7 @@ declare const Deno: any;
 
 import { loadDatabaseCredential } from "../lib/database-credential.ts";
 import { escapeSql, validateInt } from "../lib/sql.ts";
-import { withTrexDb } from "../lib/trex-db.ts";
+import { listAllCatalogs, withTrexDb } from "../lib/trex-db.ts";
 
 function assertAdmin(context: any) {
   const role = context.pgSettings?.["app.user_role"];
@@ -537,9 +537,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
         async trexSchemas(_parent: any, _args: any, context: any) {
           assertAdmin(context);
           try {
-            const result = await withTrexDb("memory", (conn) => conn.execute(
-              "SELECT * FROM duckdb_schemas()", []
-            ));
+            const result = await listAllCatalogs("SELECT * FROM duckdb_schemas()");
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               databaseName: r.database_name || r[0] || "",
@@ -567,7 +565,7 @@ export const pluginOperationsPlugin = makeExtendSchemaPlugin(() => ({
             if (conditions.length > 0) {
               sql += " WHERE " + conditions.join(" AND ");
             }
-            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
+            const result = await listAllCatalogs(sql);
             const rows = result?.rows || result || [];
             return rows.map((r: any) => ({
               databaseName: r.database_name || r[0] || "",

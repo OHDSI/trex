@@ -1,3 +1,5 @@
+import { DATABRICKS_LIMITS } from "../../lib/trex-db.ts";
+
 const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const MAX_IDENTIFIER_LEN = 128;
 // `${id}__srcdb` must also fit within MAX_IDENTIFIER_LEN; reserve the suffix length.
@@ -79,11 +81,6 @@ export function normalizeDialect(dialect: string | null | undefined): string {
   const d = (dialect ?? "").trim().toLowerCase();
   return d === "postgresql" ? "postgres" : d;
 }
-
-/** Longest a Databricks ATTACH may wait for a stopped SQL warehouse to start
- *  (a measured serverless cold start took about 8 s). Same cap as the native
- *  #add_databricks in plugins/runtime/ext/trex/js/trex_lib.js. */
-export const DATABRICKS_ATTACH_TIMEOUT_MS = 30_000;
 
 export type ExecFn = (sql: string) => Promise<unknown> | unknown;
 
@@ -167,21 +164,17 @@ export function extraFields(dbExtra: unknown): Record<string, unknown> {
 }
 
 /**
- * Databricks extras from `extra`: `warehouse` = SQL warehouse id (required),
- * `schema` = optional default schema. Credentials stay in the normal columns:
- * host = workspace host, databaseName = Unity Catalog catalog,
- * username "token" + password = personal access token, or
- * username = service-principal client id + password = client secret.
+ * Databricks extras from `extra`: `warehouse` = SQL warehouse id (required).
+ * Credentials stay in the normal columns: host = workspace host,
+ * databaseName = Unity Catalog catalog, username "token" + password = personal
+ * access token, or username = service-principal client id + password = client secret.
  */
-export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse" | "schema"> {
+export function databricksExtrasFromRow(dbExtra: unknown): Pick<SourceCredential, "warehouse"> {
   // deno-lint-ignore no-explicit-any
   const extra: any = extraFields(dbExtra);
   // Stored JSON may hold a number; sqlQuote needs a string.
   const warehouse = extra.warehouse ?? extra.warehouseId;
-  return {
-    warehouse: warehouse == null ? undefined : String(warehouse),
-    schema: extra.schema == null ? undefined : String(extra.schema),
-  };
+  return { warehouse: warehouse == null ? undefined : String(warehouse) };
 }
 
 export function snowflakeExtrasFromRow(dbExtra: unknown): Pick<
@@ -419,25 +412,24 @@ export async function ensureSourceAttached(
     } else {
       parts.push(`CLIENT_ID '${sqlQuote(user)}'`, `CLIENT_SECRET '${sqlQuote(c.adminPassword)}'`);
     }
-    await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
-    // The extension copies the secret into the catalog at ATTACH time, and
-    // IF NOT EXISTS skips a catalog that is already attached. So a rotated
-    // token or client secret takes effect only after a Trex restart.
-    const schemaOpt = c.schema ? `, SCHEMA '${sqlQuote(c.schema)}'` : "";
-    // ATTACH waits for a stopped warehouse to start, with no limit by default, and
-    // the exec is synchronous. Cap the wait, then put back the previous value
-    // (RESET would drop an operator's SET GLOBAL to the extension default).
-    const rows = await opts.exec("SELECT current_setting('dbx_statement_timeout_ms') AS v");
-    const previous = Number((rows as Array<{ v?: unknown }> | undefined)?.[0]?.v);
-    await opts.exec(`SET dbx_statement_timeout_ms = ${DATABRICKS_ATTACH_TIMEOUT_MS}`);
+    // The ATTACH is synchronous and by default waits without limit for a stopped
+    // warehouse. Limit it, then put back the previous values (RESET would drop an
+    // operator's SET GLOBAL). Needs an exec that keeps one session.
+    const keys = Object.keys(DATABRICKS_LIMITS) as Array<keyof typeof DATABRICKS_LIMITS>;
+    const rows = await opts.exec(
+      `SELECT ${keys.map((k) => `current_setting('${k}') AS ${k}`).join(", ")}`,
+    ) as Array<Record<string, unknown>>;
     try {
+      for (const k of keys) await opts.exec(`SET ${k} = ${DATABRICKS_LIMITS[k]}`);
+      await opts.exec(`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`);
       await opts.exec(
-        `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
+        `ATTACH IF NOT EXISTS '${sqlQuote(c.name ?? "")}' AS ${alias} (TYPE databricks, SECRET ${secretName})`,
       );
     } finally {
-      await opts.exec(
-        `SET dbx_statement_timeout_ms = ${Number.isInteger(previous) && previous >= 0 ? previous : 0}`,
-      );
+      // Dropped like the postgres secret. The catalog keeps its own copy, so a
+      // rotated token or client secret takes effect only after a Trex restart.
+      await opts.exec(`DROP SECRET IF EXISTS ${secretName}`);
+      for (const k of keys) await opts.exec(`SET ${k} = ${Number(rows[0][k])}`);
     }
     return true;
   }

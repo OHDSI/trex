@@ -15,11 +15,15 @@ import { recoverPassword } from "../lib/database-credential.ts";
 import {
   bigqueryCredentialsFromRow,
   bigquerySecretSql,
+  databricksExtrasFromRow,
+  ensureSourceAttached,
   isValidSourceId,
   redactSecrets,
   removeGoogleCredentials,
+  type SourceCredential,
   writeGoogleCredentials,
 } from "./lib/attach.ts";
+import { withTrexDb } from "../lib/trex-db.ts";
 
 // Monotonic counter bumped on every deliberate registry sync (boot + /trex/db
 // writes, via syncTrexDatabaseManager). Function workers (plugin/function.ts) read
@@ -207,6 +211,61 @@ export async function applyBigQueryPlan(
   }
 }
 
+const DATABRICKS_RETRY_DELAYS_MS = [60_000, 120_000, 300_000];
+let databricksRetries: ReturnType<typeof setTimeout>[] = [];
+
+/** Databricks sources the native manager could not attach. */
+export function unattachedDatabricksSources(
+  // deno-lint-ignore no-explicit-any
+  creds: any[],
+  publications: Record<string, unknown>,
+): SourceCredential[] {
+  const out: SourceCredential[] = [];
+  for (const c of creds) {
+    // deno-lint-ignore no-explicit-any
+    const admin = c.credentials?.find((x: any) => x.userScope === "Admin");
+    if (c.dialect !== "databricks" || c.id in publications || !admin) continue;
+    out.push({
+      id: c.id,
+      dialect: c.dialect,
+      host: c.host,
+      port: c.port,
+      name: c.name,
+      adminUsername: admin.username,
+      adminPassword: admin.password,
+      ...databricksExtrasFromRow(c.extra),
+    });
+  }
+  return out;
+}
+
+/** Attach again later, for a warehouse that needs longer to start than one
+ *  ATTACH may wait (the first attempt started it). Stops on any other error, as
+ *  every attempt blocks the server. Replaces the retries of the previous sync. */
+export function scheduleDatabricksRetries(
+  sources: SourceCredential[],
+  attach: (c: SourceCredential) => Promise<unknown>,
+  delays: number[] = DATABRICKS_RETRY_DELAYS_MS,
+): void {
+  for (const t of databricksRetries) clearTimeout(t);
+  const timers: typeof databricksRetries = databricksRetries = [];
+  const schedule = (c: SourceCredential, attempt: number) => {
+    // A newer sync took over while an attempt was running.
+    if (attempt >= delays.length || timers !== databricksRetries) return;
+    timers.push(setTimeout(async () => {
+      try {
+        await attach(c);
+        console.log(`[d2e-compat] databricks source ${c.id} attached on retry`);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        console.warn(`[d2e-compat] databricks source ${c.id} retry failed: ${redactSecrets(message)}`);
+        if (message.includes("statement timed out")) schedule(c, attempt + 1);
+      }
+    }, delays[attempt]));
+  };
+  for (const c of sources) schedule(c, 0);
+}
+
 /** Push the trexdb registry into the trex-native DatabaseManager so source DBs
  *  get attached/published. No-op (with a warning) if the native manager is absent
  *  — e.g. a trex build without the ambient global — so the API still functions. */
@@ -236,6 +295,10 @@ export async function syncTrexDatabaseManager(): Promise<"written" | "failed" | 
       `[d2e-compat] syncing ${creds.length} database(s) to Trex.DatabaseManager: [${creds.map((c) => c.id).join(", ")}]`,
     );
     dbm.setCredentials(creds);
+    scheduleDatabricksRetries(
+      unattachedDatabricksSources(creds, dbm.getPublications?.() ?? {}),
+      (c) => withTrexDb("memory", (conn) => ensureSourceAttached(c, { exec: (sql) => conn.execute(sql, []) })),
+    );
     // Signal function workers that the registry changed so they refresh on next call.
     _registrationEpoch++;
     return "written";

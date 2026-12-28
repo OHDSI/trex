@@ -81,8 +81,13 @@ export function extraFields(dbExtra) {
 	return extra;
 }
 
-// Attached writable, like postgres.
-export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schema, user, secret }) {
+// Bounds one ATTACH, which is synchronous: a stopped warehouse may take 30s to start, an unreachable host fails after
+// two 15s requests (a healthy submit answers within 10s). Same values as DATABRICKS_LIMITS in
+// core/server/lib/trex-db.ts.
+const DATABRICKS_LIMITS = { dbx_statement_timeout_ms: 30000, dbx_http_timeout_ms: 15000, dbx_http_retries: 1 };
+
+// The secret and ATTACH of a databricks source. Attached writable, like postgres.
+export function buildDatabricksAttachSql(name, { host, catalog, warehouse, user, secret }) {
 	if (!warehouse) throw new Error(`databricks source ${name} has no SQL warehouse id in extra`);
 	if (!secret) throw new Error(`databricks source ${name} has no token or client secret`);
 	const login = String(user ?? "").trim();
@@ -94,9 +99,42 @@ export function buildDatabricksAttachSql(name, { host, catalog, warehouse, schem
 	} else {
 		parts.push(`CLIENT_ID ${sqlLiteral(login)}`, `CLIENT_SECRET ${sqlLiteral(secret)}`);
 	}
-	const schemaOpt = schema ? `, SCHEMA ${sqlLiteral(schema)}` : "";
 	return [
 		`CREATE OR REPLACE SECRET ${secretName} (${parts.join(", ")})`,
-		`ATTACH IF NOT EXISTS ${sqlLiteral(catalog)} AS ${name} (TYPE databricks, SECRET ${secretName}${schemaOpt})`,
+		`ATTACH IF NOT EXISTS ${sqlLiteral(catalog)} AS ${name} (TYPE databricks, SECRET ${secretName})`,
 	];
+}
+
+// Attach a databricks source. `run` must execute every statement in one session, or the limits are gone before the
+// ATTACH. The secret is dropped once attached, as for postgres: the catalog keeps its own copy.
+export function attachDatabricks(run, name, credentials) {
+	const [secretSql, attachSql] = buildDatabricksAttachSql(name, credentials);
+	const keys = Object.keys(DATABRICKS_LIMITS);
+	const [previous] = run(`SELECT ${keys.map((k) => `current_setting('${k}') AS ${k}`).join(", ")}`);
+	try {
+		for (const k of keys) run(`SET ${k} = ${DATABRICKS_LIMITS[k]}`);
+		run(secretSql);
+		run(attachSql);
+	} finally {
+		run(`DROP SECRET IF EXISTS ${name}_secret`);
+		for (const k of keys) run(`SET ${k} = ${Number(previous[k])}`);
+	}
+}
+
+// Remembers failed attaches, so that a registry write does not wait again for a source that just failed. A changed
+// connection is tried at once.
+export function createAttachBackoff(ms, now = Date.now) {
+	const failures = new Map();
+	return {
+		shouldSkip(id, connection) {
+			const f = failures.get(id);
+			return !!f && f.connection === JSON.stringify(connection) && now() - f.at < ms;
+		},
+		failed(id, connection) {
+			failures.set(id, { connection: JSON.stringify(connection), at: now() });
+		},
+		succeeded(id) {
+			failures.delete(id);
+		},
+	};
 }

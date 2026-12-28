@@ -8,7 +8,15 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildDatabricksAttachSql, buildPostgresAttachSql, buildPostgresSecretSql, extraFields, postgresSecretName, redactSecrets } from "ext:trex/redact.js";
+import {
+	attachDatabricks,
+	buildPostgresAttachSql,
+	buildPostgresSecretSql,
+	createAttachBackoff,
+	extraFields,
+	postgresSecretName,
+	redactSecrets
+} from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
 import { createSqlRender } from "ext:trex/sqlrender.js";
 import { bindLists } from "ext:trex/query_params.js";
@@ -114,6 +122,7 @@ export class DatabaseManager {
 	get sqlrender() { return sqlrender; }
 
 	static #dbm;
+	#databricksBackoff = createAttachBackoff(5 * 60 * 1000);
 
 	#contructor() {}
 
@@ -185,23 +194,10 @@ export class DatabaseManager {
 			op_execute_query("memory","INSTALL databricks FROM community",[]);
 			op_execute_query("memory","LOAD databricks",[]);
 		}
-		// ATTACH waits for a stopped warehouse to start, with no limit by default, and
-		// this call is synchronous. Cap the wait, then put back the previous value.
-		// One session for all of it: op_execute_query gives each non-SELECT its own
-		// short-lived session, so a SET there would be gone before the ATTACH runs.
+		// One session for all of it: op_execute_query gives each non-SELECT its own.
 		const sid = op_create_session();
 		try {
-			const run = (sql) => JSON.parse(op_execute_query_session(sid, "memory", sql, []));
-			const [row] = run("SELECT current_setting('dbx_statement_timeout_ms') AS v");
-			const previous = Number(row?.v);
-			run("SET dbx_statement_timeout_ms = 30000");
-			try {
-				for (const sql of buildDatabricksAttachSql(name, credentials)) {
-					run(sql);
-				}
-			} finally {
-				run(`SET dbx_statement_timeout_ms = ${Number.isInteger(previous) && previous >= 0 ? previous : 0}`);
-			}
+			attachDatabricks((sql) => JSON.parse(op_execute_query_session(sid, "memory", sql, [])), name, credentials);
 		} finally {
 			op_destroy_session(sid);
 		}
@@ -253,19 +249,26 @@ export class DatabaseManager {
 				} else if (c.dialect == 'databricks') {
 					console.log(`TREX ADD DATABRICKS ${c.id}`)
 					const key = `${c.id}`
-					if(!(key in this.getPublications())) {
-						const extra = extraFields(c.extra ?? c.db_extra);
-						this.#add_databricks(`${key}__srcdb`, {
-							host: c.host,
-							catalog: c.name,
-							warehouse: extra.warehouse ?? extra.warehouseId,
-							schema: extra.schema,
-							user: adminCredentials?.username,
-							secret: adminCredentials?.password,
-						});
-						const pub = this.getPublications();
-						pub[key] = true;
-						this.#setPublications(pub);
+					const extra = extraFields(c.extra ?? c.db_extra);
+					const connection = {
+						host: c.host,
+						catalog: c.name,
+						warehouse: extra.warehouse ?? extra.warehouseId,
+						user: adminCredentials?.username,
+						secret: adminCredentials?.password,
+					};
+					if(!(key in this.getPublications()) && !this.#databricksBackoff.shouldSkip(key, connection)) {
+						// A failure must not keep the local `<id>` catalog below from being attached.
+						try {
+							this.#add_databricks(`${key}__srcdb`, connection);
+							this.#databricksBackoff.succeeded(key);
+							const pub = this.getPublications();
+							pub[key] = true;
+							this.#setPublications(pub);
+						} catch(e) {
+							this.#databricksBackoff.failed(key, connection);
+							console.log(`TREX WARN: failed to attach databricks source ${key}: ${redactSecrets(e?.message ?? String(e))}`);
+						}
 					}
 				} else {
 					console.log(`TREX DB NOT SUPPORTED ${c.id}`)

@@ -26,3 +26,27 @@ export async function withTrexDb<T>(
     }
   }
 }
+
+/** Bounds how long one Databricks statement may block: 30s for a stopped
+ *  warehouse to start, two 15s requests for an unreachable host. Same values as
+ *  in plugins/runtime/ext/trex/js/redact.js. */
+export const DATABRICKS_LIMITS = {
+  dbx_statement_timeout_ms: 30_000,
+  dbx_http_timeout_ms: 15_000,
+  dbx_http_retries: 1,
+} as const;
+
+/** Run a listing over every attached catalog (duckdb_tables(), duckdb_schemas()).
+ *  An attached Databricks source loads its metadata from the warehouse then,
+ *  which has no time limit by default. */
+export function listAllCatalogs(sql: string): Promise<any> {
+  return withTrexDb("memory", async (conn) => {
+    const found = await conn.execute("SELECT 1 FROM duckdb_databases() WHERE type = 'databricks' LIMIT 1", []);
+    if ((found?.rows ?? found ?? []).length > 0) {
+      for (const [key, value] of Object.entries(DATABRICKS_LIMITS)) {
+        await conn.execute(`SET ${key} = ${value}`, []);
+      }
+    }
+    return await conn.execute(sql, []);
+  });
+}
