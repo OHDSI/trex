@@ -4,9 +4,11 @@ A self-hosted backend platform that combines a Supabase-compatible API surface w
 
 Trex preserves the Supabase wire contracts for Auth, REST, and Functions, so existing clients and tooling work unchanged. On top of that it embeds an analytical engine you can point at Parquet on S3, BigQuery, ClickHouse, another Postgres, and other sources — queried in the same SQL as your application data.
 
+See the [release guide](scripts/release/README.md) for version tags, images and packages.
+
 ## Running Trex
 
-The published image is `ghcr.io/p-hoffmann/trexsql:latest`. The easiest way to run a full stack (Trex + Postgres, with built-in realtime and a PostgREST-compatible REST API) is via the provided compose file:
+The published image is `ghcr.io/ohdsi/trexsql:latest`. The easiest way to run a full stack (Trex + Postgres, with built-in realtime and a PostgREST-compatible REST API) is via the provided compose file:
 
 ```bash
 git clone https://github.com/OHDSI/trex.git
@@ -27,6 +29,26 @@ Postgres instead of the bundled one, it must run with `wal_level = logical`
 (and `max_replication_slots` / `max_wal_senders` >= 1), and the role in your
 `DATABASE_URL` needs the `REPLICATION` attribute so trex can open its logical
 replication slot.
+
+### Reload local D2E functions after source edits
+
+Mount the D2E functions source at the registered plugin directory and set this
+environment variable on the local trex service, then recreate the service once.
+
+```yaml
+environment:
+  WATCH: '{"demo":true,"jobplugins":true}'
+```
+
+Keys are function directory names under `@data2evidence/d2e-functions`.
+Use `WATCH: "true"` for all D2E functions. Leave it unset in production.
+
+The first request builds from source. Later requests check file metadata in the
+function and `_shared` directories, the import map and root `deno.json` and
+`package.json`. An edit rebuilds the worker on the next request and resets
+its in-memory state. Dependencies under `node_modules` and prebuilt eszip
+bundles are ignored. Restart trex for changes to route registrations.
+DevX workspace overrides still create a fresh worker on every request.
 
 ## What you get
 

@@ -326,6 +326,8 @@ define_vtab_2param!(DevxProcessStopVTab, ProcessStopBind, ProcessStopInit, proce
 define_vtab_2param!(DevxProcessStatusVTab, ProcessStatusBind, ProcessStatusInit, process_manager::process_status);
 define_vtab_2param!(DevxProcessOutputVTab, ProcessOutputBind, ProcessOutputInit, process_manager::process_output);
 define_vtab_2param!(DevxProcessInputVTab, ProcessInputBind, ProcessInputInit, process_manager::process_input);
+define_vtab_2param!(DevxProcessListVTab, ProcessListBind, ProcessListInit, process_manager::process_list);
+define_vtab_2param!(DevxProcessStopPrefixVTab, ProcessStopPrefixBind, ProcessStopPrefixInit, process_manager::process_stop_prefix);
 
 // ---------------------------------------------------------------------------
 // Extension entrypoint
@@ -356,5 +358,7 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
     con.register_table_function::<DevxProcessStatusVTab>("trex_devx_process_status")?;
     con.register_table_function::<DevxProcessOutputVTab>("trex_devx_process_output")?;
     con.register_table_function::<DevxProcessInputVTab>("trex_devx_process_input")?;
+    con.register_table_function::<DevxProcessListVTab>("trex_devx_process_list")?;
+    con.register_table_function::<DevxProcessStopPrefixVTab>("trex_devx_process_stop_prefix")?;
     Ok(())
 }

@@ -93,13 +93,13 @@ def alloc_ports():
 
 # Each node runs in its own OS process because extensions use static globals.
 
-def _node_worker(ext_paths, cmd_queue, result_queue):
+def _node_worker(ext_paths, cmd_queue, result_queue, db_path=None):
     """Child process: create trexsql connection, load extensions, run commands."""
     # Use the real filesystem (not tmpfs /tmp) to avoid filling RAM-backed storage.
     _db_base = os.path.join(REPO_ROOT, "tmp", "fhir-test-dbs")
     os.makedirs(_db_base, exist_ok=True)
     db_dir = tempfile.mkdtemp(dir=_db_base)
-    db_file = os.path.join(db_dir, "fhir.db")
+    db_file = db_path or os.path.join(db_dir, "fhir.db")
     try:
         config = {
             "allow_unsigned_extensions": "true",
@@ -119,7 +119,7 @@ def _node_worker(ext_paths, cmd_queue, result_queue):
             run = lambda sql: _fetchall(conn.execute(sql))
         for path in ext_paths:
             run(f"LOAD '{path}'")
-        result_queue.put(("ready", db_file))
+        result_queue.put(("ready", os.path.join(db_dir, "fhir.db")))
     except Exception as e:
         result_queue.put(("init_error", str(e)))
         import shutil
@@ -150,7 +150,8 @@ def _fetchall(result):
 class Node:
     """A trexsql node running in a separate process with extensions loaded."""
 
-    def __init__(self, ext_paths, gossip_port, flight_port, pgwire_port, trexas_port):
+    def __init__(self, ext_paths, gossip_port, flight_port, pgwire_port, trexas_port,
+                 db_path=None):
         self.gossip_port = gossip_port
         self.flight_port = flight_port
         self.pgwire_port = pgwire_port
@@ -159,7 +160,7 @@ class Node:
         self._result_queue = mp.Queue()
         self._process = mp.Process(
             target=_node_worker,
-            args=(ext_paths, self._cmd_queue, self._result_queue),
+            args=(ext_paths, self._cmd_queue, self._result_queue, db_path),
         )
         self._process.start()
         status, data = self._result_queue.get(timeout=15)
@@ -175,6 +176,11 @@ class Node:
         if status == "error":
             raise RuntimeError(data)
         return data
+
+    def kill(self):
+        """End the node's process without any shutdown."""
+        self._process.kill()
+        self._process.join(timeout=5)
 
     def close(self):
         try:
@@ -222,7 +228,9 @@ def node_factory():
                      load_atlas=False, load_cql2elm=False, load_ai=False,
                      load_chdb=False, load_hana=False, load_tpm=False,
                      load_etl=False, load_migration=False, load_fhir=False,
-                     load_trexas=False, load_flight=None, load_swarm=None):
+                     load_trexas=False, load_flight=None, load_swarm=None,
+                     db_path=None):
+        # db_path: database to open and keep (or ":memory:") instead of a temporary file.
         # load_flight and load_swarm are accepted but ignored (both merged into db)
         ext_paths = [POOL_EXT]  # pool must always load first
         if load_db:
@@ -250,7 +258,7 @@ def node_factory():
         if load_trexas:
             ext_paths.append(TREXAS_EXT)
         gossip_port, flight_port, pgwire_port, trexas_port = alloc_ports()
-        node = Node(ext_paths, gossip_port, flight_port, pgwire_port, trexas_port)
+        node = Node(ext_paths, gossip_port, flight_port, pgwire_port, trexas_port, db_path)
         nodes.append(node)
         return node
 

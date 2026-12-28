@@ -16,8 +16,7 @@ import { collectDeclaredSkillPacks } from "./skill-packs.ts";
 import { scanPluginDirectory, splitPathList } from "./utils.ts";
 import { escapeSql } from "../lib/sql.ts";
 import { waitForAttachedDatabase, waitForCoreMigrations } from "../lib/db-wait.ts";
-
-declare const Trex: any;
+import { type TrexDbHandle, withTrexDb } from "../lib/trex-db.ts";
 
 // Accumulated across all plugins during a scan pass (see the `memory` case
 // in addPlugin below): every `trex.memory` declaration, merged so multiple
@@ -191,7 +190,7 @@ export class Plugins {
             // scan — the roles it creates are what the plugins below connect as.
             break;
           case "agents":
-            await addAgentsPlugin(app, value, dir, fullName, DECLARED_MEMORY_NAMES);
+            await addAgentsPlugin(app, value, dir, fullName, DECLARED_MEMORY_NAMES, runtimeRegistered);
             if (!Plugins.migrationTargets.some((t) => t.name === "agents-core")) {
               Plugins.migrationTargets.push(await agentsCoreMigrationTarget());
             }
@@ -342,14 +341,15 @@ export class Plugins {
    */
   static async applyMigrations(): Promise<void> {
     if (Plugins.migrationTargets.length === 0) return;
-    let conn: any;
     try {
-      conn = new Trex.TrexDB("memory");
+      await withTrexDb("memory", (conn) => Plugins.runMigrations(conn));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      console.error(`Plugin migrations skipped — TrexDB unavailable: ${msg}`);
-      return;
+      console.error(`Plugin migrations skipped: ${msg}`);
     }
+  }
+
+  private static async runMigrations(conn: TrexDbHandle): Promise<void> {
     // core/server is spawned by the trexas extension *before* the host attaches
     // the _config (Postgres) catalog and runs core migrations (src/main.rs loads
     // extensions, then ATTACHes _config). A plugin migration targeting an attached

@@ -1,5 +1,5 @@
 import { assertEquals } from "jsr:@std/assert";
-import { buildPostgresAttachSql, redactSecrets } from "./redact.js";
+import { buildPostgresAttachSql, buildPostgresSecretSql, redactSecrets } from "./redact.js";
 
 const PEM = "-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n";
 
@@ -93,9 +93,10 @@ function parseConninfo(conninfo: string): Record<string, string> {
   }
 }
 
+/** The one SQL string literal of an ATTACH or CREATE SECRET statement, unescaped. */
 function sqlLiteralBody(sql: string): string {
-  const m = sql.match(/^ATTACH IF NOT EXISTS '((?:[^']|'')*)' AS (\w+) \(TYPE postgres\)$/);
-  if (!m) throw new Error(`not a well-formed ATTACH: ${sql}`);
+  const m = sql.match(/^(?:ATTACH IF NOT EXISTS |CREATE OR REPLACE SECRET \w+ \(TYPE postgres, PASSWORD )'((?:[^']|'')*)'/);
+  if (!m) throw new Error(`not a well-formed statement: ${sql}`);
   return m[1].replace(/''/g, "'");
 }
 
@@ -115,7 +116,7 @@ const PASSWORDS = [
   "' OR '1'='1",
 ];
 
-Deno.test("the postgres ATTACH carries every password as one libpq value", () => {
+Deno.test("the postgres ATTACH carries every value as one libpq value, and no password", () => {
   for (const password of PASSWORDS) {
     const credentials = { host: "db host", port: 5432, databaseName: "cd'm", user: "u\\x", password };
     const sql = buildPostgresAttachSql("x__srcdb", credentials);
@@ -124,8 +125,9 @@ Deno.test("the postgres ATTACH carries every password as one libpq value", () =>
       port: "5432",
       dbname: "cd'm",
       user: "u\\x",
-      password,
     }, password);
+    assertEquals(sql.endsWith(" AS x__srcdb (TYPE postgres, SECRET x__srcdb_secret)"), true, sql);
+    assertEquals(sqlLiteralBody(buildPostgresSecretSql("x__srcdb", password)), password, password);
   }
 });
 
@@ -140,12 +142,12 @@ function assertNoneOf(out: string, password: string) {
 Deno.test("no part of a quoted password survives redaction, in the SQL or in an echoed conninfo", () => {
   for (const raw of PASSWORDS) {
     const password = `Zq${raw}Zq`;
-    const sql = buildPostgresAttachSql("x", { host: "h", port: 5432, databaseName: "d", user: "u", password });
+    const sql = buildPostgresSecretSql("x", password);
+    // Exact: nothing of the password is left (assertNoneOf would trip over "OR" in "OR REPLACE").
     const sqlOut = redactSecrets(sql);
-    assertNoneOf(sqlOut, password);
-    assertEquals(sqlOut.includes("password=[REDACTED]"), true, sqlOut);
-    assertEquals(sqlOut.endsWith(" AS x (TYPE postgres)"), true, sqlOut);
-    const echoed = `IO Error: Unable to connect to Postgres at "${sqlLiteralBody(sql)}": refused`;
+    assertEquals(sqlOut, "CREATE OR REPLACE SECRET x_secret (TYPE postgres, PASSWORD '[REDACTED]')", sqlOut);
+    const conninfo = `host='h' port='5432' dbname='d' user='u' password='${password.replace(/[\\']/g, (c) => `\\${c}`)}'`;
+    const echoed = `IO Error: Unable to connect to Postgres at "${conninfo}": refused`;
     const echoedOut = redactSecrets(echoed);
     assertNoneOf(echoedOut, password);
     assertEquals(echoedOut.endsWith(": refused"), true, echoedOut);

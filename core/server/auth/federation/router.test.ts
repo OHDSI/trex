@@ -320,11 +320,14 @@ dbTest("GET /authorize redirects to the upstream and stores the state", async (l
 
     // The state is in the table, not in the token: that is the whole of the
     // move off the self-contained encrypt-then-MAC state, and it is what makes
-    // single use survive a second replica.
+    // single use survive a second replica. Since better-auth 1.7.7 the row is
+    // keyed `auth-state:<state>` rather than the bare state, so an OAuth state
+    // can no longer be looked up as some other kind of verification value
+    // (GHSA-965c-763c-88jm, where a state was redeemable as a Magic Link token).
     const state = location.searchParams.get("state")!;
     const { rows } = await l.pool.query(
       `SELECT value FROM trexdb.verification WHERE identifier = $1`,
-      [state],
+      [`auth-state:${state}`],
     );
     assertEquals(rows.length, 1);
     assertStringIncludes(rows[0].value, "codeVerifier");

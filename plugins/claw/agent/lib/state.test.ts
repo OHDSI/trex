@@ -36,7 +36,7 @@ Deno.test("readOrchestration maps a row", async () => {
   const f = fakeSql();
   f.setRows([{ session_id: "s1", code_session_id: "c1", event_cursor: 7 }]);
   const got = await readOrchestration(f.fn, "s1");
-  assertEquals(got, { sessionId: "s1", codeSessionId: "c1", eventCursor: 7, appId: null, devxChatId: null, autoReviewSince: null, decisions: [] });
+  assertEquals(got, { sessionId: "s1", codeSessionId: "c1", eventCursor: 7, appId: null, devxChatId: null, autoReviewSince: null, codeTurnId: null, decisions: [] });
 });
 
 Deno.test("readOrchestration maps devx_chat_id when present", async () => {
@@ -82,7 +82,17 @@ Deno.test("upsertOrchestration passes session, code session, and cursor as param
   const f = fakeSql();
   const o: Orchestration = { sessionId: "s1", codeSessionId: "c1", eventCursor: 3, appId: "app-7" };
   await upsertOrchestration(f.fn, o);
-  assertEquals(f.calls[0].params, ["s1", "c1", 3, "app-7"]);
+  assertEquals(f.calls[0].params, ["s1", "c1", 3, "app-7", null]);
+});
+
+Deno.test("upsertOrchestration stores the coder turn id with the cursor, and readOrchestration returns it", async () => {
+  const f = fakeSql();
+  await upsertOrchestration(f.fn, { sessionId: "s1", codeSessionId: "c1", eventCursor: 3, appId: null, codeTurnId: "turn-9" });
+  assertEquals(f.calls[0].params, ["s1", "c1", 3, null, "turn-9"]);
+  const updateBranch = f.calls[0].sql.slice(f.calls[0].sql.indexOf("DO UPDATE"));
+  assertStringIncludes(updateBranch, "code_turn_id = EXCLUDED.code_turn_id");
+  f.setRows([{ session_id: "s1", code_session_id: "c1", event_cursor: 3, code_turn_id: "turn-9" }]);
+  assertEquals((await readOrchestration(f.fn, "s1"))?.codeTurnId, "turn-9");
 });
 
 Deno.test("renderStateForPrompt distinguishes no-session from active-session", () => {
@@ -256,4 +266,18 @@ Deno.test("setAutoReviewSince touches only auto_review_since on conflict", async
   const updateBranch = f.calls[0].sql.slice(f.calls[0].sql.indexOf("DO UPDATE"));
   assertStringIncludes(updateBranch, "SET auto_review_since = EXCLUDED.auto_review_since, updated_at = now()");
   assertEquals(f.calls[0].params, ["s1", "2026-12-01T10:00:00.000Z"]);
+});
+
+// A reversed decision replaces the earlier answer instead of stacking under
+// it, and the header never names a team (the coder reads it too).
+Deno.test("renderDecisionLedger keeps only the latest answer per question", () => {
+  const out = renderDecisionLedger([
+    { at: "2026-08-06T12:00:00Z", question: "Sign-in method", decision: "form" },
+    { at: "2026-08-06T12:30:00Z", question: "dialect", decision: "HANA only" },
+    { at: "2026-08-06T13:00:00Z", question: "sign-in  method", decision: "helper" },
+  ]);
+  assertEquals(out.includes(": form"), false);
+  assertStringIncludes(out, "sign-in method: helper");
+  assertEquals(out.indexOf("dialect") < out.indexOf("sign-in method"), true);
+  assertEquals(/team/i.test(out), false);
 });

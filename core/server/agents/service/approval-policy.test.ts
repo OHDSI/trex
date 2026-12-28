@@ -36,6 +36,14 @@ Deno.test("sticky always allows", () => {
   assertEquals(outcome({ consent: "always" }), "allow");
 });
 
+Deno.test("a sticky always never answers a BashInput: a grant for `y` must not answer every later prompt", () => {
+  assertEquals(outcome({ toolName: "BashInput", scopeKey: "/ws+y", consent: "always" }), "gate");
+  // A standing refusal still refuses.
+  assertEquals(outcome({ toolName: "BashInput", scopeKey: "/ws+y", consent: "never" }), "deny");
+  // Other tools keep their grants.
+  assertEquals(outcome({ toolName: "BashStart", scopeKey: "/ws+npm", consent: "always" }), "allow");
+});
+
 Deno.test("an unattended session allows an ordinary gated tool", () => {
   assertEquals(outcome({ unattended: true }), "allow");
 });
@@ -330,4 +338,22 @@ Deno.test("claw's ship step is asked, not refused, and everything else is unchan
   // as it did before this signal existed, and claw answers them the same way.
   assertEquals(bash("cargo build", claw), "gate");
   assertEquals(bash("cargo build", { ...claw, approverReachable: false }), "gate");
+});
+
+Deno.test("humanOnly: gates whenever a person can be asked, ignoring unattended, consent and escalate", () => {
+  const base = { toolName: "awaitApproval", scopeKey: "", escalate: parseEscalateList(""), humanOnly: true };
+  // claw's channel session: unattended (forced by the binding) yet must ask.
+  assertEquals(resolveApproval({ ...base, consent: null, unattended: true, channelBound: true }).outcome, "gate");
+  assertEquals(resolveApproval({ ...base, consent: "always", unattended: true, channelBound: true }).outcome, "gate");
+  assertEquals(
+    resolveApproval({ ...base, consent: null, unattended: true, channelBound: false, approverReachable: true }).outcome,
+    "gate",
+  );
+  // An attended session (UI or eval driver, no channel) asks through respond().
+  assertEquals(resolveApproval({ ...base, consent: null, unattended: false, channelBound: false }).outcome, "gate");
+  assertEquals(resolveApproval({ ...base, consent: "always", unattended: false, channelBound: false }).outcome, "gate");
+  // Nobody to ask: refuse rather than pretend it was approved.
+  assertEquals(resolveApproval({ ...base, consent: null, unattended: true, channelBound: false }).outcome, "deny");
+  // Without the flag the same channel call is allowed — the regression this guards.
+  assertEquals(resolveApproval({ ...base, humanOnly: false, consent: null, unattended: true, channelBound: true }).outcome, "allow");
 });

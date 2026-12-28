@@ -7,6 +7,7 @@ const AGENTS: { id: AgentName; label: string; description: string }[] = [
   { id: "devx", label: "devx", description: "This coding workbench, when not running the built-in Claude Code engine." },
   { id: "claw", label: "claw", description: "The Discord facilitator bot." },
   { id: "d2esupport", label: "d2esupport", description: "The Slack support triage bot." },
+  { id: "triage", label: "Triage", description: "GitHub issue classification." },
 ];
 
 export function AgentRoutingSection() {
@@ -54,7 +55,7 @@ export function AgentRoutingSection() {
                 {id === "devx" ? (
                   <option value="" disabled>Select a provider config…</option>
                 ) : (
-                  <option value="">Use env default (unassigned)</option>
+                  <option value="">{id === "triage" ? "Unassigned (disabled)" : "Use env default (unassigned)"}</option>
                 )}
                 {options.map((c) => (
                   <option key={c.id} value={c.id}>

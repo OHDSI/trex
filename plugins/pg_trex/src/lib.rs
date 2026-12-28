@@ -146,6 +146,14 @@ fn pg_trex_status() -> pgrx::iter::TableIterator<
     ))
 }
 
+// pgrx generates the install script from this file; keep it in line with the
+// packaged one, which is 0.1.0 followed by this upgrade.
+extension_sql_file!(
+    "../sql/pg_trex--0.1.0--0.2.0.sql",
+    name = "revoke_public_execute",
+    finalize
+);
+
 pub fn get_shmem() -> &'static pgrx::PgLwLock<PgTrexShmem> {
     &PG_TREX_SHMEM
 }

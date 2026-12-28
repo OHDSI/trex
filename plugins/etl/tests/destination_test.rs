@@ -282,10 +282,7 @@ async fn test_truncate_event() {
 }
 
 #[tokio::test]
-#[ignore = "requires host DuckDB process; crate is built with `loadable-extension` so the DuckDB FFI table is null under plain `cargo test`"]
 async fn test_store_table_mapping() {
-    let conn = Connection::open_in_memory().expect("Failed to open in-memory connection");
-    let conn = Arc::new(Mutex::new(conn));
     let schemas = Arc::new(Mutex::new(HashMap::new()));
     let store = DuckDbStore::new("test_pipeline".to_string(), schemas);
 
@@ -301,10 +298,4 @@ async fn test_store_table_mapping() {
 
     let mapping = store.get_table_mapping(&table_id).await.unwrap();
     assert_eq!(mapping, Some("public.users".to_string()));
-
-    let persisted = query_string(
-        &conn,
-        "SELECT destination_table_name FROM _etl_table_mappings WHERE source_table_id = 42",
-    );
-    assert_eq!(persisted, "public.users");
 }

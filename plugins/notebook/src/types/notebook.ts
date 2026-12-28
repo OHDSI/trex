@@ -50,6 +50,9 @@ export type CellOutput =
   | ErrorCellOutput
 
 export interface BaseCellData {
+  // Preserve nbformat properties that the editor does not interpret.
+  ipynbExtras?: Record<string, unknown>
+  raw?: boolean
   id: CellId
   type: CellType
   source: string
@@ -85,6 +88,7 @@ export interface NotebookMetadata {
 }
 
 export interface NotebookData {
+  ipynbExtras?: Record<string, unknown>
   metadata: NotebookMetadata
   cells: CellData[]
 }

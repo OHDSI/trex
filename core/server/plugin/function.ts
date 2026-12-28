@@ -1,8 +1,11 @@
 import { STATUS_CODE } from "jsr:@std/http@^1.0/status";
 import { Buffer } from "node:buffer";
 import type { Express, NextFunction, Request, Response } from "express";
+import { requestActor } from "../d2e-compat/lib/actor.ts";
 import { authContext } from "../middleware/auth-context.ts";
 import { pluginAuthz, d2eAuthn } from "../middleware/plugin-authz.ts";
+import { requireAdmin } from "../middleware/canonical-url.ts";
+import { requireRole } from "../middleware/require-role.ts";
 import { scopeUrlPrefix, waitfor } from "./utils.ts";
 import { buildWorkerHeaders } from "./worker-headers.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
@@ -10,7 +13,15 @@ import { apiLimiter } from "../middleware/rate-limit.ts";
 import { buildDatabaseCredentials, getRegistrationEpoch } from "../d2e-compat/dbm-sync.ts";
 import { d2eWorkerEnv } from "./d2e-worker-env.ts";
 import { ensureAuthKeys } from "../auth/api-keys.ts";
+import { serializeHotReload, watchEnabled, WatchedWorkers } from "./function-watch.ts";
 import { deferInit } from "./deferred-init.ts";
+import {
+  devxWorkspaceDir,
+  resolveServeFrom,
+  SERVE_FROM_HEADER,
+  SERVED_FROM_HEADER,
+  serveFromEnabled,
+} from "./serve-from.ts";
 
 // eszip bundles are immutable on disk for the life of the process, so read each
 // one once and cache the bytes in memory — re-reading the (brotli-compressed)
@@ -58,17 +69,17 @@ export const SERVICE_CLIENT_ROLES: Record<string, string> = {};
 // A role name ending in _CLIENT_ID is an env reference, not a literal role. d2e
 // exports these ids with a doubled underscore after the prefix
 // (IDP_ALP_DATA_CLIENT_ID -> IDP__ALP_DATA_CLIENT_ID), so try that spelling too.
-function resolveServiceClientId(roleName: string): string | null {
-  if (roleName.includes("${")) return substituteEnvVars(roleName) || null;
+function resolveServiceClientId(roleName: string, get: EnvGet): string | null {
+  if (roleName.includes("${")) return substituteEnvVars(roleName, get) || null;
   if (!roleName.endsWith("_CLIENT_ID")) return null;
   for (const name of [roleName, roleName.replace(/^([A-Z0-9]+)_/, "$1__")]) {
-    const value = Deno.env.get(name);
+    const value = get(name);
     if (value) return value;
   }
   return null;
 }
 
-export function registerPluginRoles(roles: Record<string, string[]>) {
+export function registerPluginRoles(roles: Record<string, string[]>, get: EnvGet = hostEnv) {
   for (const [roleName, scopes] of Object.entries(roles)) {
     if (ROLE_SCOPES[roleName]) {
       ROLE_SCOPES[roleName] = ROLE_SCOPES[roleName]
@@ -77,10 +88,14 @@ export function registerPluginRoles(roles: Record<string, string[]>) {
     } else {
       ROLE_SCOPES[roleName] = scopes;
     }
-    const clientId = resolveServiceClientId(roleName);
+    const clientId = resolveServiceClientId(roleName, get);
     if (clientId) SERVICE_CLIENT_ROLES[clientId] = roleName;
   }
 }
+
+// Accounts that call role-gated plugins on their own behalf (the user an agent
+// mints tokens for). ensureRolesExist grants them the role at boot.
+export const SERVICE_USER_ROLES: Array<{ userId: string; role: string }> = [];
 
 export const REGISTERED_FUNCTIONS: Array<{
   name: string;
@@ -150,20 +165,46 @@ if (Trex?.createRequestListener) {
   );
 }
 
-function substituteEnvVars(input: string): string {
+type EnvGet = (name: string) => string | undefined;
+const hostEnv: EnvGet = (name) => Deno.env.get(name);
+
+// The host variables a plugin registered at runtime (a devx app) may read. Its
+// manifest is written by the app's author, not by whoever runs the server.
+// DEVX_APP_ENV_ALLOWLIST adds names (comma-separated).
+const RUNTIME_PLUGIN_ENV = [
+  "BASE_PATH", "PLUGINS_BASE_PATH", "BETTER_AUTH_URL", "PUBLIC_FQDN",
+  "NODE_ENV", "LOG_LEVEL", "TZ",
+];
+
+export function pluginEnv(runtimeRegistered: boolean): EnvGet {
+  if (!runtimeRegistered) return hostEnv;
+  const allowed = new Set([
+    ...RUNTIME_PLUGIN_ENV,
+    ...(hostEnv("DEVX_APP_ENV_ALLOWLIST") ?? "").split(",").map((n) => n.trim()).filter(Boolean),
+  ]);
+  return (name) => {
+    if (allowed.has(name)) return hostEnv(name);
+    if (hostEnv(name) !== undefined) {
+      console.warn(`plugin env: ${name} is not available to runtime-registered plugins (see DEVX_APP_ENV_ALLOWLIST)`);
+    }
+    return undefined;
+  };
+}
+
+function substituteEnvVars(input: string, get: EnvGet = hostEnv): string {
   let result = input;
   const maxIterations = 10;
   let iteration = 0;
   while (iteration < maxIterations) {
     const before = result;
-    result = processVariables(result);
+    result = processVariables(result, get);
     if (result === before) break;
     iteration++;
   }
   return result;
 }
 
-function processVariables(input: string): string {
+function processVariables(input: string, get: EnvGet): string {
   let result = "";
   let i = 0;
   while (i < input.length) {
@@ -178,7 +219,7 @@ function processVariables(input: string): string {
       }
       if (braceCount === 0) {
         const varExpression = input.substring(varContentStart, j - 1);
-        result += substituteVariable(varExpression);
+        result += substituteVariable(varExpression, get);
         i = j;
       } else {
         result += input[i];
@@ -192,11 +233,11 @@ function processVariables(input: string): string {
   return result;
 }
 
-function substituteVariable(varExpression: string): string {
+function substituteVariable(varExpression: string, get: EnvGet): string {
   const operatorMatch = varExpression.match(/^([^:?+-]+)([:+-]?[?+-])(.*)$/);
   if (operatorMatch) {
     const [, varName, operator, operand] = operatorMatch;
-    const envValue = Deno.env.get(varName);
+    const envValue = get(varName);
     const isSet = envValue !== undefined;
     const isNonEmpty = isSet && envValue !== "";
     switch (operator) {
@@ -220,17 +261,17 @@ function substituteVariable(varExpression: string): string {
         return "${" + varExpression + "}";
     }
   }
-  const envValue = Deno.env.get(varExpression);
+  const envValue = get(varExpression);
   return envValue !== undefined ? envValue : "";
 }
 
-export function substituteEnvVarsInObject(obj: any): any {
-  if (typeof obj === "string") return substituteEnvVars(obj);
-  if (Array.isArray(obj)) return obj.map(substituteEnvVarsInObject);
+export function substituteEnvVarsInObject(obj: any, get: EnvGet = hostEnv): any {
+  if (typeof obj === "string") return substituteEnvVars(obj, get);
+  if (Array.isArray(obj)) return obj.map((v) => substituteEnvVarsInObject(v, get));
   if (obj !== null && typeof obj === "object") {
     const result: any = {};
     for (const [key, value] of Object.entries(obj)) {
-      result[key] = substituteEnvVarsInObject(value);
+      result[key] = substituteEnvVarsInObject(value, get);
     }
     return result;
   }
@@ -276,18 +317,10 @@ function isStreamingContentType(contentType: string): boolean {
   return contentType.includes("text/event-stream") || contentType.includes("application/x-ndjson");
 }
 
-// Serialize hot-reload worker (re)creation per servicePath. A forceCreate worker
-// recompiles the function into the shared /var/tmp/sb-compile-trex/<fn> dir, so
-// two parallel requests recreating the SAME function at once would race and
-// clobber each other's build. Chain them per path so each waits its turn; the
-// fetch runs once the worker exists. Bounded: one tail-promise per servicePath.
-const _hotReloadGate = new Map<string, Promise<unknown>>();
-function serializeHotReload<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const prev = _hotReloadGate.get(key) ?? Promise.resolve();
-  const run = prev.then(task, task); // run after the previous holder settles (ok or error)
-  _hotReloadGate.set(key, run.then(() => {}, () => {}));
-  return run;
-}
+type FunctionWorker = {
+  fetch(req: globalThis.Request, options: { signal: AbortSignal }): Promise<globalThis.Response>;
+};
+const watchedWorkers = new WatchedWorkers<FunctionWorker>();
 
 async function _callWorker(
   req: globalThis.Request,
@@ -298,7 +331,13 @@ async function _callWorker(
   xenv: any,
   pluginName?: string,
   runtimeRegistered?: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  // Set for a per-request x-devx-serve-from override (see serve-from.ts):
+  // servicePath/imports/dir already point into the devx workspace copy. Such a
+  // request always gets a fresh, uncached, source-built worker keyed by the
+  // copy's path, so it never reuses or replaces the pooled worker of the
+  // registered servicePath.
+  devxOverride = false
 ): Promise<globalThis.Response> {
   const myenv = Object.assign(
     {},
@@ -324,7 +363,7 @@ async function _callWorker(
   // the last worker was created for this path (see _workerEpoch above). First call
   // records the epoch without forcing; only a subsequent bump triggers a recreate.
   let forceCreate = false;
-  if (Deno.env.get("D2E_COMPAT") === "true" && _needsCredentialRefresh(servicePath, dir)) {
+  if (!devxOverride && Deno.env.get("D2E_COMPAT") === "true" && _needsCredentialRefresh(servicePath, dir)) {
     const epoch = getRegistrationEpoch();
     const prev = _workerEpoch.get(servicePath);
     if (prev !== undefined && prev !== epoch) forceCreate = true;
@@ -337,10 +376,17 @@ async function _callWorker(
   // the baked platform functions (pooled, cached) are untouched. A fresh worker
   // loads source from servicePath; an eszip bundle still overrides source, so
   // hot-reload applies to unbundled (source) dev functions only.
-  const _wsDir = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
-  const _hotReload = Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
-    (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir));
-  if (_hotReload) forceCreate = true;
+  // A serve-from override is always hot-reloaded: its paths are already
+  // validated to lie in the workspace, but as realpaths, which need not share
+  // the configured DEVX_WORKSPACE_DIR spelling (e.g. /tmp behind a symlink), so
+  // it does not depend on the prefix test below.
+  const _wsDir = devxWorkspaceDir();
+  const _hotReload = devxOverride || (Deno.env.get("DEVX_HOT_RELOAD") === "true" &&
+    (servicePath.startsWith(_wsDir) || dir.startsWith(_wsDir)));
+  // Local WATCH reuses DevX source builds, without enabling serve-from
+  // or changing DevX's own fresh-worker-per-request contract.
+  const watched = !_hotReload && watchEnabled(Deno.env.get("WATCH"), pluginName, fncfg.function);
+  const fromSource = _hotReload || watched;
 
   const options: any = {
     servicePath,
@@ -358,10 +404,10 @@ async function _callWorker(
     // Hot-reload needs BOTH a fresh worker (forceCreate) AND a source re-read:
     // with the module cache on, a fresh worker still loads the cached module, so
     // the file edit is invisible. Bypass the cache only for hot-reloaded workers.
-    noModuleCache: _hotReload,
+    noModuleCache: fromSource,
     importMapPath: imports,
     envVars: _myenv,
-    forceCreate,
+    forceCreate: fromSource || forceCreate,
     netAccessDisabled: false,
     cpuTimeSoftLimitMs: fncfg.cpuTimeSoftLimitMs ?? 60_000_000,
     cpuTimeHardLimitMs: fncfg.cpuTimeHardLimitMs ?? 120_000_000,
@@ -386,7 +432,7 @@ async function _callWorker(
     },
   };
 
-  if (fncfg.eszip && !_hotReload) {
+  if (fncfg.eszip && !fromSource) {
     // Prebuilt eszip; fall back to source if absent (e.g. unbundled dev plugin).
     // Skipped under hot-reload so edits to source are always what runs.
     try {
@@ -403,20 +449,29 @@ async function _callWorker(
   const fetchSignal = signal ?? new AbortController().signal;
 
   // deno-lint-ignore no-explicit-any
-  const spawn = () => (globalThis as any).EdgeRuntime.userWorkers.create(options);
-  // Under hot-reload every request forceCreates a fresh worker (recompile), so
-  // serialize creation per servicePath; otherwise reuse the pool as before.
-  const makeWorker = () => (_hotReload ? serializeHotReload(servicePath, spawn) : spawn());
+  const spawn = (): Promise<FunctionWorker> => (globalThis as any).EdgeRuntime.userWorkers.create(options);
+  const makeWorker = () => {
+    if (watched) return watchedWorkers.acquire(servicePath, dir, imports, forceCreate, spawn);
+    return _hotReload ? serializeHotReload(servicePath, spawn) : spawn();
+  };
+  let current: FunctionWorker | undefined;
+  // A watched handle may have expired between calls. Keep the request body
+  // available for the existing single retry if the pool rejects that handle.
+  const retryReq = watched && req.body ? req.clone() : req;
   try {
-    const worker = await makeWorker();
-    return await worker.fetch(req, { signal: fetchSignal });
+    current = await makeWorker();
+    return await current.fetch(req, { signal: fetchSignal });
   } catch (e: any) {
-    // Retry once on WorkerRequestCancelled, same as before — but only if
-    // the caller's own signal isn't already aborted (client gone): retrying
-    // a dead request just wastes a worker slot on a response nobody reads.
-    if (e instanceof (Deno.errors as any).WorkerRequestCancelled && !fetchSignal.aborted) {
-      const worker = await makeWorker();
-      return await worker.fetch(req, { signal: fetchSignal });
+    const expired = watched && current && (e?.message === "user worker not available" ||
+      e?.message === "request cannot be handled because the worker has already retired");
+    const Cancelled = (Deno.errors as any).WorkerRequestCancelled;
+    const cancelled = Cancelled && e instanceof Cancelled;
+    if (expired || cancelled) {
+      if (watched && current) watchedWorkers.invalidate(servicePath, current);
+      if (!fetchSignal.aborted) {
+        const worker = await makeWorker();
+        return await worker.fetch(retryReq, { signal: fetchSignal });
+      }
     }
     console.error("Worker call error:", e);
     return new globalThis.Response(JSON.stringify({ msg: e.toString() }), {
@@ -617,11 +672,23 @@ export function _addFunction(
   // info — keeps full proxy auth, unchanged. Non-agent plugins never set this,
   // so their auth behavior is byte-for-byte identical to before.
   const authExemptPattern = fncfg.authExemptPattern as RegExp | undefined;
+  // adminOnly: for workers that act with the server's own database or service
+  // credentials and leave checking the caller to the proxy (pg-meta, studio).
+  const authz = fncfg.adminOnly ? requireAdmin(`${url} is admin-only`) : pluginAuthz;
+  // requiredRole: only users holding this application role (and admins) get in,
+  // on every path of the mount. Checked per mount, so URL spelling is irrelevant.
+  const role = fncfg.requiredRole as string | undefined;
+  if (role && !isTrustedPlugin) console.warn(`${name}: requiredRole on ${url} is ignored outside a trusted scope`);
+  if (role && isTrustedPlugin) registerPluginRoles({ [role]: [] });
+  const roleGate = role ? requireRole(role) : undefined;
   const trexAuth = (req: Request, res: Response, next: NextFunction) => {
-    if (authExemptPattern && authExemptPattern.test(req.path)) return next();
+    if (!fncfg.adminOnly && authExemptPattern && authExemptPattern.test(req.path)) return next();
     authContext(req, res, (err?: unknown) => {
       if (err) return next(err as Error);
-      pluginAuthz(req, res, next);
+      authz(req, res, (authzErr?: unknown) => {
+        if (authzErr) return next(authzErr as Error);
+        return roleGate ? roleGate(req, res, next) : next();
+      });
     });
   };
   const authMw = isTrustedPlugin ? [trexAuth] : [d2eAuthn];
@@ -649,11 +716,34 @@ export function _addFunction(
       //
       // Identity source by path: trusted-scope plugins (authContext) carry it in
       // pgSettings["app.user_id"] (= the native token subject); d2e-scope plugins
-      // (d2eAuthn) carry the VERIFIED Logto subject on req.logtoSubject. Both are
+      // (d2eAuthn) carry the verified IdP subject on the request. Both are
       // trex-verified — a value the client set itself is never used.
       const pgSettings = (req as any).pgSettings;
       const verifiedUserId = pgSettings?.["app.user_id"] ??
-        (req as any).logtoSubject ?? undefined;
+        requestActor(req)?.subject;
+
+      // Dev-only per-request code override (x-devx-serve-from; serve-from.ts).
+      // Disabled unless DEVX_HOT_RELOAD=true, in which case the header is just
+      // dropped (buildWorkerHeaders strips it either way). "Authenticated" means
+      // a verified identity from authContext/d2eAuthn, or the service role;
+      // anonymous, public-path and auth-exempt requests are refused.
+      const overrideActor: string | undefined = verifiedUserId ??
+        (pgSettings?.role === "service_role" ? "service_role" : undefined);
+      const c0 = cur();
+      const override = await resolveServeFrom({
+        header: req.headers[SERVE_FROM_HEADER] as string | string[] | undefined,
+        enabled: serveFromEnabled(),
+        authenticated: !!overrideActor,
+        workspaceDir: devxWorkspaceDir(),
+        pluginRoot: dir,
+        pluginName: name,
+        servicePath: c0.servicePath,
+        importMapPath: c0.importMapPath,
+      });
+      if (override.kind === "error") {
+        res.status(override.status).json({ error: override.error });
+        return;
+      }
       const headers = buildWorkerHeaders(
         req.headers as Record<string, unknown>,
         {
@@ -694,7 +784,16 @@ export function _addFunction(
       });
 
       const c = cur();
-      const workerResponse = await _callWorker(webReq, c.servicePath, c.importMapPath, fncfg, dir, c.xenv, name, runtimeRegistered, controller.signal);
+      let workerResponse: globalThis.Response;
+      if (override.kind === "override") {
+        console.info(
+          `[devx] serve-from: ${req.method} ${req.originalUrl} (${name}) user=${overrideActor} ` +
+            `from ${override.serveFrom}`,
+        );
+        workerResponse = await _callWorker(webReq, override.servicePath, override.importMapPath, fncfg, override.serveFrom, c.xenv, name, runtimeRegistered, controller.signal, true);
+      } else {
+        workerResponse = await _callWorker(webReq, c.servicePath, c.importMapPath, fncfg, dir, c.xenv, name, runtimeRegistered, controller.signal);
+      }
 
       res.status(workerResponse.status);
       workerResponse.headers.forEach((value: string, key: string) => {
@@ -702,8 +801,11 @@ export function _addFunction(
         // so forwarding these would cause ERR_CONTENT_DECODING_FAILED
         const lower = key.toLowerCase();
         if (lower === "content-encoding" || lower === "content-length" || lower === "transfer-encoding") return;
+        // Only the gateway may claim which code answered.
+        if (lower === SERVED_FROM_HEADER) return;
         res.setHeader(key, value);
       });
+      if (override.kind === "override") res.setHeader(SERVED_FROM_HEADER, override.serveFrom);
       const contentType = workerResponse.headers.get("content-type") || "";
 
       if (isStreamingContentType(contentType) && workerResponse.body) {
@@ -746,7 +848,8 @@ export async function addPlugin(
   name: string,
   runtimeRegistered: boolean
 ) {
-  const xenv = substituteEnvVarsInObject(value.env || {});
+  const env = pluginEnv(runtimeRegistered);
+  const xenv = substituteEnvVarsInObject(value.env || {}, env);
 
   if (value.init) {
     for (const r of value.init) {
@@ -754,7 +857,7 @@ export async function addPlugin(
         const runInit = async () => {
           console.log(`add init fn @ ${dir}${r.function}`);
           const waitforUrl = r.waitfor ??
-            (r.waitforEnvVar ? Deno.env.get(r.waitforEnvVar) ?? "" : "");
+            (r.waitforEnvVar ? env(r.waitforEnvVar) ?? "" : "");
           if (waitforUrl) await waitfor(waitforUrl);
 
           await _callInit(
@@ -789,7 +892,7 @@ export async function addPlugin(
   }
 
   if (value.roles) {
-    registerPluginRoles(value.roles as Record<string, string[]>);
+    registerPluginRoles(value.roles as Record<string, string[]>, env);
   }
 
   if (value.scopes) {
@@ -798,6 +901,10 @@ export async function addPlugin(
 
   if (value.api) {
     for (const r of value.api) {
+      // The core route owns this exchange during cutover. Do not start the
+      // old worker or inject its signing material.
+      if (r.source === "/trex-token" && Deno.env.get("D2E_COMPAT") === "true" &&
+          Deno.env.get("D2E_NATIVE_EXCHANGE") === "true") continue;
       if (r.function) {
         console.log(`add fn ${r.source} @ ${dir}${r.function}`);
         _addFunction(
@@ -838,6 +945,19 @@ export async function ensureRolesExist() {
           [id, name, "Auto-created from plugin registration"]
         );
         console.log(`Auto-created role: ${name}`);
+      }
+      for (const { userId, role } of SERVICE_USER_ROLES) {
+        const user = await pool.query('SELECT 1 FROM trexdb."user" WHERE id = $1', [userId]);
+        if (!user.rows.length) {
+          console.warn(`Service user ${userId} does not exist; role ${role} not granted`);
+          continue;
+        }
+        await pool.query(
+          `INSERT INTO trexdb.user_role ("userId", "roleId")
+           SELECT $1, id FROM trexdb.role WHERE name = $2
+           ON CONFLICT ("userId", "roleId") DO NOTHING`,
+          [userId, role],
+        );
       }
     } finally {
       await pool.end();

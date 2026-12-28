@@ -65,6 +65,8 @@ Deno.test({
       "FigmaListFrames", "FigmaPullMockups",
       // Patch-based editing (1)
       "ApplyPatch",
+      // Background and interactive processes (4)
+      "BashInput", "BashKill", "BashOutput", "BashStart",
     ];
     for (const name of expected) {
       assert(name in agent.tools, `tool ${name} missing from loaded agent`);

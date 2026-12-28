@@ -144,13 +144,16 @@ export function createStore(query: QueryFn) {
     // whether that parent should be woken.
     async getSession(id: string) {
       const r = await query(
-        `SELECT id, status, created_by, parent_session_id, detached, nickname FROM agents.sessions WHERE id = $1`,
+        `SELECT id, status, created_by, plugin, agent, parent_session_id, detached, nickname FROM agents.sessions WHERE id = $1`,
         [id],
       );
       return r.rows[0] ?? null;
     },
 
-    async addTurn(sessionId: string, message: unknown, metadata?: unknown) {
+    // `id` is the turn id a caller reserved up front (handler.ts's session
+    // routes hand it back to the client before the turn row exists, see
+    // startTurn's `turnId`). Omitted, the database picks one as it always did.
+    async addTurn(sessionId: string, message: unknown, metadata?: unknown, id?: string) {
       // Next seq is computed in SQL; the UNIQUE (session_id, seq) constraint
       // plus a small retry loop provides the no-duplicate-seq guarantee under
       // concurrent turns on the same session.
@@ -175,10 +178,11 @@ export function createStore(query: QueryFn) {
             // interval would otherwise leave a NULL-heartbeat row, which falls
             // back to the two-hour started_at cutoff — the exact wait this
             // column exists to remove.
-            `INSERT INTO agents.turns (session_id, seq, message, metadata, heartbeat_at)
-             SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, NOW() FROM agents.turns WHERE session_id = $1
+            `INSERT INTO agents.turns (id, session_id, seq, message, metadata, heartbeat_at)
+             SELECT COALESCE($4::uuid, gen_random_uuid()), $1, COALESCE(MAX(seq), 0) + 1, $2, $3, NOW()
+               FROM agents.turns WHERE session_id = $1
              RETURNING id, seq`,
-            [sessionId, JSON.stringify(message), metadata == null ? null : JSON.stringify(metadata)],
+            [sessionId, JSON.stringify(message), metadata == null ? null : JSON.stringify(metadata), id ?? null],
           );
           return { id: r.rows[0].id, seq: r.rows[0].seq };
         } catch (e) {
@@ -348,6 +352,12 @@ export function createStore(query: QueryFn) {
           .filter((o) => o.id !== "")
         : undefined;
       return { requestId: row.request_id, tool: row.tool, ...(options && options.length ? { options } : {}) };
+    },
+
+    // The arguments of a gated call, for a client that renders the gate itself.
+    async getApprovalInput(requestId: string): Promise<unknown> {
+      const r = await query(`SELECT input FROM agents.approvals WHERE request_id = $1`, [requestId]);
+      return r.rows[0]?.input ?? null;
     },
 
     // "One turn at a time per session". The

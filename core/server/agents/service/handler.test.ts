@@ -2,7 +2,7 @@ import { assert, assertEquals, assertExists, assertRejects, assertStringIncludes
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
 import { createHandler, buildHistory, deliverChildResult, buildDeliverDeps, type DeliverDeps } from "./handler.ts";
 import { createSpawnCapabilities } from "./spawn.ts";
-import { restrictChildTools } from "./toolset.ts";
+import { inheritChildModel, restrictChildTools } from "./toolset.ts";
 import { resolveModelForTurn } from "./model.ts";
 import type { HookCtx } from "../eve-shim/types.ts";
 import { loadAgent } from "../loader.ts";
@@ -87,7 +87,7 @@ function inMemoryDb() {
   const steps: Array<{ turn_id: string; seq: number; kind: string; name: string | null; payload: unknown; usage: unknown }> = [];
   const approvals = new Map<
     string,
-    { decision: string | null; sessionId: string; tool: string; turnId: string; scopeKey?: string }
+    { decision: string | null; sessionId: string; tool: string; turnId: string; scopeKey?: string; input?: unknown }
   >();
   // The follow-up queue a busy session's new message folds into (store.ts's
   // queueFollowUp/takeFollowUps), keyed the same order-preserving way
@@ -262,7 +262,7 @@ function inMemoryDb() {
     if (sql.includes("INSERT INTO agents.turns")) {
       const seq = turns.filter((t) => t.session_id === params[0]).length + 1;
       const t = {
-        id: `t-${++n}`, session_id: params[0] as string, seq, status: "running", error: null,
+        id: (params[3] as string | null) ?? `t-${++n}`, session_id: params[0] as string, seq, status: "running", error: null,
         message: JSON.parse(params[1] as string), startedAt: new Date(),
         metadata: params[2] == null ? null : JSON.parse(params[2] as string),
       };
@@ -381,6 +381,7 @@ function inMemoryDb() {
       const id = `r-${++n}`;
       approvals.set(id, {
         decision: null, sessionId: params[0] as string, turnId: params[1] as string, tool: params[2] as string,
+        input: JSON.parse(params[3] as string),
         // V11's scope_key — the 5th param. getApprovalScope reads it back to
         // key a sticky consent and to check the escalate floor.
         scopeKey: (params[4] as string | null) ?? "",
@@ -401,6 +402,10 @@ function inMemoryDb() {
       if (!a || a.decision !== null || a.sessionId !== params[2]) return Promise.resolve({ rows: [] });
       a.decision = params[1] as string;
       return Promise.resolve({ rows: [{ request_id: params[0] }] });
+    }
+    if (sql.includes("SELECT input FROM agents.approvals")) {
+      const a = approvals.get(params[0] as string);
+      return Promise.resolve({ rows: a ? [{ input: a.input }] : [] });
     }
     if (sql.includes("SELECT request_id, tool, input FROM agents.approvals")) {
       // getSinglePendingApproval — the session's sole still-undecided
@@ -1493,7 +1498,7 @@ Deno.test("GET /pending-approval returns the session's own pending gate to its o
     headers: { "x-user-id": "user-1" },
   }));
   assertEquals(res.status, 200);
-  assertEquals(await res.json(), { pending: { requestId, tool: "guarded" } });
+  assertEquals(await res.json(), { pending: { requestId, tool: "guarded", input: {} } });
 
   // Drain with the real owner so no timer leaks into the next test.
   await handler(new Request(`${BASE}/eve/v1/session/${sid}/approval`, {
@@ -1659,12 +1664,15 @@ Deno.test("a message arriving while a turn is running is queued, not started as 
   assertEquals(db.followUps.length, 0); // drained
 });
 
-Deno.test("a follow-up queued during a turn that fails is folded into the next externally-triggered turn", async () => {
+Deno.test("a follow-up queued during a turn that fails runs as the next turn", async () => {
   let releaseGate: () => void = () => {};
   const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let calls = 0;
+  const answers = model("recovered");
   // deno-lint-ignore no-explicit-any
   const gatedModel = new MockLanguageModelV3({
-    doStream: async () => {
+    doStream: async (o) => {
+      if (++calls > 1) return await answers.doStream(o);
       await gate;
       throw new Error("model exploded");
     },
@@ -1678,46 +1686,40 @@ Deno.test("a follow-up queued during a turn that fails is folded into the next e
   const sid = create.headers.get("x-eve-session-id")!;
   await until(() => db.turns.length === 1 && db.turns[0].status === "running");
 
-  await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message: "queued while busy" }),
-  }));
-  await until(() => db.followUps.some((f) => f.session_id === sid));
+  for (const message of ["queued while busy", "and this too"]) {
+    await handler(new Request(`${BASE}/eve/v1/session/${sid}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message }),
+    }));
+    await until(() => db.followUps.some((f) => f.message === message));
+  }
 
   const logged: string[] = [];
   const origError = console.error;
   console.error = (...args: unknown[]) => logged.push(args.map(String).join(" "));
   try {
     releaseGate();
-    await until(() => db.turns.length === 1 && settled(db)); // the first turn fails; no auto-continuation on failure
+    await until(() => db.turns.length === 2 && settled(db));
   } finally {
     console.error = origError;
   }
-  assertEquals(db.turns[0].status, "failed");
-  // Not lost: still queued, waiting for the next real message.
-  assertEquals(db.followUps, [{ session_id: sid, message: "queued while busy", origin_child_session_id: null }]);
-  assert(logged.some((l) => l.includes("model exploded")));
-
-  // Model recovers; a genuinely new message arrives and drains the queue,
-  // folding it into ITS turn's message.
-  const recoveredModel = model("recovered");
-  const agent = await loadAgent(TOY);
-  const recoveredHandler = createHandler({
-    agent, store: createStore(db.query as never), plugin: "toy-agent", agentName: "toy",
-    basePath: "/plugins/trex/toy", model: recoveredModel,
-  });
-  await recoveredHandler(new Request(`${BASE}/eve/v1/session/${sid}`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message: "try again" }),
-  }));
-  await until(() => db.turns.length === 2 && settled(db));
-  assertEquals(db.turns[1].status, "completed");
-  // "queued while busy" arrived BEFORE "try again" (it was queued while the
-  // first turn was still running; "try again" is what finally re-triggered
-  // this turn afterward) — store.ts's takeFollowUps docstring promises "in
-  // the order they arrived", so the queued item must lead, not trail.
-  assertEquals(db.turns[1].message, "queued while busy\n\ntry again");
+  assertEquals(db.turns.map((t) => t.status), ["failed", "completed"]);
+  assertEquals(db.turns[1].message, "queued while busy\n\nand this too");
   assertEquals(db.followUps.length, 0);
+  assert(logged.some((l) => l.includes("model exploded")));
+});
+
+Deno.test("a turn whose session flags cannot be read fails instead of staying running", async () => {
+  const { handler, db } = await makeHandler({
+    model: model("never reached"),
+    wrapStore: (s) => ({ ...s, isUnattended: () => Promise.reject(new Error("read failed")) }),
+  });
+  await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  await until(() => db.turns.length === 1 && settled(db));
+  assertEquals(db.turns[0].status, "failed");
 });
 
 // Lazy reaping, not a scheduler. Serialization means a turn stuck `running`
@@ -4092,6 +4094,145 @@ Deno.test("restrictChildTools: a self-delegation is returned unchanged", async (
   assertEquals(restrictChildTools(parent, parent), parent);
 });
 
+// --- A named subagent without a model of its own ---------------------------
+//
+// devx's coder resolves its model per user through a resolveModel hook; its
+// code-explorer/code-reviewer subagents deliberately declare no :model. The
+// child turn ran under the subagent's own config — no hook, no model — so
+// resolveModelForTurn fell back to the deployment default (Bedrock), and on a
+// stack that only configures the user's provider every delegation failed at
+// its first model call. The toy's `shouter` subagent has no agent config at
+// all, which is exactly that shape.
+const childHookCtx = (sessionId: string, userId: string): HookCtx => ({
+  sessionId,
+  userId,
+  bearerToken: "child-bearer",
+  metadata: { mode: "ask" },
+  env: () => undefined,
+  sql: () => Promise.resolve({ rows: [] }),
+});
+
+Deno.test("inheritChildModel: a subagent without a model resolves through its PARENT's resolveModel hook, with the child turn's context", async () => {
+  const parent = await loadAgent(TOY);
+  const seen: HookCtx[] = [];
+  parent.config.resolveModel = (ctx: HookCtx) => {
+    if (!ctx.userId) throw new Error("devx agent requires an authenticated user");
+    seen.push(ctx);
+    return Promise.resolve({ provider: "azure", modelId: "user-deployment", apiKey: "user-key", baseURL: "https://user.example/openai" });
+  };
+  const raw = parent.subagents.shouter;
+  assertEquals(raw.config.model, undefined, "fixture: the subagent must declare no model");
+  assertEquals(raw.config.resolveModel, undefined, "fixture: the subagent must declare no resolveModel hook");
+
+  // The bug: the subagent's own config has nothing to resolve, so it falls to
+  // the deployment default — absent here, so it fails outright.
+  const ctx = childHookCtx("child-session", "user-42");
+  await assertRejects(() => resolveModelForTurn(raw.config, ctx), Error, "no model configured");
+
+  const child = inheritChildModel(parent, raw);
+  const model = await resolveModelForTurn(child.config, ctx);
+  assertEquals(seen.length, 1, "the parent's hook must run for the child's turn");
+  assertEquals(seen[0], ctx, "the hook must be called with the CHILD turn's own HookCtx");
+  assertEquals(model.provider, "azure.responses", "the child must run on the provider the parent's hook chose");
+  assertEquals(model.modelId, "user-deployment");
+  // Only the model resolution is inherited — the rest stays the subagent's.
+  assertEquals(child.dir, raw.dir);
+  assertEquals(child.instructions, raw.instructions);
+  assertEquals(child.config.maxSteps, raw.config.maxSteps);
+});
+
+Deno.test("inheritChildModel: a subagent without a model inherits the parent's configured model when it has no hook", async () => {
+  const parent = await loadAgent(TOY);
+  const child = inheritChildModel(parent, parent.subagents.shouter);
+  assertEquals(child.config.model, parent.config.model);
+  assertEquals(child.config.resolveModel, undefined);
+});
+
+Deno.test("inheritChildModel: a subagent that declares its own model keeps it", async () => {
+  const parent = await loadAgent(TOY);
+  parent.config.resolveModel = () => Promise.reject(new Error("the parent's hook must not run for this child"));
+  parent.config.reasoningEffort = "high";
+  const raw: LoadedAgent = {
+    ...parent.subagents.shouter,
+    config: { ...parent.subagents.shouter.config, model: "openai/own-model" },
+  };
+  const child = inheritChildModel(parent, raw);
+  assertEquals(child, raw, "an explicit model must leave the subagent untouched");
+  const model = await resolveModelForTurn(child.config, childHookCtx("child-session", "user-42"));
+  assertEquals(model.modelId, "own-model");
+  assertEquals(child.config.reasoningEffort, undefined, "an explicit-model subagent must not pick up the parent's effort");
+
+  // Same for a subagent with its own resolveModel hook.
+  const ownHook = () => Promise.resolve("openai/hooked-model");
+  const hooked: LoadedAgent = {
+    ...parent.subagents.shouter,
+    config: { ...parent.subagents.shouter.config, resolveModel: ownHook },
+  };
+  assertEquals(inheritChildModel(parent, hooked).config.resolveModel, ownHook);
+});
+
+Deno.test("inheritChildModel: reasoningEffort follows the inherited model unless the subagent declares its own", async () => {
+  const parent = await loadAgent(TOY);
+  parent.config.reasoningEffort = "high";
+  const raw = parent.subagents.shouter;
+  assertEquals(inheritChildModel(parent, raw).config.reasoningEffort, "high");
+  const ownEffort: LoadedAgent = { ...raw, config: { ...raw.config, reasoningEffort: "low" } };
+  assertEquals(inheritChildModel(parent, ownEffort).config.reasoningEffort, "low");
+});
+
+Deno.test("inheritChildModel: a self-delegation is returned unchanged", async () => {
+  const parent = await loadAgent(TOY);
+  assertEquals(inheritChildModel(parent, parent), parent);
+});
+
+// The wiring: a REAL delegation to a named subagent must run the child's turn
+// under the inherited model config. deps.model short-circuits model
+// resolution here, so the observable is the parent's reasoningEffort, which
+// only reaches the child's model call through that same inheritance.
+for (const [label, ownModel, expected] of [
+  ["a subagent without a model runs its turn on the parent's model config", undefined, "high"],
+  ["a subagent with its own model runs its turn on its own model config", "openai/own-model", undefined],
+] as const) {
+  Deno.test(`delegation: ${label}`, async () => {
+    const calls: unknown[] = [];
+    const responses = [
+      toolCallChunks("agent", { agent: "shouter", prompt: "shout banana" }), // parent step 1
+      textChunks("BANANA"), // the child's own turn
+      textChunks("parent done"), // parent step 2
+    ];
+    const mock = new MockLanguageModelV3({
+      provider: "openai.responses",
+      doStream: (opts: { providerOptions?: unknown }) => {
+        const chunks = responses[Math.min(calls.length, responses.length - 1)];
+        calls.push(opts.providerOptions);
+        return Promise.resolve({ stream: simulateReadableStream({ chunks }) });
+      },
+    });
+    const { handler, db } = await makeHandler({
+      model: mock,
+      mutate: (agent) => {
+        agent.config.reasoningEffort = "high";
+        if (ownModel) agent.subagents.shouter.config.model = ownModel;
+      },
+    });
+    const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-user-id": "user-42" },
+      body: JSON.stringify({ message: "delegate this" }),
+    }));
+    const parentId = res.headers.get("x-eve-session-id")!;
+    await until(() => settled(db));
+
+    const children = [...db.sessions.entries()].filter(([, s]) => s.parent_session_id === parentId);
+    assertEquals(children.length, 1, "expected exactly one child session");
+    assertEquals(children[0][1].subagent, "shouter");
+    assertEquals(db.turns.find((t) => t.session_id === children[0][0])?.status, "completed");
+    assertEquals(calls.length, 3);
+    // deno-lint-ignore no-explicit-any
+    assertEquals((calls[1] as any)?.openai?.reasoningEffort, expected);
+  });
+}
+
 // --- Final review, Important 5: the spec's headline scenario ---------------
 //
 // "Three children spawned, the parent's turn ENDS, all three complete, and
@@ -6259,4 +6400,232 @@ Deno.test("a qualified reply is queued before its gate is denied, so the turn's 
   const deniedAt = db.calls.findIndex((c) => c.sql.includes("UPDATE agents.approvals"));
   assert(queuedAt >= 0 && deniedAt >= 0);
   assert(queuedAt < deniedAt, "queued first, then denied");
+});
+
+// ---------------------------------------------------------------------------
+// The session routes report the turn a message started (TurnStart). A client
+// attaching the stream from a cursor that lags the server's event index gets
+// the previous turn's message.completed/turn.completed replayed first; the
+// returned turnId is what lets it tell those apart from its own turn's.
+
+async function readStreamEvents(res: Response, opts: { until?: (e: AgentEvent) => boolean; ms: number }): Promise<AgentEvent[]> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  const events: AgentEvent[] = [];
+  let buf = "";
+  const deadline = Date.now() + opts.ms;
+  try {
+    while (Date.now() < deadline) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const next = await Promise.race([
+        reader.read(),
+        new Promise<null>((r) => { timer = setTimeout(() => r(null), Math.max(1, deadline - Date.now())); }),
+      ]);
+      clearTimeout(timer);
+      if (next === null || next.done) break;
+      buf += decoder.decode(next.value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line !== "") events.push(JSON.parse(line) as AgentEvent);
+      }
+      if (opts.until && events.some(opts.until)) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return events;
+}
+
+const turnIdOf = (e: AgentEvent) => (e.data as { turnId?: string } | undefined)?.turnId;
+
+Deno.test("POST /eve/v1/session returns the id of the turn its message started, and that turn's events carry it", async () => {
+  const { handler, db } = await makeHandler();
+  const res = await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  }));
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assert(typeof body.turnId === "string" && body.turnId.length > 0, `no turnId: ${JSON.stringify(body)}`);
+  assertEquals(body.queued, undefined);
+  await until(() => settled(db));
+  assertEquals(db.turns.map((t) => t.id), [body.turnId]);
+
+  const events = await readStreamEvents(
+    await handler(new Request(`${BASE}/eve/v1/session/${body.sessionId}/stream?replayOnly=1&streamVersion=26`)),
+    { ms: 2_000 },
+  );
+  const terminal = events.filter((e) => e.type === "message.completed" || e.type === "turn.completed");
+  assertEquals(terminal.length, 2);
+  for (const e of terminal) assertEquals(turnIdOf(e), body.turnId);
+});
+
+Deno.test("POST /eve/v1/session without a message returns no turn fields", async () => {
+  const { handler } = await makeHandler();
+  const body = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  }))).json();
+  assertEquals(body.turnId, undefined);
+  assertEquals(body.queued, undefined);
+  assertEquals(body.runningTurnId, undefined);
+});
+
+Deno.test("POST /eve/v1/session/:id on an idle session returns the new turn's id, distinct from the previous turn's", async () => {
+  const { handler, db } = await makeHandler({ model: sequencedModel(textChunks("first reply"), textChunks("second reply")) });
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => settled(db));
+
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "second" }),
+  }));
+  // Still the same 202 { accepted, sessionId } — the turn fields are additive.
+  assertEquals(res.status, 202);
+  const body = await res.json();
+  assertEquals(body.accepted, true);
+  assertEquals(body.sessionId, first.sessionId);
+  assert(typeof body.turnId === "string" && body.turnId !== first.turnId, `turnId: ${JSON.stringify(body)}`);
+  await until(() => db.turns.length === 2 && settled(db));
+  assertEquals(db.turns.map((t) => t.id), [first.turnId, body.turnId]);
+
+  // The replay from 0 is exactly what a lagging cursor sees: the previous
+  // turn's terminal events first. Only the returned id picks out the new reply.
+  const events = await readStreamEvents(
+    await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}/stream?replayOnly=1&streamVersion=26`)),
+    { ms: 2_000 },
+  );
+  const replies = events.filter((e) => e.type === "message.completed");
+  assertEquals(replies.map(turnIdOf), [first.turnId, body.turnId]);
+  assertEquals((replies[1].data as { message: string }).message, "second reply");
+});
+
+Deno.test("POST /eve/v1/session/:id while a turn runs reports the message as queued behind that turn", async () => {
+  let releaseGate: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const gatedModel = new MockLanguageModelV3({
+    doStream: async () => {
+      await gate;
+      return { stream: simulateReadableStream({ chunks: textChunks("done") }) };
+    },
+  });
+  const { handler, db } = await makeHandler({ model: gatedModel });
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => db.turns.length === 1 && db.turns[0].status === "running");
+
+  const res = await handler(new Request(`${BASE}/eve/v1/session/${first.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "second" }),
+  }));
+  assertEquals(res.status, 202);
+  const body = await res.json();
+  assertEquals(body.queued, true);
+  assertEquals(body.runningTurnId, first.turnId);
+  assertEquals(body.turnId, undefined);
+
+  releaseGate();
+  await until(() => db.turns.length === 2 && settled(db));
+});
+
+Deno.test("POST /eve/v1/session/:id with only an approvalMode switch returns no turn fields", async () => {
+  const { handler } = await makeHandler();
+  const create = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  }))).json();
+  const body = await (await handler(new Request(`${BASE}/eve/v1/session/${create.sessionId}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ approvalMode: "auto" }),
+  }))).json();
+  assertEquals(body.accepted, true);
+  assertEquals(body.turnId, undefined);
+  assertEquals(body.queued, undefined);
+});
+
+// Cross-worker: the stream is served by a worker that did not run the turn,
+// and the client attached before its turn's row existed. Without ?turnId the
+// fallback awaits whichever turn is latest — the previous one, still inside
+// the grace window — and hands back its boundary. With ?turnId it waits for
+// the named turn and tags the boundary with it.
+Deno.test("GET /stream?turnId= makes the cross-worker fallback wait for that turn, not the previous one", async () => {
+  const { handler, db } = await makeHandler();
+  const first = await (await handler(new Request(`${BASE}/eve/v1/session`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "first" }),
+  }))).json();
+  await until(() => settled(db));
+  const cursor = db.steps.length;
+
+  const nextTurnId = crypto.randomUUID();
+  const streamRes = await handler(new Request(
+    `${BASE}/eve/v1/session/${first.sessionId}/stream?startIndex=${cursor}&streamVersion=26&turnId=${nextTurnId}`,
+  ));
+  // The other worker creates and finishes the turn, touching only the DB.
+  setTimeout(() => {
+    db.turns.push({
+      id: nextTurnId, session_id: first.sessionId, seq: 2, status: "running", error: null,
+      message: "second", startedAt: new Date(), metadata: null,
+    } as typeof db.turns[number]);
+  }, 200);
+  setTimeout(() => {
+    db.steps.push(
+      { turn_id: nextTurnId, seq: 1, kind: "text", name: null, payload: { text: "second reply" }, usage: undefined },
+      { turn_id: nextTurnId, seq: 2, kind: "finish", name: null, payload: { finishReason: "stop" }, usage: undefined },
+    );
+    const t = db.turns.find((t) => t.id === nextTurnId)!;
+    t.status = "completed";
+    t.finishedAt = new Date();
+  }, 700);
+  const events = await readStreamEvents(streamRes, { until: (e) => e.type === "session.waiting", ms: 5_000 });
+
+  assertEquals(events.map((e) => e.type), ["message.completed", "turn.completed", "session.waiting"]);
+  for (const e of events) assertEquals(turnIdOf(e), nextTurnId);
+});
+
+Deno.test("owner-bound agent isolates session reads, replay, continuation and cancellation", async () => {
+  const { handler } = await makeHandler({ mutate(agent) { agent.config.requireSessionOwner = true; } });
+  const call = (path: string, user?: string, method = "POST") =>
+    handler(new Request(BASE + "/eve/v1/session" + path, {
+      method, headers: user ? { "x-user-id": user } : {},
+      body: method === "POST" ? "{}" : undefined,
+    }));
+  assertEquals((await call("")).status, 401);
+  const { sessionId } = await (await call("", "alice")).json();
+  for (const suffix of ["", "/cancel", "/stream?follow=false", "/stream?startIndex=0&follow=false"]) {
+    const method = suffix.startsWith("/stream") ? "GET" : "POST";
+    assertEquals((await call("/" + sessionId + suffix, "bob", method)).status, 404);
+  }
+  const response = await call("/" + sessionId + "/stream?follow=false", "alice", "GET");
+  assertEquals(response.status, 200);
+  await response.text();
+});
+
+Deno.test("session routes refuse a caller-chosen delivery channel on agents with channels", async () => {
+  const post = (path: string, body: unknown) =>
+    new Request(`${BASE}${path}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+  const metadata = { channelId: "123" };
+  const withChannel = await makeHandler({ mutate: (a) => { a.channels = { discord: {} as never }; } });
+  const created = await (await withChannel.handler(post("/eve/v1/session", {}))).json();
+  for (const [path, body] of [
+    ["/eve/v1/session", { message: "hi", metadata }],
+    [`/eve/v1/session/${created.sessionId}`, { message: "hi", metadata }],
+    ["/chat", { messages: [{ role: "user", parts: [] }], metadata }],
+  ] as const) {
+    assertEquals((await withChannel.handler(post(path, body))).status, 400, path);
+  }
+  assertEquals(withChannel.db.turns.length, 0);
+
+  const plain = await makeHandler({ mutate: (a) => { a.channels = {}; } });
+  assertEquals((await plain.handler(post("/eve/v1/session", { message: "hi", metadata }))).status, 200);
+  await until(() => settled(plain.db));
 });

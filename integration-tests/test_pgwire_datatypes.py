@@ -121,6 +121,13 @@ def test_pgwire_integer_widths(node_factory):
             "       1::UTINYINT, 1::USMALLINT, 1::UINTEGER, 1::UBIGINT"
         )
         assert cur.fetchall() == [(1, 1, 1, 1, 1, 1, 1, 1)]
+        # Each unsigned maximum needs a wider PostgreSQL type.
+        cur.execute(
+            "SELECT 255::UTINYINT, 65535::USMALLINT, 4294967295::UINTEGER,"
+            "       18446744073709551615::UBIGINT"
+        )
+        assert [col.type_code for col in cur.description] == [21, 23, 20, 1700]
+        assert cur.fetchone() == (255, 65535, 4294967295, Decimal("18446744073709551615"))
         cur.close()
     finally:
         conn.close()

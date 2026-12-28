@@ -63,6 +63,12 @@ jobs:
             pre-build-dir: plugins/chdb
             artifact: plugins/chdb/build/debug/extension/chdb/chdb.trex
 
+          - plugin: sqlrender
+            libtrexsql: true
+            timeout: 40
+            build-cmd: make configure && make smoke
+            artifact: plugins/sqlrender/build/debug/extension/sqlrender/sqlrender.trex
+
           - plugin: hana
             artifact: plugins/hana/build/debug/extension/hana_scan/hana_scan.trex
 
@@ -155,7 +161,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.tool == 'pgrx' || matrix.libtrexsql
         with:
-          version: v2.0.0-trex.6
+          version: v2.0.0-trex.7
 
       - if: matrix.tool == 'pgrx'
         uses: taiki-e/install-action@v2
@@ -225,6 +231,7 @@ jobs:
   #   service-down   — shell command to tear down services (runs always())
   #   libtrexsql     — true to run the nodes on libtrexsql instead of the duckdb
   #                    wheel (needed for engine APIs the wheel lacks, e.g. ATTACH ... TYPE)
+  #   pytest-args    — extra pytest arguments for every file in tests
   #
   # pg_trex is intentionally NOT in this matrix — it has unique needs
   # (different artifact paths, extra submodules, packages: write) and
@@ -246,11 +253,11 @@ jobs:
           - name: distributed
             display: "distributed (tier1/2/3)"
             exts: pool db
-            tests: test_tier1_single_node.py test_tier2_two_node.py test_tier3_aggregation.py test_regr_db_final_pass_functions.py
+            tests: test_tier1_single_node.py test_tier2_two_node.py test_tier3_aggregation.py test_regr_db_final_pass_functions.py test_regr_db_partition_type_preservation.py
 
           - name: pgwire
             exts: pool db pgwire
-            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py
+            tests: test_pgwire_standalone.py test_pgwire_db.py test_duckdb2_semantics.py test_pgwire_decimal.py test_pgwire_datatypes.py test_pgwire_multiconn.py
 
           - name: atlas
             exts: pool atlas
@@ -269,7 +276,7 @@ jobs:
 
           - name: trexas
             exts: pool db trexas
-            tests: test_trexas_standalone.py test_trexas_swarm.py
+            tests: test_trexas_standalone.py test_trexas_swarm.py test_regr_runtime_server_lifecycle.py
             coverage-flags: integration-runtime
 
           - name: tpm
@@ -278,7 +285,7 @@ jobs:
 
           - name: etl
             exts: pool db etl
-            tests: test_etl_standalone.py test_etl_db.py
+            tests: test_etl_standalone.py test_etl_db.py test_etl_replication.py
 
           - name: migration
             exts: pool migration
@@ -286,11 +293,13 @@ jobs:
 
           - name: fhir
             exts: pool fhir
-            tests: test_fhir_standalone.py
+            tests: test_fhir_standalone.py test_regr_fhir_failed_start_no_phantom.py
 
           - name: hana
-            exts: pool hana
-            tests: test_hana_standalone.py
+            exts: pool hana pgwire
+            tests: test_hana_standalone.py test_hana_pushdown.py
+            # -rP: show what passing tests print (the pushdown suite's counts, wall times and case-twin outcomes).
+            pytest-args: -rP
             libtrexsql: true
             service-up: docker compose -f integration-tests/docker-compose.hana.yml up -d
             service-wait: |
@@ -307,6 +316,11 @@ jobs:
               docker logs trex-hana 2>&1 | tail -20
               exit 1
             service-down: docker compose -f integration-tests/docker-compose.hana.yml down -v
+            # The plugin's own tests against the live HANA (pushdown rewriter, and no password in a rejected login's error).
+            cargo-test-dir: plugins/hana
+            # Bounded, so a hang fails the step with its log instead of cancelling the job.
+            cargo-test: timeout --signal=INT --kill-after=1m 20m cargo test --test hana_integration -- test_pushdown_rewrite test_rejected_login --nocapture
+            cargo-test-env-url: hdbsqls://SYSTEM:Toor1234@localhost:39041/HDB?insecure_omit_server_certificate_check
     steps:
       - uses: actions/checkout@v4
 
@@ -321,7 +335,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.libtrexsql
         with:
-          version: v2.0.0-trex.6
+          version: v2.0.0-trex.7
 
       - name: Pre-test step
         if: matrix.pre-test
@@ -375,6 +389,13 @@ jobs:
         if: matrix.service-wait
         run: ${{ matrix.service-wait }}
 
+      - name: Run plugin tests against the service
+        if: matrix.cargo-test
+        working-directory: ${{ matrix.cargo-test-dir }}
+        env:
+          HANA_TEST_URL: ${{ matrix.cargo-test-env-url }}
+        run: ${{ matrix.cargo-test }}
+
       - name: Setup test environment
         run: make configure
         working-directory: integration-tests
@@ -383,7 +404,7 @@ jobs:
         run: |
           for t in ${{ matrix.tests }}; do
             echo "::group::pytest $t"
-            venv/bin/pytest -v "$t"
+            venv/bin/pytest -v ${{ matrix.pytest-args }} "$t"
             echo "::endgroup::"
           done
         working-directory: integration-tests
@@ -481,6 +502,20 @@ jobs:
         if: failure()
         run: docker logs trex-pg-trex 2>&1 | tail -100
 
+  # Needs no build artifacts: psql runs the role statements and the core schema.
+  test-core-schema-roles:
+    name: "Test core schema (postgres ${{ matrix.postgres }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["14", "16", "17"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: integration-tests/test_core_schema_roles.sh ${{ matrix.postgres }}
+
   # ===========================================================================
   # Layer 3: Status Gate
   # ===========================================================================
@@ -490,16 +525,18 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [build, test, test-pg-trex]
+    needs: [build, test, test-pg-trex, test-core-schema-roles]
     steps:
       - name: Check results
         run: |
           echo "build:        ${{ needs.build.result }}"
           echo "test:         ${{ needs.test.result }}"
           echo "test-pg-trex: ${{ needs.test-pg-trex.result }}"
+          echo "test-core-schema-roles: ${{ needs.test-core-schema-roles.result }}"
           if [[ "${{ needs.build.result }}" == "failure" ||
                 "${{ needs.test.result }}" == "failure" ||
-                "${{ needs.test-pg-trex.result }}" == "failure" ]]; then
+                "${{ needs.test-pg-trex.result }}" == "failure" ||
+                "${{ needs.test-core-schema-roles.result }}" == "failure" ]]; then
             echo "::error::One or more integration test jobs failed"
             exit 1
           fi

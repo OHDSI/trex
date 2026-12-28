@@ -16,7 +16,7 @@ ARG DUCKDB_OPTIONAL_EXTENSIONS=""
 # Stage 1: Build the trex binary
 FROM debian:trixie-slim AS builder
 
-ARG TREXSQL_VERSION=v2.0.0-trex.6
+ARG TREXSQL_VERSION=v2.0.0-trex.7
 ARG CHDB_VERSION=v3.6.0
 ARG TARGETARCH
 
@@ -441,9 +441,10 @@ ENV DUCKDB_OPTIONAL_EXTENSIONS="${DUCKDB_OPTIONAL_EXTENSIONS}"
 # The image already ships its extensions; stop the engine auto-installing trex ones.
 ENV TREX_EXTENSIONS=none
 
-# Ensure config directories exist for OAuth token persistence
-RUN mkdir -p /home/node/.claude /home/node/.config/gh && \
-    chown -R node:node /home/node/.claude /home/node/.config/gh && \
+# Ensure config directories exist for OAuth token persistence, and the storage
+# directory for uploads: a new named volume takes over their ownership.
+RUN mkdir -p /home/node/.claude /home/node/.config/gh /usr/src/data/storage && \
+    chown -R node:node /home/node/.claude /home/node/.config/gh /usr/src/data && \
     chown node:node /usr/src
 
 # Derivation CLI + trex-init entrypoint. The trex-init compose service runs
@@ -554,10 +555,13 @@ RUN curl -fsSL https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${
 # start a UI microfrontend dev server. NOTE: fully RUNNING flows also requires
 # adding python/uv/prefect to the devx_ext validate_command allowlist
 # (plugins/devx-ext/src/validation.rs) — until then flows are context-only.
+# bzip2: `bun install` of the d2e-ui monorepo runs phantomjs-prebuilt's
+# postinstall, which unpacks a .tar.bz2 and fails with "bzip2: Cannot exec"
+# when the binary is missing.
 RUN corepack enable
 RUN npm install -g bun
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-pip pipx && \
+        python3 python3-pip pipx bzip2 && \
     rm -rf /var/lib/apt/lists/*
 RUN pipx install uv && \
     (uv tool install prefect || pip3 install --break-system-packages prefect)
@@ -572,6 +576,7 @@ RUN ldconfig
 # their DISCORD_*/CLAW_* and SLACK_*/D2ESUPPORT_* env is set.
 COPY plugins/claw/ ./plugins-dev/claw/
 COPY plugins/d2esupport/ ./plugins-dev/d2esupport/
+COPY plugins/triage/ ./plugins-dev/triage/
 # Studio (needs the trex-studio sidecar) and pg-meta, its /trex/pg/v1 backend.
 # Only studio's manifest, functions/, build/ and build_static/ are runtime
 # files; its supabase-studio submodule source (~790MB) must not be copied.

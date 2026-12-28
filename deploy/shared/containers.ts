@@ -69,6 +69,8 @@ export function buildTrexEnvVars(opts: {
     PLUGINS_DEV_PATH: "/usr/src/plugins-dev",
     SWARM_CONFIG: buildSwarmConfig(8001, TREX_PORT),
     SWARM_NODE: "cloud",
+    TREX_DERIVE_ON_START: "true",
+    TREX_REALTIME_MULTI_REPLICA: "true",
   };
   if (opts.pluginsInformationUrl) env.PLUGINS_INFORMATION_URL = opts.pluginsInformationUrl;
   if (opts.tpmRegistryUrl) env.TPM_REGISTRY_URL = opts.tpmRegistryUrl;

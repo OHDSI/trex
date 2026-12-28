@@ -9,7 +9,8 @@ pub fn pg_type_to_duckdb(typ: &Type) -> &'static str {
         Type::INT8 => "BIGINT",
         Type::FLOAT4 => "FLOAT",
         Type::FLOAT8 => "DOUBLE",
-        Type::NUMERIC => "DECIMAL",
+        // Unbounded PostgreSQL numerics cannot be represented by one fixed scale.
+        Type::NUMERIC => "VARCHAR",
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => "VARCHAR",
         Type::BYTEA => "BLOB",
         Type::DATE => "DATE",
@@ -58,7 +59,7 @@ pub fn cell_to_sql_literal(cell: &Cell) -> String {
         Cell::Json(v) => format!("'{}'", v.to_string().replace('\'', "''")),
         Cell::Bytes(v) => {
             let hex: String = v.iter().map(|b| format!("{:02x}", b)).collect();
-            format!("'\\x{}'::BLOB", hex)
+            format!("from_hex('{hex}')")
         }
         Cell::Array(v) => format!("'{}'", format!("{:?}", v).replace('\'', "''")),
     }

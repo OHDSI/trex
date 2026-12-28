@@ -85,7 +85,24 @@ export type AgentEvent =
   | { type: "input.requested"; data: { turnId: string; requests: InputRequestItem[]; reminder?: boolean } }
   // usage/finishReason are additive here (eve puts them on step.completed,
   // which we don't implement — see COMPAT.md) rather than turn.completed.
-  | { type: "turn.completed"; data: { turnId: string; usage?: { inputTokens?: number; outputTokens?: number }; finishReason?: string } }
+  // The cache/reasoning fields are set by runner.ts where the provider reports
+  // them (totals over the turn's steps); lastStepInputTokens is the final
+  // request's prefill, which compaction reads as the context size.
+  | {
+    type: "turn.completed";
+    data: {
+      turnId: string;
+      usage?: {
+        inputTokens?: number;
+        outputTokens?: number;
+        lastStepInputTokens?: number;
+        cacheReadInputTokens?: number;
+        cacheWriteInputTokens?: number;
+        reasoningTokens?: number;
+      };
+      finishReason?: string;
+    };
+  }
   // `cancelled` marks a turn the user interrupted (POST .../cancel). Kept on
   // turn.failed rather than a new terminal type so every existing reader of
   // turn ends (channel delivery, claw's code-session cursor) still sees one;
@@ -96,8 +113,10 @@ export type AgentEvent =
   // turn to end. Persisted as a `user-message` step and replayed as this same
   // event, so it counts toward a replay cursor like any other stored step.
   | { type: "message.steered"; data: { turnId: string; text: string } }
-  | { type: "session.waiting"; data: { wait: "next-user-message" } }
-  | { type: "session.failed"; data: { sessionId: string; message: string } }
+  // turnId: set only by the stream route's cross-worker fallback, which knows
+  // which turn it is reporting on (handler.ts's startCrossWorkerFallback).
+  | { type: "session.waiting"; data: { wait: "next-user-message"; turnId?: string } }
+  | { type: "session.failed"; data: { sessionId: string; message: string; turnId?: string } }
   // Trex extension (not part of eve's documented vocabulary — see
   // COMPAT.md): an authored tool's ToolContext.emit(name, data) call,
   // published verbatim as `{name, payload: data}`. Persisted as an

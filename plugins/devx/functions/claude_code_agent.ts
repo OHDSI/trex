@@ -9,10 +9,11 @@ import { buildCoderContext } from "./coder_context.ts";
 import {
   ensureWorkspace,
   ensureAppWorkspace,
+  getAppWorkspacePath,
   readProjectRules,
 } from "./tools/workspace.ts";
 import { ensureGitConfig } from "./git_identity.ts";
-import { ensureChatWorktree } from "./chat_worktree.ts";
+import { describeTaskWorkspace, ensureChatWorktree } from "./chat_worktree.ts";
 import { materializeAttachments, renderAttachmentBlock } from "./attachments.ts";
 import { loadHooks, runStopHooks } from "./skills/hooks.ts";
 import { loadSkillsForPrompt } from "./skills/resolver.ts";
@@ -66,7 +67,7 @@ export async function ensureClaudeCodeServer() {
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 1000));
     try {
-      const resp = await fetch(`http://localhost:${CLAUDE_PORT}/health`);
+      const resp = await fetch(`http://127.0.0.1:${CLAUDE_PORT}/health`);
       if (resp.ok) return;
     } catch {}
   }
@@ -151,6 +152,10 @@ export async function streamClaudeCodeChat({
   // Set only when this stream IS an eve turn (agent/lib/sidecar_engine.ts) —
   // see answerPermissionRequest for what supplying it changes.
   resolvePermission,
+  // Where an eve turn already put the coder (sidecar_engine.ts resolves the
+  // per-task worktree itself and passes it as workspacePathOverride), so the
+  // prompt can name the tree and its base. Derived below for a legacy turn.
+  taskWorkspace,
 }) {
   const mode = chatMode || "agent";
   const effectiveSettings = commandOverride?.model
@@ -179,7 +184,10 @@ export async function streamClaudeCodeChat({
   // work stays isolated and survives the cwd reset between turns.
   if (!workspacePathOverride && useWorktree && appId && chatId) {
     const wt = await ensureChatWorktree(userId, appId, chatId, sqlFn);
-    if (wt) workspacePath = wt;
+    if (wt) {
+      workspacePath = wt;
+      taskWorkspace = await describeTaskWorkspace(getAppWorkspacePath(userId, appId), wt, true);
+    }
   }
 
   let aiRules = effectiveSettings.ai_rules || undefined;
@@ -204,6 +212,7 @@ export async function streamClaudeCodeChat({
     // those (Edit's old_string, Bash timeout in ms, no ApplyPatch/TypeCheck).
     engine: "claude-code",
     skills,
+    taskWorkspace,
   });
   // Remote-channel context is no longer appended here: for a channel turn,
   // buildCoderContext's resolveCoderProfile() already selected
@@ -240,7 +249,7 @@ export async function streamClaudeCodeChat({
   try {
     await ensureClaudeCodeServer();
 
-    const response = await fetch(`http://localhost:${CLAUDE_PORT}/chat`, {
+    const response = await fetch(`http://127.0.0.1:${CLAUDE_PORT}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -364,7 +373,7 @@ export async function streamClaudeCodeChat({
 
                 // Forward answer to Node.js server
                 const userResponse = answer ? (typeof answer === "string" ? answer : JSON.stringify(answer)) : "";
-                await fetch(`http://localhost:${CLAUDE_PORT}/elicitation/${requestId}`, {
+                await fetch(`http://127.0.0.1:${CLAUDE_PORT}/elicitation/${requestId}`, {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({

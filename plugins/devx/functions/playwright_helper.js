@@ -105,7 +105,7 @@ async function main() {
         });
         const base64 = screenshotBuffer.toString("base64");
         // Also capture page text and computed styles for design analysis
-        // (since LLMs receive screenshots as text, not images)
+        // (the image only reaches models that accept image input)
         const text = await getPageText(page);
         const styles = await getComputedStyles(page);
         result = {

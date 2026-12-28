@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { AgentModelSelections, AgentName } from "@/lib/types";
 import * as api from "@/lib/api";
 
-const EMPTY: AgentModelSelections = { devx: null, claw: null, d2esupport: null };
+const EMPTY: AgentModelSelections = { devx: null, claw: null, d2esupport: null, triage: null };
 
 export function useAgentModelSelection() {
   const [selections, setSelections] = useState<AgentModelSelections>(EMPTY);

@@ -1,11 +1,17 @@
-//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, SCHEMAS 'A,B'] [, WRITABLE true])`: a catalog of HANA
-//! schemas, tables and views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`. `SCHEMAS`
-//! limits the catalog to the listed schemas; without it every schema the user can read is in it. Read-only unless
-//! attached with `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`).
+//! `ATTACH 'hdbsql://…' AS h (TYPE hana [, SCHEMA 'S'] [, SCHEMAS 'A,B'] [, WRITABLE true] [, SECRET 'name'])`: a
+//! catalog of HANA schemas, tables and views, each table read through `trex_hana_scan('SELECT * FROM "S"."T"', url)`.
+//! `SCHEMAS` limits the catalog to the listed schemas; without it every schema the user can read is in it. Read-only
+//! unless attached with `WRITABLE true`, which allows INSERT and DELETE (see `hana_write`). With `SECRET`, the URL has
+//! no password (`hdbsql://USER@host:port/DB`) and the connection takes it from that secret (see `hana_secrets`), so
+//! `duckdb_databases()` never shows it.
 //!
 //! A table's columns are declared from HANA's catalog (`SYS.TABLE_COLUMNS`, `SYS.VIEW_COLUMNS`), read once per
 //! schema, so listing tables does not probe each one. A table whose columns cannot be read or whose types cannot be
 //! declared with certainty is left to the scan's own bind.
+//!
+//! With the columns, the row count of each table (`SYS.M_TABLES.RECORD_COUNT`) is read once per schema and handed
+//! to the scan as its row-count estimate (`cardinality =>`), so the optimizer can tell a large table from a small
+//! one, e.g. when it picks the build side of a hash join. `TREX_HANA_CARDINALITY=off` leaves the estimates out.
 
 use duckdb_neo::{
     DuckDBType, Error as NeoError, FromValue, Parameters, Result, ToValue,
@@ -32,9 +38,22 @@ pub struct HanaStorage<const WRITES: bool>;
 
 pub struct HanaCatalog {
     url: String,
-    columns: ColumnCache,
+    tables: SchemaCache,
     writable: bool,
     schemas: Option<Vec<String>>,
+    /// The database alias and attach registry generation this catalog was registered under.
+    registration: Option<(String, u64)>,
+}
+
+/// The engine drops a database's catalog state once it is detached (or replaced), which ends its registration. A
+/// later ATTACH under the same alias has a newer generation and is kept.
+impl Drop for HanaCatalog {
+    fn drop(&mut self) {
+        if let Some((alias, generation)) = &self.registration {
+            crate::hana_attach_registry::unregister(alias, *generation);
+            crate::hana_engine_listing::forget(alias, *generation);
+        }
+    }
 }
 
 /// The declared columns of one table or view, in `POSITION` order, or `None` when the table is left to the scan's
@@ -43,6 +62,33 @@ pub type TableColumns = Option<Vec<(String, LogicalTypeId)>>;
 
 /// The columns of every table and view of one schema, by object name.
 pub type SchemaColumns = HashMap<String, TableColumns>;
+
+/// The row count of every table of one schema, by table name. Views have none.
+pub type RowCounts = HashMap<String, u64>;
+
+/// What the catalog read of one schema: the columns of its tables and views, and the row counts of its tables
+/// (empty when they could not be read, or `TREX_HANA_CARDINALITY` is off).
+#[derive(Debug, Clone, Default)]
+pub struct SchemaCatalog {
+    pub columns: SchemaColumns,
+    pub row_counts: RowCounts,
+}
+
+/// What the catalog declares for one table or view: its columns (see [`TableColumns`]) and its row count, when
+/// known.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableInfo {
+    pub columns: TableColumns,
+    pub row_count: Option<u64>,
+}
+
+impl SchemaCatalog {
+    /// The entry of `table`, or `None` when the schema had no such table or view when it was read.
+    fn table(&self, table: &str) -> Option<TableInfo> {
+        let columns = self.columns.get(table)?.clone();
+        Some(TableInfo { columns, row_count: self.row_counts.get(table).copied() })
+    }
+}
 
 /// The data format version the type mapping is written for. hdbconnect asks for it; an older server answers with a
 /// lower one, under which several types travel under other wire types (BOOLEAN as TINYINT, for instance).
@@ -180,24 +226,98 @@ pub fn load_schema_columns(connection: &HanaConnection, schema: &str) -> std::re
     Ok(group_rows(rows))
 }
 
+/// The row count of every table of `schema`. `M_TABLES` has one row per table (partitions summed), row and column
+/// tables alike, and shows a user the tables it holds a privilege on, so a user who can read a table sees its count.
+/// For a column table the count includes the rows of the delta store; it is an estimate for the optimizer only.
+pub(crate) fn row_counts_query(schema: &str) -> String {
+    format!(
+        "SELECT TABLE_NAME, RECORD_COUNT FROM SYS.M_TABLES WHERE SCHEMA_NAME = {}",
+        quote_literal(schema)
+    )
+}
+
+/// The row counts of [`row_counts_query`]'s rows; a NULL or negative count is left out.
+pub(crate) fn group_row_counts(rows: impl IntoIterator<Item = (String, Option<i64>)>) -> RowCounts {
+    rows.into_iter()
+        .filter_map(|(table, count)| Some((table, u64::try_from(count?).ok()?)))
+        .collect()
+}
+
+/// Reads the row count of every table of `schema` in one query.
+pub fn load_row_counts(connection: &HanaConnection, schema: &str) -> std::result::Result<RowCounts, String> {
+    let result_set =
+        connection.query(row_counts_query(schema)).map_err(|e| format!("HANA row count query failed: {e}"))?;
+    let mut rows = Vec::new();
+    for row in result_set {
+        let row = row.map_err(|e| format!("HANA row count row read failed: {e}"))?;
+        let Ok(Some(table)) = row[0].clone().try_into::<Option<String>>() else { continue };
+        rows.push((table, row[1].clone().try_into::<Option<i64>>().ok().flatten()));
+    }
+    Ok(group_row_counts(rows))
+}
+
+/// Reads the columns of `schema`, and with `row_counts` the row counts of its tables. Row counts that cannot be read
+/// leave the tables without an estimate; they never fail the load.
+pub fn load_schema(
+    connection: &HanaConnection,
+    schema: &str,
+    row_counts: bool,
+) -> std::result::Result<SchemaCatalog, String> {
+    let columns = load_schema_columns(connection, schema)?;
+    let row_counts = if row_counts {
+        load_row_counts(connection, schema).unwrap_or_else(|e| {
+            HanaLogger::warn("CATALOG", &format!("tables of schema {schema} have no row-count estimate: {e}"));
+            RowCounts::new()
+        })
+    } else {
+        RowCounts::new()
+    };
+    Ok(SchemaCatalog { columns, row_counts })
+}
+
+/// `TREX_HANA_CARDINALITY`: whether attached tables carry a row-count estimate. Unset (or blank) and `on` turn it on,
+/// `off` turns it off, in any case; anything else is off, and is reported once.
+pub(crate) fn parse_cardinality_mode(raw: Option<&str>) -> (bool, bool) {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("on") => (true, true),
+        Some("off") => (false, true),
+        Some(_) => (false, false),
+    }
+}
+
+/// [`parse_cardinality_mode`] of `TREX_HANA_CARDINALITY`, read once per process.
+pub(crate) fn cardinality_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let (enabled, recognised) = parse_cardinality_mode(std::env::var("TREX_HANA_CARDINALITY").ok().as_deref());
+        if !recognised {
+            HanaLogger::warn(
+                "CATALOG",
+                "TREX_HANA_CARDINALITY has an unrecognised value (accepted: on | off); row-count estimates are off",
+            );
+        }
+        enabled
+    })
+}
+
 /// How long a schema's column catalog is trusted. A table altered or recreated in HANA after its schema was read
 /// would otherwise be declared with its old columns, and every query of it would fail until DETACH.
 const SCHEMA_COLUMNS_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 enum SchemaState {
-    Loaded(Arc<SchemaColumns>),
+    Loaded(Arc<SchemaCatalog>),
     Unavailable,
 }
 
-/// The column catalog of each schema with the time it was read. The lock is held only to read or replace an entry,
-/// never across a load: two callbacks asking for the same schema at once may both load it, and the later answer wins.
+/// The catalog of each schema with the time it was read. The lock is held only to read or replace an entry, never
+/// across a load: two callbacks asking for the same schema at once may both load it, and the later answer wins.
 #[derive(Default)]
-struct ColumnCache {
+struct SchemaCache {
     schemas: Mutex<HashMap<String, (SchemaState, Instant)>>,
 }
 
-impl ColumnCache {
+impl SchemaCache {
     fn get(&self, schema: &str, now: Instant) -> Option<SchemaState> {
         let schemas = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
         let (state, loaded_at) = schemas.get(schema)?;
@@ -208,15 +328,15 @@ impl ColumnCache {
         self.schemas.lock().unwrap_or_else(|e| e.into_inner()).insert(schema.to_owned(), (state, now));
     }
 
-    fn load<F>(&self, schema: &str, now: Instant, load: &F) -> Option<Arc<SchemaColumns>>
+    fn load<F>(&self, schema: &str, now: Instant, load: &F) -> Option<Arc<SchemaCatalog>>
     where
-        F: Fn(&str) -> std::result::Result<SchemaColumns, String>,
+        F: Fn(&str) -> std::result::Result<SchemaCatalog, String>,
     {
         match load(schema) {
-            Ok(columns) => {
-                let columns = Arc::new(columns);
-                self.store(schema, SchemaState::Loaded(columns.clone()), now);
-                Some(columns)
+            Ok(catalog) => {
+                let catalog = Arc::new(catalog);
+                self.store(schema, SchemaState::Loaded(catalog.clone()), now);
+                Some(catalog)
             }
             Err(e) => {
                 HanaLogger::warn("CATALOG", &format!("columns of schema {schema} are probed per table: {e}"));
@@ -225,28 +345,28 @@ impl ColumnCache {
         }
     }
 
-    /// The declared columns of `schema.table` at `now`. A schema is loaded on first use and again once its entry is
-    /// older than [`SCHEMA_COLUMNS_TTL`]; a table missing from an entry loaded earlier reloads the schema once. A
-    /// schema whose load failed is not retried until its entry expires.
-    fn table_columns<F>(&self, schema: &str, table: &str, now: Instant, load: F) -> TableColumns
+    /// The declared columns and row count of `schema.table` at `now`. A schema is loaded on first use and again once
+    /// its entry is older than [`SCHEMA_COLUMNS_TTL`]; a table missing from an entry loaded earlier reloads the schema
+    /// once. A schema whose load failed is not retried until its entry expires.
+    fn table<F>(&self, schema: &str, table: &str, now: Instant, load: F) -> TableInfo
     where
-        F: Fn(&str) -> std::result::Result<SchemaColumns, String>,
+        F: Fn(&str) -> std::result::Result<SchemaCatalog, String>,
     {
-        let columns = match self.get(schema, now) {
-            Some(SchemaState::Unavailable) => return None,
-            Some(SchemaState::Loaded(columns)) => columns,
+        let catalog = match self.get(schema, now) {
+            Some(SchemaState::Unavailable) => return TableInfo::default(),
+            Some(SchemaState::Loaded(catalog)) => catalog,
             None => {
-                let Some(columns) = self.load(schema, now, &load) else {
+                let Some(catalog) = self.load(schema, now, &load) else {
                     self.store(schema, SchemaState::Unavailable, now);
-                    return None;
+                    return TableInfo::default();
                 };
-                return columns.get(table).cloned().flatten();
+                return catalog.table(table).unwrap_or_default();
             }
         };
-        if let Some(table_columns) = columns.get(table) {
-            return table_columns.clone();
+        if let Some(info) = catalog.table(table) {
+            return info;
         }
-        self.load(schema, now, &load)?.get(table).cloned().flatten()
+        self.load(schema, now, &load).and_then(|catalog| catalog.table(table)).unwrap_or_default()
     }
 }
 
@@ -317,7 +437,7 @@ fn parse_schemas(value: &str) -> Result<Vec<String>> {
 }
 
 /// The query listing the catalog's schemas: the listed ones the user can read, or every non-system one.
-fn list_schemas_query(schemas: Option<&[String]>) -> String {
+pub(crate) fn list_schemas_query(schemas: Option<&[String]>) -> String {
     match schemas {
         None => LIST_SCHEMAS_QUERY.to_owned(),
         Some(names) => format!(
@@ -328,17 +448,70 @@ fn list_schemas_query(schemas: Option<&[String]>) -> String {
     }
 }
 
-/// Runs a one-column query and reports every non-NULL string it returns.
-fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<()> {
+/// The query listing the tables and views of `schema`, in the order the catalog reports them. The engine keeps the
+/// first of names that differ only in case and binds every spelling of the name to it, so this order decides which
+/// of HANA's case twins a DuckDB name reads (see `hana_engine_listing`).
+pub(crate) fn list_tables_query(schema: &str) -> String {
+    let schema = quote_literal(schema);
+    format!(
+        "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
+         UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
+    )
+}
+
+/// Runs a one-column query and reports every non-NULL string it returns; returns them in that order. The engine
+/// takes the names only when the callback succeeds, so they are recorded (`hana_engine_listing`) only then.
+fn list_names(url: &str, query: &str, names: &NameList<'_>) -> Result<Vec<String>> {
     let connection = safe_hana_connect(url.to_owned()).map_err(neo_error)?;
     let rows = connection
         .query(query)
         .map_err(|e| NeoError::invalid_input(format!("HANA catalog query failed: {e}")))?;
+    let mut reported = Vec::new();
     for row in rows {
         let row = row.map_err(|e| NeoError::invalid_input(format!("HANA catalog row read failed: {e}")))?;
         if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
             names.add(&name)?;
+            reported.push(name);
         }
+    }
+    Ok(reported)
+}
+
+/// What the attached catalog's callbacks tell the engine when it looks up `schema.table` for each of `tables`
+/// (schema listing, table listing, bind), recorded for the registration without an engine. For tests against a live
+/// HANA only.
+pub(crate) fn list_and_bind_like_the_engine(
+    alias: &str,
+    generation: u64,
+    url: &str,
+    schema: &str,
+    tables: &[&str],
+) -> std::result::Result<(), String> {
+    use crate::hana_engine_listing as listing;
+    let connection = safe_hana_connect(url.to_owned()).map_err(|e| e.to_string())?;
+    let names = |query: &str| -> std::result::Result<Vec<String>, String> {
+        let rows = connection.query(query).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            if let Ok(Some(name)) = row[0].clone().try_into::<Option<String>>() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    listing::record_schemas(alias, generation, &names(&list_schemas_query(None))?);
+    let Some(listing::Spelling::Bound(schema)) = listing::schema(alias, generation, schema) else {
+        return Err("schema not listed, or ambiguous".to_owned());
+    };
+    listing::record_tables(alias, generation, &schema, &names(&list_tables_query(&schema))?);
+    let columns = load_schema_columns(&connection, &schema)?;
+    for table in tables {
+        let Some(listing::Spelling::Bound(table)) = listing::table(alias, generation, &schema, table) else {
+            return Err("table not listed, or ambiguous".to_owned());
+        };
+        let declared = columns.get(&table).cloned().flatten().unwrap_or_default();
+        listing::record_columns(alias, generation, &schema, &table, declared.into_iter().map(|(name, _)| name).collect());
     }
     Ok(())
 }
@@ -349,10 +522,11 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
     const WRITABLE: bool = WRITES;
 
     fn attach(&self, context: &Context, info: &AttachInfo<'_>) -> Result<HanaCatalog> {
-        let url = info.path()?.to_owned();
-        validate_hana_connection(&url).map_err(neo_error)?;
+        let mut url = info.path()?.to_owned();
+        let mut secret = None;
         let mut writable = false;
         let mut schemas = None;
+        let mut default_schema = None;
         for (name, value) in info.options()? {
             match name.as_str() {
                 "schema" => {
@@ -361,6 +535,7 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         return Err(NeoError::invalid_input("HANA ATTACH option SCHEMA cannot be empty"));
                     }
                     info.set_default_schema(&schema)?;
+                    default_schema = Some(schema);
                 }
                 "schemas" => {
                     schemas = Some(parse_schemas(&String::from_value(&value)?.unwrap_or_default())?);
@@ -377,33 +552,51 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
                         ));
                     }
                 }
+                "secret" => {
+                    secret = Some(String::from_value(&value)?.unwrap_or_default());
+                }
                 other => {
                     return Err(NeoError::invalid_input(format!(
-                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, SCHEMAS, WRITABLE)"
+                        "Unrecognized option for HANA ATTACH \"{other}\" (supported: SCHEMA, SCHEMAS, WRITABLE, SECRET)"
                     )));
                 }
             }
         }
+        if let Some(name) = secret {
+            url = crate::hana_secrets::url_for_attach(&url, &name).map_err(|e| neo_error(e))?;
+        }
+        validate_hana_connection(&url).map_err(neo_error)?;
         // Connect now so bad credentials fail the ATTACH rather than the first query.
         safe_hana_connect(url.clone()).map_err(neo_error)?;
-        crate::hana_passthrough::remember_catalog(info.name()?, &url);
-        Ok(HanaCatalog { url, columns: ColumnCache::default(), writable, schemas })
+        let alias = info.name()?.to_owned();
+        let generation = crate::hana_attach_registry::register(&alias, &url, default_schema.as_deref(), schemas.as_deref());
+        Ok(HanaCatalog {
+            url,
+            tables: SchemaCache::default(),
+            writable,
+            schemas,
+            registration: Some((alias, generation)),
+        })
     }
 
     fn list_schemas(&self, _context: &Context, catalog: &HanaCatalog, names: &NameList<'_>) -> Result<()> {
-        list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)
+        let reported = list_names(&catalog.url, &list_schemas_query(catalog.schemas.as_deref()), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_schemas(alias, *generation, &reported);
+        }
+        Ok(())
     }
 
     fn list_tables(&self, _context: &Context, catalog: &HanaCatalog, schema: &str, names: &NameList<'_>) -> Result<()> {
-        let schema = quote_literal(schema);
-        list_names(
-            &catalog.url,
-            &format!(
-                "SELECT TABLE_NAME FROM SYS.TABLES WHERE SCHEMA_NAME = {schema} \
-                 UNION SELECT VIEW_NAME FROM SYS.VIEWS WHERE SCHEMA_NAME = {schema} ORDER BY 1"
-            ),
-            names,
-        )
+        let reported = list_names(&catalog.url, &list_tables_query(schema), names)?;
+        // Record before returning: the engine merges the report only after this callback returns, and that order is
+        // load-bearing (see hana_engine_listing).
+        if let Some((alias, generation)) = &catalog.registration {
+            crate::hana_engine_listing::record_tables(alias, *generation, schema, &reported);
+        }
+        Ok(())
     }
 
     fn bind_table(
@@ -417,12 +610,21 @@ impl<const WRITES: bool> StorageExtensionCallbacks for HanaStorage<WRITES> {
         bind.set_function_name("trex_hana_scan")?;
         bind.add_parameter(scan_query(schema, table).as_str().value(context)?)?;
         bind.add_parameter(catalog.url.as_str().value(context)?)?;
-        let columns = catalog.columns.table_columns(schema, table, Instant::now(), |schema| {
+        let with_row_counts = cardinality_enabled();
+        let info = catalog.tables.table(schema, table, Instant::now(), |schema| {
             let connection = safe_hana_connect(catalog.url.clone()).map_err(|e| e.to_string())?;
-            load_schema_columns(&connection, schema)
+            load_schema(&connection, schema, with_row_counts)
         });
-        for (name, engine) in columns.unwrap_or_default() {
-            bind.add_column(&name, &context.logical_type_create_from_id(engine, Parameters::None)?)?;
+        if let Some(rows) = info.row_count {
+            bind.add_parameter_with_name("cardinality", rows.to_string().as_str().value(context)?)?;
+        }
+        let columns = info.columns.unwrap_or_default();
+        for (name, engine) in &columns {
+            bind.add_column(name, &context.logical_type_create_from_id(*engine, Parameters::None)?)?;
+        }
+        if let Some((alias, generation)) = &catalog.registration {
+            let names = columns.into_iter().map(|(name, _)| name).collect();
+            crate::hana_engine_listing::record_columns(alias, *generation, schema, table, names);
         }
         Ok(())
     }
@@ -547,9 +749,10 @@ mod tests {
     fn read_only_catalog_rejects_writes() {
         let read_only = HanaCatalog {
             url: String::new(),
-            columns: ColumnCache::default(),
+            tables: SchemaCache::default(),
             writable: false,
             schemas: None,
+            registration: None,
         };
         assert_eq!(
             require_writable(&read_only).unwrap_err().message,
@@ -558,11 +761,34 @@ mod tests {
         );
         let writable = HanaCatalog {
             url: String::new(),
-            columns: ColumnCache::default(),
+            tables: SchemaCache::default(),
             writable: true,
             schemas: None,
+            registration: None,
         };
         assert!(require_writable(&writable).is_ok());
+    }
+
+    #[test]
+    fn dropping_a_catalog_ends_only_its_own_registration() {
+        let catalog = |alias: &str, url: &str| {
+            let generation = crate::hana_attach_registry::register(alias, url, None, None);
+            HanaCatalog {
+                url: url.to_owned(),
+                tables: SchemaCache::default(),
+                writable: false,
+                schemas: None,
+                registration: Some((alias.to_owned(), generation)),
+            }
+        };
+        let old = catalog("drop_test", "hdbsql://u:p@old:30015/HDB");
+        let new = catalog("drop_test", "hdbsql://u:p@new:30015/HDB");
+        // ATTACH OR REPLACE: the replaced database's state goes away after the new one is registered.
+        drop(old);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test").unwrap().url, "hdbsql://u:p@new:30015/HDB");
+        // DETACH.
+        drop(new);
+        assert_eq!(crate::hana_attach_registry::lookup("drop_test"), None);
     }
 
     #[test]
@@ -748,121 +974,174 @@ mod tests {
         assert_eq!(columns["NO_POSITION"], None);
     }
 
-    fn schema_with(tables: &[&str]) -> SchemaColumns {
-        tables.iter().map(|t| (t.to_string(), Some(vec![("ID".to_string(), LogicalTypeId::Integer)]))).collect()
+    fn schema_with(tables: &[&str]) -> SchemaCatalog {
+        let columns =
+            tables.iter().map(|t| (t.to_string(), Some(vec![("ID".to_string(), LogicalTypeId::Integer)]))).collect();
+        SchemaCatalog { columns, row_counts: RowCounts::new() }
     }
 
     #[test]
     fn cache_loads_a_schema_once() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let now = Instant::now();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             Ok(schema_with(&["A", "B"]))
         };
-        assert!(cache.table_columns("S", "A", now, load).is_some());
-        assert!(cache.table_columns("S", "B", now, load).is_some());
+        assert!(cache.table("S", "A", now, load).columns.is_some());
+        assert!(cache.table("S", "B", now, load).columns.is_some());
         assert_eq!(loads.get(), 1);
-        assert!(cache.table_columns("T", "A", now, load).is_some());
+        assert!(cache.table("T", "A", now, load).columns.is_some());
         assert_eq!(loads.get(), 2);
     }
 
     #[test]
     fn cache_miss_reloads_once() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let now = Instant::now();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             Ok(if loads.get() == 1 { schema_with(&["A"]) } else { schema_with(&["A", "NEW"]) })
         };
-        assert!(cache.table_columns("S", "A", now, load).is_some());
-        assert!(cache.table_columns("S", "NEW", now, load).is_some());
+        assert!(cache.table("S", "A", now, load).columns.is_some());
+        assert!(cache.table("S", "NEW", now, load).columns.is_some());
         assert_eq!(loads.get(), 2);
-        assert!(cache.table_columns("S", "NEW", now, load).is_some());
+        assert!(cache.table("S", "NEW", now, load).columns.is_some());
         assert_eq!(loads.get(), 2);
-        assert!(cache.table_columns("S", "GONE", now, load).is_none());
+        assert!(cache.table("S", "GONE", now, load).columns.is_none());
         assert_eq!(loads.get(), 3);
     }
 
     #[test]
     fn cache_does_not_reload_a_table_missing_from_a_fresh_load() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let now = Instant::now();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             Ok(schema_with(&["A"]))
         };
-        assert!(cache.table_columns("S", "MISSING", now, load).is_none());
+        assert!(cache.table("S", "MISSING", now, load).columns.is_none());
         assert_eq!(loads.get(), 1);
     }
 
     #[test]
     fn cache_does_not_retry_a_schema_that_failed() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let now = Instant::now();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             Err("insufficient privilege".to_string())
         };
-        assert!(cache.table_columns("S", "A", now, load).is_none());
-        assert!(cache.table_columns("S", "B", now, load).is_none());
+        assert!(cache.table("S", "A", now, load).columns.is_none());
+        assert!(cache.table("S", "B", now, load).columns.is_none());
         assert_eq!(loads.get(), 1);
     }
 
     #[test]
     fn cache_keeps_a_loaded_schema_when_a_reload_fails() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let now = Instant::now();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             if loads.get() == 1 { Ok(schema_with(&["A"])) } else { Err("connection lost".to_string()) }
         };
-        assert!(cache.table_columns("S", "A", now, load).is_some());
-        assert!(cache.table_columns("S", "NEW", now, load).is_none());
-        assert!(cache.table_columns("S", "A", now, load).is_some());
+        assert!(cache.table("S", "A", now, load).columns.is_some());
+        assert!(cache.table("S", "NEW", now, load).columns.is_none());
+        assert!(cache.table("S", "A", now, load).columns.is_some());
         assert_eq!(loads.get(), 2);
     }
 
     #[test]
     fn cache_reloads_an_expired_schema_once() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             Ok(schema_with(&["A", "B"]))
         };
         let start = Instant::now();
-        assert!(cache.table_columns("S", "A", start, load).is_some());
+        assert!(cache.table("S", "A", start, load).columns.is_some());
         let fresh = start + SCHEMA_COLUMNS_TTL - Duration::from_secs(1);
-        assert!(cache.table_columns("S", "B", fresh, load).is_some());
+        assert!(cache.table("S", "B", fresh, load).columns.is_some());
         assert_eq!(loads.get(), 1);
         let expired = start + SCHEMA_COLUMNS_TTL;
-        assert!(cache.table_columns("S", "A", expired, load).is_some());
-        assert!(cache.table_columns("S", "B", expired, load).is_some());
+        assert!(cache.table("S", "A", expired, load).columns.is_some());
+        assert!(cache.table("S", "B", expired, load).columns.is_some());
         assert_eq!(loads.get(), 2);
-        assert!(cache.table_columns("S", "NEW", expired, load).is_none());
+        assert!(cache.table("S", "NEW", expired, load).columns.is_none());
         assert_eq!(loads.get(), 3);
     }
 
     #[test]
     fn cache_retries_a_failed_schema_once_it_expires() {
-        let cache = ColumnCache::default();
+        let cache = SchemaCache::default();
         let loads = Cell::new(0);
         let load = |_: &str| {
             loads.set(loads.get() + 1);
             if loads.get() == 1 { Err("connection lost".to_string()) } else { Ok(schema_with(&["A"])) }
         };
         let start = Instant::now();
-        assert!(cache.table_columns("S", "A", start, load).is_none());
-        assert!(cache.table_columns("S", "A", start + Duration::from_secs(1), load).is_none());
+        assert!(cache.table("S", "A", start, load).columns.is_none());
+        assert!(cache.table("S", "A", start + Duration::from_secs(1), load).columns.is_none());
         assert_eq!(loads.get(), 1);
-        assert!(cache.table_columns("S", "A", start + SCHEMA_COLUMNS_TTL, load).is_some());
+        assert!(cache.table("S", "A", start + SCHEMA_COLUMNS_TTL, load).columns.is_some());
         assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn cache_keeps_row_counts_with_the_columns() {
+        let cache = SchemaCache::default();
+        let now = Instant::now();
+        let loads = Cell::new(0);
+        let load = |_: &str| {
+            loads.set(loads.get() + 1);
+            let mut catalog = schema_with(&["BIG", "SMALL", "VIEW"]);
+            catalog.row_counts = RowCounts::from([("BIG".to_string(), 11_388_858), ("SMALL".to_string(), 3)]);
+            Ok(catalog)
+        };
+        assert_eq!(cache.table("S", "BIG", now, load).row_count, Some(11_388_858));
+        assert_eq!(cache.table("S", "SMALL", now, load).row_count, Some(3));
+        let view = cache.table("S", "VIEW", now, load);
+        assert!(view.columns.is_some());
+        assert_eq!(view.row_count, None);
+        assert_eq!(loads.get(), 1);
+        assert_eq!(cache.table("S", "GONE", now, load), TableInfo::default());
+    }
+
+    #[test]
+    fn row_counts_skip_null_and_negative_counts() {
+        let counts = group_row_counts(vec![
+            ("CONCEPT".to_string(), Some(11_388_858)),
+            ("EMPTY".to_string(), Some(0)),
+            ("UNKNOWN".to_string(), None),
+            ("BROKEN".to_string(), Some(-1)),
+        ]);
+        assert_eq!(counts, RowCounts::from([("CONCEPT".to_string(), 11_388_858), ("EMPTY".to_string(), 0)]));
+    }
+
+    #[test]
+    fn row_counts_query_reads_one_schema() {
+        assert_eq!(
+            row_counts_query("O'S"),
+            "SELECT TABLE_NAME, RECORD_COUNT FROM SYS.M_TABLES WHERE SCHEMA_NAME = 'O''S'"
+        );
+    }
+
+    #[test]
+    fn cardinality_mode_parsing() {
+        for on in [None, Some(""), Some("  "), Some("on"), Some(" ON ")] {
+            assert_eq!(parse_cardinality_mode(on), (true, true), "{on:?}");
+        }
+        assert_eq!(parse_cardinality_mode(Some("off")), (false, true));
+        assert_eq!(parse_cardinality_mode(Some("Off")), (false, true));
+        for typo in ["true", "1", "yes", "onn"] {
+            assert_eq!(parse_cardinality_mode(Some(typo)), (false, false), "{typo}");
+        }
     }
 
     #[test]

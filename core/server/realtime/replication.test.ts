@@ -6,7 +6,7 @@
 // node-compat standalone `deno test`, and RelationColumn.typeName is NULL under
 // protoVersion 1 — the pipeline's oid→name pg_type fallback map supplies the type.
 import { assertEquals } from "jsr:@std/assert";
-import { ReplicationPipeline } from "./replication.ts";
+import { replicaSlot, ReplicationPipeline } from "./replication.ts";
 import type { Wal2JsonChange } from "./wal-shape.ts";
 
 const DATABASE_URL = Deno.env.get("DATABASE_URL");
@@ -25,6 +25,7 @@ Deno.test({
     const { pool } = await import("../db.ts");
 
     async function dropSlot() {
+      if (replicaSlot) return;
       await pool
         .query(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1`, [SLOT])
         .catch(() => {});
@@ -90,4 +91,74 @@ Deno.test({
       await pool.query(`DROP TABLE IF EXISTS public.${TABLE}`).catch(() => {});
     }
   },
+});
+
+Deno.test({
+  name: "live: independent replicas both receive the same commit",
+  ignore: !DATABASE_URL || !replicaSlot,
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    const { pool } = await import("../db.ts");
+    // A second module instance simulates an independently started server.
+    const peer = await import("./replication.ts?peer");
+    const readers = [new ReplicationPipeline(), new peer.ReplicationPipeline()];
+    const slots = [replicaSlot, peer.replicaSlot];
+    const delivered = [false, false];
+    async function waitFor(check: () => Promise<boolean>) {
+      for (let i = 0; i < 100; i++) {
+        if (await check()) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error("replication deadline exceeded");
+    }
+    try {
+      await pool.query("CREATE TABLE public.rt_replica_test (id int primary key)");
+      await pool.query("ALTER PUBLICATION supabase_realtime ADD TABLE public.rt_replica_test");
+      for (const [index, reader] of readers.entries()) {
+        reader.onTransaction = async (changes: Wal2JsonChange[]) => {
+          if (changes.some((c) => c.table === "rt_replica_test")) delivered[index] = true;
+        };
+        await reader.start();
+      }
+      const active = async () => (await pool.query(
+        "SELECT slot_name FROM pg_replication_slots WHERE temporary AND active AND slot_name = ANY($1)",
+        [slots],
+      )).rows.length;
+      await waitFor(async () => await active() === 2);
+      await pool.query("INSERT INTO public.rt_replica_test VALUES (1)");
+      await waitFor(async () => delivered.every(Boolean));
+      await readers[0].stop();
+      await waitFor(async () => await active() === 1);
+    } finally {
+      await Promise.all(readers.map((reader) => reader.stop()));
+      await pool.query("DROP TABLE IF EXISTS public.rt_replica_test");
+    }
+  },
+});
+
+Deno.test("metadata lookup retries without dropping a change", async () => {
+  class Reader extends ReplicationPipeline {
+    attempts = 0;
+    protected override async loadTypeNames() {
+      if (++this.attempts === 1) throw new Error("temporary metadata failure");
+      return new Map([[23, "int4"]]);
+    }
+    receive(msg: unknown) {
+      return this.onLog(msg);
+    }
+  }
+  const reader = new Reader();
+  const types: string[] = [];
+  reader.onTransaction = async (changes) => {
+    for (const c of changes) types.push(c.columns![0].type);
+  };
+  const relation = {
+    schema: "public", name: "items", keyColumns: ["id"],
+    columns: [{ name: "id", typeName: null, typeOid: 23 }],
+  };
+  for (const id of [1, 2, 3]) await reader.receive({ tag: "insert", relation, new: { id } });
+  await reader.receive({ tag: "commit" });
+  assertEquals(reader.attempts, 2);
+  assertEquals(types, ["text", "int4", "int4"]);
 });

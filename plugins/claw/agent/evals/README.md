@@ -45,6 +45,11 @@ reuse the devx suite's `mint-eval-token.sh`.)
   (`notCalledTool("awaitApproval")` — the overrun a build-task misread would
   produce in-turn, since the stubbed postChoice never parks).
 
+- `modes/no-pr-skips-checks.eval.ts` — ship-coding-task step 10a: a "test
+  task, no PR" ask is recorded (`calledTool("recordDecision")`) and the checks
+  menu is NOT posted (`notCalledTool("postChoice")`) — no PR means no checks.
+  Not yet run against a live stack.
+
 > The four `#159`/`#161`-era evals above were added after the agent changes that
 > introduced those behaviors; they are single-turn and reuse the existing stub
 > layer (no new metadata/stub). They have not yet been run against a live stack

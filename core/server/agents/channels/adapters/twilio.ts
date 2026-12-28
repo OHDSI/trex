@@ -58,6 +58,7 @@ import { emptyTwilioResponse } from "../vendor/twilio/twiml.ts";
 import { renderTwilioInputRequest } from "../vendor/twilio/hitl.ts";
 import { defaultTwilioAuth } from "../vendor/twilio/defaults.ts";
 import { queuedAckTextGsm7 } from "../queued-ack.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Twilio routing threaded as the channel session `state` — set on
 // send() and read by the delivery (`events`) handlers so REST replies go back to
@@ -191,14 +192,13 @@ export function twilioChannel(opts: TwilioChannelOptions = {}): ChannelDef {
     async "input.requested"(data, channelCtx) {
       const state = stateOf(channelCtx);
       if (!state.from) return;
-      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string } }>;
+      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       for (const item of requests) {
-        const toolName = item.action?.toolName ?? "action";
         // trex's input.requested is a tool-approval request; shape an approve/deny
         // request for the vendored renderer (→ a numbered plain-text SMS).
         const text = renderTwilioInputRequest({
           requestId: item.requestId,
-          prompt: `Approve ${toolName}?`,
+          prompt: approvalPrompt(item.action, "plain"),
           display: "confirmation",
           options: [
             { id: "approve", label: "Approve", style: "primary" },

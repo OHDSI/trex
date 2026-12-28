@@ -17,6 +17,8 @@ Ensure work happens in an isolated workspace. Prefer your platform's native work
 
 **Before creating anything, check if you are already in an isolated workspace.**
 
+**Channel tasks are already isolated.** A task relayed from a chat channel runs in its own per-task worktree (under the app's `.worktrees/`), created for it automatically from a freshly fetched default branch and kept across turns. Your instructions name it in `<worktree-hygiene>`. Do not create another worktree there — not with `EnterWorktree`, not with `git worktree add`; go straight to Step 2.
+
 ```bash
 GIT_DIR=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P)
 GIT_COMMON=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P)

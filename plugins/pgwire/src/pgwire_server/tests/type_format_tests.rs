@@ -25,9 +25,9 @@ use std::sync::Arc;
 #[case(DataType::Int32, Type::INT4)]
 #[case(DataType::Int64, Type::INT8)]
 #[case(DataType::UInt8, Type::INT2)]
-#[case(DataType::UInt16, Type::INT2)]
-#[case(DataType::UInt32, Type::INT4)]
-#[case(DataType::UInt64, Type::INT8)]
+#[case(DataType::UInt16, Type::INT4)]
+#[case(DataType::UInt32, Type::INT8)]
+#[case(DataType::UInt64, Type::NUMERIC)]
 #[case(DataType::Float16, Type::FLOAT4)]
 #[case(DataType::Float32, Type::FLOAT4)]
 #[case(DataType::Float64, Type::FLOAT8)]
@@ -451,4 +451,35 @@ fn rebuild_record_batch_mixed_only_converts_needed_column() {
     let casted = rebuild_record_batch_for_pg(rb);
     assert_eq!(casted.schema().field(0).data_type(), &DataType::Int32);
     assert_eq!(casted.schema().field(1).data_type(), &DataType::Utf8);
+}
+
+#[test]
+fn unsigned_integer_rows_use_widened_wire_types() {
+    use duckdb::arrow::array::{UInt16Array, UInt32Array, UInt64Array};
+
+    let batch = RecordBatch::try_from_iter([
+        ("u16", Arc::new(UInt16Array::from(vec![u16::MAX])) as ArrayRef),
+        ("u32", Arc::new(UInt32Array::from(vec![u32::MAX])) as ArrayRef),
+        ("u64", Arc::new(UInt64Array::from(vec![u64::MAX])) as ArrayRef),
+    ]).unwrap();
+    for format in [Format::UnifiedText, Format::UnifiedBinary] {
+        let header = schema_to_field_info(&batch.schema(), &format).unwrap();
+        let rows = encode_batches_safely(Arc::new(header), vec![batch.clone()]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_ok(), "{rows:?}");
+    }
+}
+
+#[test]
+fn incompatible_header_returns_one_encoding_error() {
+    use duckdb::arrow::array::UInt64Array;
+
+    let batch = RecordBatch::try_from_iter([
+        ("u64", Arc::new(UInt64Array::from(vec![1, 2])) as ArrayRef),
+    ]).unwrap();
+    let schema = Schema::new(vec![Field::new("u64", DataType::Int64, false)]);
+    let header = schema_to_field_info(&schema, &Format::UnifiedText).unwrap();
+    let rows = encode_batches_safely(Arc::new(header), vec![batch]);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_err());
 }

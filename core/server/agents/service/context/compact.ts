@@ -73,7 +73,15 @@ export function flattenForSummary(
       const raw: unknown = p.output !== null && typeof p.output === "object" && "value" in p.output
         ? (p.output as { value: unknown }).value
         : p.output;
-      const output = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
+      // A live image result (tool-media.ts, `content` output): its text, and
+      // a marker per image instead of the base64 the summarizer cannot read.
+      const output = p.output?.type === "content" && Array.isArray(raw)
+        ? (raw as Array<{ type?: string; text?: string; mediaType?: string }>)
+          .map((part) => part?.type === "text" ? part.text ?? "" : `[image: ${part?.mediaType ?? "unknown"}]`)
+          .join("\n")
+        : typeof raw === "string"
+        ? raw
+        : JSON.stringify(raw ?? "");
       const capped = opts.maxOutputChars !== undefined ? truncateMiddle(output, opts.maxOutputChars) : output;
       lines.push(`Result of ${p.toolName}: ${capped}`);
     }

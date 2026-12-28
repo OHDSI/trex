@@ -7,7 +7,7 @@ import { broadcastToTopic } from "./broadcast.ts";
 import { checkAuthorization } from "./authz.ts";
 import { applyRealtimeMigrations } from "./migrations.ts";
 import { clearAllSubscriptions } from "./subscriptions.ts";
-import { ReplicationPipeline } from "./replication.ts";
+import { replicaSlot, ReplicationPipeline } from "./replication.ts";
 import { fanOutTransaction } from "./walrus.ts";
 import { sockets } from "./socket.ts";
 import { apiLimiter } from "../middleware/rate-limit.ts";
@@ -57,7 +57,9 @@ export function mountRealtime(app: Express): void {
         }
         if (!write) continue;
       }
-      broadcastToTopic(`realtime:${m.topic}`, "broadcast", { type: "broadcast", event: m.event, payload: m.payload });
+      broadcastToTopic(`realtime:${m.topic}`, "broadcast", { type: "broadcast", event: m.event, payload: m.payload }, {
+        private: m.private === true,
+      });
     }
     res.status(202).json({});
   });
@@ -105,7 +107,7 @@ export async function startRealtimeService(): Promise<void> {
     throw e;
   }
   pipeline = p;
-  console.log("[realtime] service started (slot trex_realtime)");
+  console.log("[realtime] service started", replicaSlot ?? "trex_realtime");
 }
 
 /**
@@ -116,5 +118,6 @@ export async function startRealtimeService(): Promise<void> {
 export async function stopRealtimeService(): Promise<void> {
   for (const s of sockets) s.close(1001, "server shutting down");
   await pipeline?.stop();
+  if (replicaSlot && pipeline) await clearAllSubscriptions();
   pipeline = null;
 }

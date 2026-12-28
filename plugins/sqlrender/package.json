@@ -1,0 +1,17 @@
+{
+  "name": "@trex/sqlrender",
+  "version": "0.5.0",
+  "description": "Native SQLRender translation",
+  "scripts": {
+    "prepack": "make configure && make release && mv build/release/extension/*/*.trex . && ../extension-ci-tools/extension_signing/sign-if-key.sh"
+  },
+  "license": "Apache-2.0",
+  "trex": {
+    "core": {
+      "name": "sqlrender"
+    }
+  },
+  "files": [
+    "sqlrender.trex"
+  ]
+}

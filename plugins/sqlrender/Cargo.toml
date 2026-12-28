@@ -1,0 +1,24 @@
+[package]
+name = "sqlrender"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+duckdb-neo = { git = "https://github.com/p-hoffmann/trexsql-rs", tag = "v2.0.0-trex.7", default-features = false, features = ["build-extension"] }
+sqlrender-core = { git = "https://github.com/p-hoffmann/sqlrender-rs", rev = "7b85c9f7a8738159cd9a86a30769d8fb41a7094d", default-features = false, features = ["sqlrender"] }
+
+[dev-dependencies]
+libc = "0.2"
+
+[patch.crates-io]
+polyglot-sql = { git = "https://github.com/p-hoffmann/polyglot", rev = "837ff1c4e83b4c74352625a5b894b2b2c654a097" }

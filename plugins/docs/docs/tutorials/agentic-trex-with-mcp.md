@@ -34,15 +34,17 @@ others work the same way).
 ## 1. Issue an API key (3 min)
 
 The MCP surface authenticates with Bearer tokens — `trex_<48-hex>` (or
-`sbp_…` legacy keys). Today every MCP-capable key is admin-equivalent —
+`sbp_…` keys issued for the Supabase CLI). Only keys owned by an admin user
+are accepted, so today every MCP-capable key is admin-equivalent —
 there is no per-key scope mechanism. Keep keys to specific automation
 contexts (one per agent, one per CI environment) and rotate them
 aggressively. Per-tool scoping is on the roadmap; track it via the
 project's GitHub issues.
 
-If you have the admin UI wired up, go to **Settings → API Keys → Create**
+If you have the web UI open, go to **Profile → API Keys → Create API Key**
 and pick a descriptive name (e.g. `claude-desktop`). Otherwise, issue one
-straight from a Bearer JWT for the seeded admin:
+straight from a Bearer JWT for the seeded admin (the default compose enables
+the native login with `TREX_IDP_ENABLED=true`):
 
 ```bash
 # Get an access token from the seeded admin
@@ -61,25 +63,38 @@ echo "$TREX_KEY"   # save this — it's only shown once
 
 A note on audit: today, the only audit trail is the docker container's
 stdout logs — pipe them to your central log store before relying on MCP
-for compliance-bearing operations. (See §7 for the structured audit log
-that's planned.)
+for compliance-bearing operations (see §7).
 
-Test the surface from the shell:
+Test the surface from the shell. The endpoint speaks the MCP streamable-HTTP
+transport, so a client first sends `initialize`, takes the session id from
+the `mcp-session-id` response header, and sends it on every later call.
+Both `application/json` and `text/event-stream` must be in `Accept`:
 
 ```bash
-curl -X POST http://localhost:8001/trex/mcp \
+MCP=http://localhost:8001/trex/mcp
+ACCEPT="application/json, text/event-stream"
+
+SESSION=$(curl -s -D - -o /dev/null -X POST $MCP \
   -H "Authorization: Bearer $TREX_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "tools/list",
-    "params": {}
-  }'
+  -H "Content-Type: application/json" -H "Accept: $ACCEPT" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
+  | awk 'tolower($1)=="mcp-session-id:" {print $2}' | tr -d '\r')
+
+curl -s -X POST $MCP \
+  -H "Authorization: Bearer $TREX_KEY" -H "mcp-session-id: $SESSION" \
+  -H "Content-Type: application/json" -H "Accept: $ACCEPT" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+curl -s -X POST $MCP \
+  -H "Authorization: Bearer $TREX_KEY" -H "mcp-session-id: $SESSION" \
+  -H "Content-Type: application/json" -H "Accept: $ACCEPT" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
 
-You'll get back the management tool catalog — 67 tools across 15
-categories. That's the agent's vocabulary.
+The answer comes back as a server-sent event (`data: {...}`) holding the
+management tool catalog — 67 tools across 15 categories. That's the
+agent's vocabulary. A `tools/list` without a session gets a `4xx`, and a
+missing or non-admin key gets `401 Invalid or missing API key`.
 
 ## 2. Wire up Claude Desktop (2 min)
 
@@ -132,11 +147,10 @@ Claude will pick (in roughly this order):
 You'll get a hierarchical answer back. The agent figures out the order from
 the tool descriptions; you don't tell it which to call.
 
-Heads up: the filter arguments on the introspection tools (e.g.
-`databaseName`, `schemaName` on `trexdb-list-tables`) are advisory in the
-current build — the tool returns the full set regardless and the agent
-introspects + filters client-side. Filtering is currently weak; expect
-larger result payloads than the argument names suggest.
+`trexdb-list-tables` takes optional `databaseName` and `schemaName`
+arguments and filters on exact matches, so a scoped question keeps the
+payload small. `trexdb-list-databases` and `trexdb-list-schemas` take no
+arguments and always return everything.
 
 Drill in:
 
@@ -174,22 +188,26 @@ Other useful prompts at this stage:
 ## 5. Plugin operations (5 min)
 
 The MCP surface includes `plugin-list`, `plugin-install`, `plugin-uninstall`,
-`plugin-get-info`, and `plugin-function-invoke`. Try:
+`plugin-update`, `plugin-get-info`, and `plugin-function-invoke`. Try:
 
 > Install the @trex/notebook plugin from the registry, then list what's
 > installed.
 
 The agent walks through:
 
-1. `plugin-get-info` to see what versions exist.
-2. `plugin-install` with the resolved version + the install directory.
-3. `plugin-list` to confirm.
+1. `plugin-list` to see what's on disk, what's loaded, and what the
+   registry offers (with `PLUGINS_INFORMATION_URL` set).
+2. `plugin-install` with a `packageSpec` such as `@trex/notebook` or
+   `@trex/notebook@1.2.0`; it installs into `PLUGINS_PATH` via the `tpm`
+   extension's `trex_plugin_install`.
+3. `plugin-list` (or `plugin-get-info` with the short name `notebook`) to
+   confirm.
 
 It will also flag the `pendingRestart: true` field in the result — Trex
-plugins require a restart to load — and ask whether you want it to call
-`cluster-stop-service` + `cluster-start-service` on `trexas` to roll the
-HTTP server. (Don't do this in production unless you're prepared for a
-brief HTTP outage.)
+plugins load at server startup — and tell you to restart the HTTP node.
+That's a container-level action (`docker compose restart trex-server`),
+outside what the MCP tools can do; the `cluster-*-service` tools run
+engine SQL on the data node, not on the node hosting the HTTP server.
 
 ## 6. Cluster operations (5 min)
 
@@ -201,26 +219,31 @@ the MCP surface covers cluster-level work:
 Claude:
 
 1. `cluster-list-nodes` and `cluster-get-status` for the overview.
-2. `trexdb-execute-sql` with `SELECT trex_db_set('data_node', 'false')` *via
-   the pgwire endpoint of node-2 specifically*. This is where it gets
-   subtle — the MCP server is on one node, but the data-node setting needs
-   to land on the target. The agent will typically ask you to confirm the
-   target (or you give it the target hostname directly).
-3. Polls `trexdb-execute-sql` with `SELECT * FROM trex_db_query_status()
-   WHERE node = 'node-2'` until it shows zero in-flight queries.
+2. Asks you to run `SELECT trex_db_set('data_node', 'false')` *on node-2
+   itself* (e.g. over node-2's pgwire endpoint). This is where it gets
+   subtle — `trex_db_set` changes the gossip state of whichever node
+   executes it, and `trexdb-execute-sql` runs on the node the MCP server's
+   session lands on, not on a node of your choosing.
+3. Has you poll `SELECT * FROM trex_db_query_status()` on node-2 (it lists
+   that node's `query_id`, `status`, `queue_position`, `submitted_at`,
+   `user_id`) until no queries are left, while it re-checks
+   `cluster-list-nodes` to confirm node-2 no longer advertises as a data
+   node.
 4. Reports "node-2 drained — safe to stop".
 
 ## 7. The MCP audit trail
 
-Every MCP tool call lands in the server's request log. For agent-driven
-operations you'll want this in your central log store. The default
-container logs to stdout — set up `docker logs --follow` capture or the
-equivalent for your orchestrator.
+There is no dedicated MCP audit table. The record of agent activity is:
 
-A future Trex release will expose a structured audit log table
-(`trex.mcp_audit`) with one row per tool call: caller key, tool name,
-arguments, result, timestamp. Until then, request logs are the best
-record.
+- The container's stdout (`docker compose logs trex-server`) — capture it
+  with `docker logs --follow` or the equivalent for your orchestrator and
+  ship it to your central log store.
+- `trexdb.api_key."lastUsedAt"`, bumped on every authenticated MCP request
+  (visible under **Profile → API Keys** or via `api-key-list`).
+- The platform event log (`trexdb.event_log`), which the agent itself can
+  read with the `event-log-list` tool — useful for "what changed recently?"
+  questions, though it records platform events, not individual tool
+  calls.
 
 ## 8. Best practices
 
@@ -279,9 +302,11 @@ A working agent → Trex pipeline:
   plugin / cluster operations.
 - Best practices around scoping, confirmation, and audit.
 
-The same surface is what powers the admin UI under the hood. Anything you
-can do in the dashboard, the agent can do via MCP — and frequently faster,
-because it doesn't context-switch between menus.
+The tools cover most of what the admin UI's pages do (users, roles,
+databases, plugins, ETL, transforms, cluster services) — the UI goes through
+GraphQL, the agent through MCP, against the same backing state. Much of what
+you can do in the dashboard, the agent can do via MCP — and frequently
+faster, because it doesn't context-switch between menus.
 
 ## Next steps
 

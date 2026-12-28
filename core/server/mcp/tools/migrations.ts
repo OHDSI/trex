@@ -2,10 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Plugins } from "../../plugin/plugin.ts";
 
-declare const Trex: any;
 declare const Deno: any;
 
 import { escapeSql } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 type MigrationTarget = { name: string; path: string; schema: string; database: string };
 
@@ -34,13 +34,12 @@ export function registerMigrationTools(server: McpServer) {
     },
     async ({ pluginName }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const summaries: any[] = [];
 
         for (const target of collectTargets(pluginName)) {
           try {
             const sql = `SELECT version, name, status, applied_on, checksum FROM trex_migration_status_schema('${escapeSql(target.path)}', '${escapeSql(target.schema)}', '${escapeSql(target.database)}')`;
-            const result = await conn.execute(sql, []);
+            const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
             const rows = result?.rows || result || [];
             const migrations = rows.map((r: any) => ({
               version: parseInt(r.version ?? r[0] ?? "0", 10),
@@ -82,12 +81,11 @@ export function registerMigrationTools(server: McpServer) {
     },
     async ({ pluginName }) => {
       try {
-        const conn = new Trex.TrexDB("memory");
         const allResults: any[] = [];
 
         for (const target of collectTargets(pluginName)) {
           const sql = `SELECT version, name, status FROM trex_migration_run_schema('${escapeSql(target.path)}', '${escapeSql(target.schema)}', '${escapeSql(target.database)}')`;
-          const result = await conn.execute(sql, []);
+          const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
           const rows = result?.rows || result || [];
           for (const r of rows) {
             allResults.push({

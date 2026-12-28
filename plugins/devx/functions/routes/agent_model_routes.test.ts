@@ -96,7 +96,7 @@ function makeFakeDb(configs: Record<string, unknown>[]) {
 Deno.test("GET /agent-model-selection: nothing assigned returns nulls", async () => {
   const { sql } = makeFakeDb([]);
   const res = await handleAgentModelRoutes("/plugins/trex/devx-api/agent-model-selection", "GET", req("http://x/agent-model-selection", "GET"), USER, sql, CORS);
-  assertEquals(await res!.json(), { devx: null, claw: null, d2esupport: null });
+  assertEquals(await res!.json(), { devx: null, claw: null, d2esupport: null, triage: null });
 });
 
 Deno.test("PUT /agent-model-selection/claw: assigns a config, rejects claude-code, rejects unknown agent", async () => {

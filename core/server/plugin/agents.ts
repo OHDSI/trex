@@ -3,7 +3,14 @@
 // (core/server/agents/service). Routing/auth/SSE piping reuse the function
 // plugin proxy (_addFunction).
 import type { Express } from "express";
-import { _addFunction, isTrustedPluginScope, substituteEnvVarsInObject, TRUSTED_PLUGIN_SCOPES } from "./function.ts";
+import {
+  _addFunction,
+  isTrustedPluginScope,
+  pluginEnv,
+  SERVICE_USER_ROLES,
+  substituteEnvVarsInObject,
+  TRUSTED_PLUGIN_SCOPES,
+} from "./function.ts";
 import type { LiveWorkerConfig } from "./function.ts";
 import { PLUGINS_BASE_PATH } from "../config.ts";
 import { type AgentMemoryLink, generateMemoryArtifacts, parseMemoryLinks } from "./agent-memory.ts";
@@ -27,12 +34,16 @@ export interface AgentEntry {
   dir: string;
   env?: Record<string, string>;
   memory?: AgentMemoryLink[];
+  /** Application role a caller needs for the authenticated routes (admins always pass). */
+  requiredRole?: string;
+  /** User the agent calls other role-gated plugins as; granted requiredRole at boot. */
+  serviceUser?: string;
 }
 
 export function normalizeAgentsValue(value: unknown): AgentEntry[] {
   const arr = Array.isArray(value) ? value : [value];
   return arr.map((e) => {
-    const entry = e as { name?: string; dir?: string; env?: unknown; memory?: unknown };
+    const entry = e as { name?: string; dir?: string; env?: unknown; memory?: unknown; requiredRole?: unknown; serviceUser?: unknown };
     if (!entry?.name || !/^[a-z0-9][a-z0-9_-]*$/i.test(entry.name)) {
       throw new Error(`agents: each entry needs a name ([a-zA-Z0-9_-]), got ${JSON.stringify(e)}`);
     }
@@ -43,6 +54,13 @@ export function normalizeAgentsValue(value: unknown): AgentEntry[] {
     if (entry.memory !== undefined) {
       result.memory = parseMemoryLinks(entry.memory);
     }
+    if (entry.requiredRole !== undefined) {
+      if (typeof entry.requiredRole !== "string" || !entry.requiredRole.trim()) {
+        throw new Error(`agents: ${entry.name} requiredRole must be a role name`);
+      }
+      result.requiredRole = entry.requiredRole.trim();
+    }
+    if (typeof entry.serviceUser === "string") result.serviceUser = entry.serviceUser;
     return result;
   });
 }
@@ -80,6 +98,24 @@ const PASSTHROUGH_ENV = [
   // (scripts/derive-secrets.ts), and nothing in the worker reproduces that
   // derivation. Pass it through instead.
   "DEVX_ENCRYPTION_KEY",
+  // Whether tool images (screenshots, Read on an image) go to the model:
+  // on/off/auto, a model-id regex opting more models in, and how many of the
+  // turn's newest images one request carries (agents/service/tool-media.ts).
+  // A per-agent `env` entry can set them too.
+  "AGENTS_IMAGE_INPUT", "AGENTS_IMAGE_INPUT_MODELS", "AGENTS_IMAGE_MAX_PER_REQUEST",
+  // Auto-review and the approval gate run inside the agent worker, not the
+  // host: the reviewer model (service/toolset.ts, devx sidecar_engine.ts) and
+  // the deployment escalate list (service/handler.ts, devx sidecar_engine.ts).
+  "TREX_AUTO_REVIEW_MODEL", "AGENTS_ESCALATE_TOOLS",
+  // The devx workspace root. The core server and the devx API (function
+  // workers inherit the host env) read it, and so do the devx and claw agents
+  // (devx functions/tools/workspace.ts, claw lib/workspace.ts) — without it
+  // here the coder worked in /tmp/devx-workspaces while the API used the
+  // configured dir.
+  "DEVX_WORKSPACE_DIR",
+  // Operator allowlist for chat-attachment hosts (devx functions/attachment_url.ts),
+  // enforced by the devx agent's materializeAttachments as well as the API.
+  "DEVX_ATTACHMENT_HOST_ALLOWLIST",
 ];
 
 // Resolve the on-disk agents runtime dir (core/server/agents). import.meta.url
@@ -117,6 +153,7 @@ export async function buildAgentWorkerConfig(
   entry: AgentEntry,
   pluginFullName: string,
   skillPacks: SkillPackEntry[] = packsForAgent(entry.name),
+  runtimeRegistered = false,
 ): Promise<{ source: string; servicePath: string; importMapPath: string; env: Record<string, string> }> {
   const agentDir = `${pluginDir}/${entry.dir}`;
   // Fail registration early with a clear message rather than at first request.
@@ -287,13 +324,14 @@ export async function buildAgentWorkerConfig(
   const env: Record<string, string> = {};
 
   // Passthrough env vars from the host (if set)
+  const hostValue = pluginEnv(runtimeRegistered);
   for (const k of PASSTHROUGH_ENV) {
-    const v = Deno.env.get(k);
+    const v = hostValue(k);
     if (v) env[k] = v;
   }
 
   // Entry-specific env (substituted), can override passthrough
-  const entryEnv = substituteEnvVarsInObject(entry.env ?? {});
+  const entryEnv = substituteEnvVarsInObject(entry.env ?? {}, hostValue);
   Object.assign(env, entryEnv);
 
   // Reserved keys must not be overridden. TREX_AGENT_DIR points at the
@@ -415,6 +453,7 @@ export interface AgentMountRecord {
   // or the loopback shim stops passing the adapter's signature gate).
   envOverrides: Record<string, string>;
   live: LiveWorkerConfig;
+  runtimeRegistered: boolean;
 }
 
 // One record per mounted agent, keyed `${pluginFullName}/${entry.name}`.
@@ -435,7 +474,13 @@ export async function rebuildAgentMount(
   rec: AgentMountRecord,
   opts: { cleanupDelayMs?: number } = {},
 ): Promise<void> {
-  const cfg = await buildAgentWorkerConfig(rec.pluginDir, rec.entry, rec.pluginFullName);
+  const cfg = await buildAgentWorkerConfig(
+    rec.pluginDir,
+    rec.entry,
+    rec.pluginFullName,
+    undefined,
+    rec.runtimeRegistered,
+  );
   const old = rec.live.servicePath;
   rec.live.servicePath = cfg.servicePath;
   rec.live.importMapPath = cfg.importMapPath;
@@ -460,6 +505,7 @@ export async function addAgentsPlugin(
   dir: string,
   name: string,
   declaredMemoryNames: ReadonlySet<string> = new Set(),
+  runtimeRegistered = false,
 ): Promise<void> {
   if (!isTrustedScopeAgentsPlugin(name)) {
     // Log and skip, don't throw: one misconfigured/malicious plugin must
@@ -487,7 +533,7 @@ export async function addAgentsPlugin(
     // collision, see skill-packs.ts's assertVacant) must not abort the whole
     // plugin — the remaining entries still deserve a chance to register.
     try {
-      const cfg = await buildAgentWorkerConfig(dir, entry, name);
+      const cfg = await buildAgentWorkerConfig(dir, entry, name, undefined, runtimeRegistered);
       console.log(`add agent ${entry.name} @ ${cfg.env.TREX_AGENT_DIR}`);
       // _addFunction computes servicePath as `${dir}${fncfg.function}` and the
       // mounted URL from `source` + plugin scope; TREX_AGENT_BASE tells the
@@ -563,7 +609,7 @@ export async function addAgentsPlugin(
       // afterward, and there is no re-registration path today anyway —
       // _addFunction's registerFromPath early-returns on a duplicate route.
       AGENT_MOUNTS.set(`${name}/${entry.name}`, {
-        entry, pluginDir: dir, pluginFullName: name, basePath, envOverrides, live,
+        entry, pluginDir: dir, pluginFullName: name, basePath, envOverrides, live, runtimeRegistered,
       });
       _addFunction(
         app,
@@ -592,6 +638,7 @@ export async function addAgentsPlugin(
           // chat/health/info keep authContext+pluginAuthz. See the pattern's doc.
           authExemptPattern: channelAuthExemptPattern(basePath),
           liveConfig: live,
+          requiredRole: entry.requiredRole,
         },
         dir,
         name,
@@ -600,10 +647,13 @@ export async function addAgentsPlugin(
         // checked above) — their package name never falls in the
         // "@data2evidence/" scope d2e-worker-env.ts grants the service-role key
         // to, so whether this counts as "runtime-registered" never changes the
-        // outcome. Not runtime-registered either way: agents mount from the
-        // boot-time plugin scan.
-        false,
+        // outcome.
+        runtimeRegistered,
       );
+      if (entry.requiredRole && entry.serviceUser && !runtimeRegistered) {
+        const userId = String(substituteEnvVarsInObject(entry.serviceUser)).trim();
+        if (userId) SERVICE_USER_ROLES.push({ userId, role: entry.requiredRole });
+      }
 
       if (gateway && signer) {
         // Loopback base: the in-process plain-HTTP listener (same convention as

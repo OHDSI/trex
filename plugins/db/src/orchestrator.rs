@@ -1,7 +1,9 @@
 use crate::config::ExtensionConfig;
 use crate::gossip::GossipRegistry;
 use crate::logging::SwarmLogger;
-use crate::service_functions::get_start_service_sql;
+use crate::service_functions::{
+    get_start_service_sql, published_config, remember_local_config,
+};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -173,6 +175,7 @@ pub fn orchestrate_extensions(
         // Record the successful start so a later orchestration pass in this same
         // process treats it as a no-op (see STARTED_SERVICES).
         mark_service_started(service_key);
+        remember_local_config(&ext.name, &cfg_val);
 
         let registry = GossipRegistry::instance();
         if registry.is_running() {
@@ -190,7 +193,7 @@ pub fn orchestrate_extensions(
                 "host": advertised_host,
                 "port": port,
                 "status": "running",
-                "config": cfg_val
+                "config": published_config(&cfg_val)
             })
             .to_string();
 
@@ -326,7 +329,7 @@ mod tests {
         let sql = get_start_service_sql("flight", r#"{"host":"0.0.0.0","port":8815}"#)
             .unwrap()
             .unwrap();
-        assert_eq!(sql, "SELECT start_flight_server('0.0.0.0', 8815)");
+        assert_eq!(sql, "SELECT trex_db_flight_start('0.0.0.0', 8815)");
     }
 
     #[test]
@@ -349,7 +352,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "SELECT start_flight_server_tls('0.0.0.0', 8815, '/x/cert.pem', '/x/key.pem', '/x/ca.pem')"
+            "SELECT trex_db_flight_start_tls('0.0.0.0', 8815, '/x/cert.pem', '/x/key.pem', '/x/ca.pem')"
         );
     }
 
@@ -392,7 +395,7 @@ mod tests {
     #[test]
     fn start_sql_chdb_no_path() {
         let sql = get_start_service_sql("chdb", "{}").unwrap().unwrap();
-        assert_eq!(sql, "SELECT chdb_start_database()");
+        assert_eq!(sql, "SELECT trex_chdb_start()");
     }
 
     #[test]
@@ -401,7 +404,7 @@ mod tests {
             get_start_service_sql("chdb", r#"{"data_path":"/tmp/chdb"}"#)
                 .unwrap()
                 .unwrap();
-        assert_eq!(sql, "SELECT chdb_start_database('/tmp/chdb')");
+        assert_eq!(sql, "SELECT trex_chdb_start('/tmp/chdb')");
     }
 
     #[test]
@@ -575,34 +578,19 @@ mod tests {
     // ---------- bucket-8: additional coverage ----------
 
     #[test]
-    fn start_sql_distributed_scheduler_defaults() {
-        let sql = get_start_service_sql("distributed-scheduler", "{}")
-            .unwrap()
-            .unwrap();
-        assert!(sql.contains("swarm_start_distributed_scheduler"));
-        assert!(sql.contains("'0.0.0.0'"));
-        assert!(sql.contains("50050"));
-    }
-
-    #[test]
-    fn start_sql_distributed_scheduler_custom() {
-        let sql = get_start_service_sql(
-            "distributed-scheduler",
-            r#"{"host":"10.0.0.5","port":9050}"#,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(sql.contains("'10.0.0.5'"));
-        assert!(sql.contains("9050"));
-    }
-
-    #[test]
-    fn start_sql_distributed_executor_defaults() {
-        let sql = get_start_service_sql("distributed-executor", "{}")
-            .unwrap()
-            .unwrap();
-        assert!(sql.contains("'0.0.0.0'"));
-        assert!(sql.contains("50051"));
+    fn start_sql_distributed_roles_have_no_sql_start_function() {
+        // No extension registers a SQL function that starts the distributed
+        // scheduler/executor; they are driven by node roles (see
+        // start_distributed_for_roles). The orchestrator must report a clear
+        // config error instead of running SQL that can't bind.
+        for (ext, cfg) in [
+            ("distributed-scheduler", "{}"),
+            ("distributed-scheduler", r#"{"host":"10.0.0.5","port":9050}"#),
+            ("distributed-executor", "{}"),
+        ] {
+            let err = get_start_service_sql(ext, cfg).unwrap_err();
+            assert!(err.contains("role"), "{ext}: {err}");
+        }
     }
 
     #[test]
@@ -623,7 +611,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(sql.contains("etl_start"));
+        assert!(sql.contains("trex_etl_start("));
         assert!(sql.contains("p1"));
         assert!(sql.contains("postgres://x"));
     }
@@ -660,7 +648,7 @@ mod tests {
         let sql = get_start_service_sql("chdb", r#"{"data_path":""}"#)
             .unwrap()
             .unwrap();
-        assert_eq!(sql, "SELECT chdb_start_database()");
+        assert_eq!(sql, "SELECT trex_chdb_start()");
     }
 
     #[test]

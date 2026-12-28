@@ -1,9 +1,35 @@
 import type { Request, Response, NextFunction } from "express";
 import { ROLE_SCOPES, REQUIRED_URL_SCOPES, SERVICE_CLIENT_ROLES } from "../plugin/function.ts";
+import { actorFromVerifiedClaims, bindActor } from "../d2e-compat/lib/actor.ts";
 import { extractToken, verifyIdpToken } from "../d2e-compat/auth.ts";
 import { type D2eIdp, d2eIdp, isSystemAdminClaims } from "../d2e-compat/idp.ts";
 import { fetchUserGroups } from "../d2e-compat/lib/usermgmt.ts";
 import { extractDatasetIds } from "./dataset-id.ts";
+
+// Compare scope rules using the same resolved grants. Never fetch extra
+// groups, consume a body, or change the authoritative dataset decision.
+export function compareScopes(path: string, method: string, granted: Set<string>) {
+  const entries = REQUIRED_URL_SCOPES.filter((e) => new RegExp(e.path).test(path));
+  const scopes = entries.flatMap((e) => e.scopes);
+  const rule = entries.find((e) => !e.httpMethods || e.httpMethods.includes(method));
+  return {
+    native: !scopes.length || scopes.some((s) => granted.has(s)),
+    d2e: !!rule && rule.scopes.every((s) => granted.has(s)),
+    policy: rule ? REQUIRED_URL_SCOPES.indexOf(rule) : -1,
+  };
+}
+
+function shadow(source: "native" | "d2e", path: string, method: string, granted: Set<string>) {
+  if (Deno.env.get("TREX_SCOPE_SHADOW") !== "true") return;
+  try {
+    const result = compareScopes(path, method, granted);
+    if (result.native !== result.d2e) {
+      console.info(JSON.stringify({ event: "scope_difference", source, method, ...result }));
+    }
+  } catch {
+    console.warn("Scope comparison unavailable");
+  }
+}
 
 export function pluginAuthz(
   req: Request,
@@ -23,16 +49,13 @@ export function pluginAuthz(
     return;
   }
 
-  const requestPath = req.originalUrl || req.path;
+  // Scope patterns describe paths; the query string must not take part.
+  const requestPath = (req.originalUrl || req.path).split("?")[0];
   const requiredScopes: string[] = [];
   for (const entry of REQUIRED_URL_SCOPES) {
     if (new RegExp(entry.path).test(requestPath)) {
       requiredScopes.push(...entry.scopes);
     }
-  }
-
-  if (requiredScopes.length === 0) {
-    return next();
   }
 
   const applicationRoles: string[] = (req as any).applicationRoles || [];
@@ -46,6 +69,8 @@ export function pluginAuthz(
     }
   }
 
+  shadow("native", requestPath, req.method, userScopes);
+  if (!requiredScopes.length) return next();
   const hasScope = requiredScopes.some((scope) => userScopes.has(scope));
   if (!hasScope) {
     res.status(403).json({ error: "Forbidden: insufficient scopes" });
@@ -173,11 +198,12 @@ export const d2eAuthn = async (
   }
 
   const payload = await verifyIdpToken(token);
-  if (!payload) {
+  const actor = payload && actorFromVerifiedClaims(payload);
+  if (!payload || !actor) {
     res.status(401).send("Authentication Token not valid");
     return;
   }
-  (req as any).logtoSubject = (payload["sub"] as string | undefined) ?? null;
+  bindActor(req, actor);
 
   const roles = tokenRoles(payload);
   // Also the fallback for the role resolution further down: when the token
@@ -221,6 +247,8 @@ export const d2eAuthn = async (
       (!entry.httpMethods || entry.httpMethods.includes(method)),
   );
   if (!match) {
+    // No matching method means D2E denies before resolving groups. We
+    // cannot compare grants that were never loaded, so skip this case.
     res.status(403).json({ error: "Forbidden: no authorization policy for route" });
     return;
   }
@@ -254,6 +282,7 @@ export const d2eAuthn = async (
   // not any — e.g. an entry of [strategus.results.admin.upload, portal.dataset.read]
   // demands both. `.some` here would grant access to callers holding only the weaker
   // secondary scope.
+  shadow("d2e", path, method, userScopes);
   if (!match.scopes.every((scope) => userScopes.has(scope))) {
     res.status(403).json({ error: "Forbidden: insufficient scopes" });
     return;

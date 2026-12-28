@@ -8,8 +8,10 @@
 import { core } from "ext:core/mod.js";
 import { TrexConnection } from "ext:trex/dbconnection.js";
 import { resolveDialect, resolveFirstPublication } from "ext:trex/db_resolve.js";
-import { buildPostgresAttachSql, redactSecrets } from "ext:trex/redact.js";
+import { buildPostgresAttachSql, buildPostgresSecretSql, postgresSecretName, redactSecrets } from "ext:trex/redact.js";
 import { buildHanaEvictSessionSql, buildHanaExecuteSql, buildHanaScanSql } from "ext:trex/hana_sql.js";
+import { createSqlRender } from "ext:trex/sqlrender.js";
+import { bindLists } from "ext:trex/query_params.js";
 
 const ops = core.ops;
 
@@ -71,6 +73,7 @@ function map_params(params) {
 	};
 
 export async function executeQueryStream(database, sql, params = []) {
+    ({ sql, params } = bindLists(sql, params));
     const nparams = map_params(params);
     
     const streamId = op_execute_query_stream(database, sql, nparams);
@@ -105,7 +108,11 @@ export async function executeQueryStream(database, sql, params = []) {
     });
 }
 
+const sqlrender = createSqlRender((request) => ops.op_sqlrender(request));
+
 export class DatabaseManager {
+	get sqlrender() { return sqlrender; }
+
 	static #dbm;
 
 	#contructor() {}
@@ -134,6 +141,7 @@ export class DatabaseManager {
 	}
 
 	query(sql, params) {
+		({ sql, params } = bindLists(sql, params));
 		const nparams= map_params(params);
 		return JSON.parse(op_execute_query("memory", sql, nparams));
 	}
@@ -144,7 +152,12 @@ export class DatabaseManager {
         
 		op_execute_query("memory","INSTALL postgres",[]);
 		op_execute_query("memory","LOAD postgres",[]);
-		op_execute_query("memory", buildPostgresAttachSql(name, credentials), []);
+		op_execute_query("memory", buildPostgresSecretSql(name, credentials.password), []);
+		try {
+			op_execute_query("memory", buildPostgresAttachSql(name, credentials), []);
+		} finally {
+			op_execute_query("memory", `DROP SECRET IF EXISTS ${postgresSecretName(name)}`, []);
+		}
     }
 
 	#add_bigquery(
@@ -234,6 +247,8 @@ export class DatabaseManager {
 }
 
 export class UserDatabaseManager {
+	get sqlrender() { return sqlrender; }
+
 	#dbm;
 	#userWorker
 	constructor(userWorker) {
@@ -318,6 +333,7 @@ export class TrexDB {
 
 		return new Promise((resolve, reject) => {
 			try {
+				({ sql, params } = bindLists(sql, params));
 				const nparams = map_params(params);
 				if (sqlLoggingEnabled()) console.log(`DB: ${this.__database} SQL: ${redactSecrets(sql)}`);
 				resolve(JSON.parse(op_execute_query_session(this.__session_id, this.__database, sql, nparams)));

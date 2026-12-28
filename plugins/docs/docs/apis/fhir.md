@@ -22,19 +22,28 @@ Aithon UI talks to.
 ## Endpoint
 
 ```
-${BASE_PATH}/fhir/*
+${PLUGINS_BASE_PATH}/trex/fhir/*
 ```
 
-With the default configuration that resolves to `/trex/fhir/*` (and
-`/plugins/trex/fhir/*`, which the Aithon UI uses by default). FHIR
+The plugin declares the function source `/fhir`; as a `@trex/*` plugin it is
+mounted under `PLUGINS_BASE_PATH` plus its scope, so with the default
+configuration (`PLUGINS_BASE_PATH=/plugins`) it resolves to
+`/plugins/trex/fhir/*`, which is also what the Aithon UI uses. FHIR
 responses carry `application/fhir+json`, and relative `Location` headers and
 Bundle `fullUrl`s are rewritten to absolute URLs.
 
 ## Authentication
 
-The gateway does **not** enforce authentication itself. Put it behind the
-platform auth layer or a private network if you expose it. `$export` status
+Requests go through the core server's plugin auth (the same session/API-key
+check as other `@trex/*` function plugins). Send a session token or an API key
+in the `apikey` header; unauthenticated requests get `401`. The FHIR handlers
+themselves do no further per-resource authorization, and `$export` status
 responses report `requiresAccessToken: false`.
+
+```bash
+curl -H "apikey: $SERVICE_ROLE_KEY" \
+  http://localhost:8001/plugins/trex/fhir/datasets
+```
 
 ## Endpoints
 
@@ -126,7 +135,7 @@ name comes from `FHIR_DB_NAME` (default `memory`).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FHIR_DB_NAME` | `memory` | DuckDB catalog the FHIR schemas live in. |
-| `FHIR_BASE_PATH` | `/trex/fhir` | External mount prefix. |
+| `FHIR_BASE_PATH` | `/trex/fhir` | Mount prefix to strip from incoming paths. If the request path does not start with it, the prefix is derived from the path (everything up to the first `/fhir` segment). |
 | `FHIR__ALLOW_EXPUNGE` | `false` | Enables `$expunge` (mapped to the worker's `FHIR_ALLOW_EXPUNGE`). |
 
 ## Next steps

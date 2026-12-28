@@ -5,7 +5,13 @@
 // runs, so a signer/verify drift would fail here, not in production.
 
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
-import { createGatewaySigner, DiscordGatewayClient, gatewayModeEnabled, type GatewaySocket } from "./discord.ts";
+import {
+  componentOpensModal,
+  createGatewaySigner,
+  DiscordGatewayClient,
+  gatewayModeEnabled,
+  type GatewaySocket,
+} from "./discord.ts";
 import { verifyDiscordSignature } from "../channels/vendor/discord/verify.ts";
 
 // ---- fakes -----------------------------------------------------------------
@@ -254,6 +260,100 @@ Deno.test("gateway: component interaction pre-ACKs with DEFERRED_UPDATE_MESSAGE 
   await until(() => calls.length === 2);
   assertEquals(JSON.parse(calls[0].body), { type: 6 });
   client.stop();
+});
+
+// The selection outcome ("✅ Approved — by @user", controls removed) is a type-7
+// UPDATE_MESSAGE; after the type-6 pre-ACK it can no longer be the callback, so
+// it is delivered as an edit of @original — which, after DEFERRED_UPDATE_MESSAGE,
+// IS the component's message. It used to be dropped, leaving the buttons live.
+Deno.test("gateway: component UPDATE_MESSAGE (type 7) after pre-ACK is PATCHed onto @original", async () => {
+  const signer = await createGatewaySigner();
+  const outcome = { content: "Approve **the plan**?\n\n✅ Approved — by <@user-1>", components: [] };
+  const { client, sockets, calls } = interactionClient(signer, (req) => {
+    if (req.url.endsWith("/eve/v1/discord")) return Response.json({ type: 7, data: outcome });
+    return new Response(null, { status: 200 });
+  });
+  client.start();
+  await until(() => sockets.length === 1);
+  sockets[0].emit({ op: 10, d: { heartbeat_interval: 60_000 } });
+  sockets[0].emit({
+    op: 0,
+    t: "INTERACTION_CREATE",
+    s: 1,
+    d: { id: "inter-7", token: "tok-7", type: 3, application_id: "app-1", data: { custom_id: "eve_input:abc", component_type: 2 } },
+  });
+  await until(() => calls.length === 3);
+  assertEquals(JSON.parse(calls[0].body), { type: 6 });
+  const edit = calls[2];
+  assertEquals(edit.method, "PATCH");
+  assertEquals(edit.url, "https://discord.test/api/v10/webhooks/app-1/tok-7/messages/@original");
+  assertEquals(JSON.parse(edit.body), outcome);
+  client.stop();
+});
+
+// A component's @original is the message the control sits on — a type-4 reply
+// (e.g. the allow-list rejection) must not overwrite it; it goes out as a
+// follow-up, which keeps its ephemeral flag.
+Deno.test("gateway: component message reply (type 4) after pre-ACK is sent as a follow-up, not an edit", async () => {
+  const signer = await createGatewaySigner();
+  const reply = { content: "You are not authorized to use this bot here.", flags: 64 };
+  const { client, sockets, calls } = interactionClient(signer, (req) => {
+    if (req.url.endsWith("/eve/v1/discord")) return Response.json({ type: 4, data: reply });
+    return new Response(null, { status: 200 });
+  });
+  client.start();
+  await until(() => sockets.length === 1);
+  sockets[0].emit({ op: 10, d: { heartbeat_interval: 60_000 } });
+  sockets[0].emit({
+    op: 0,
+    t: "INTERACTION_CREATE",
+    s: 1,
+    d: { id: "inter-8", token: "tok-8", type: 3, application_id: "app-1", data: { custom_id: "eve_choice:a" } },
+  });
+  await until(() => calls.length === 3);
+  const followUp = calls[2];
+  assertEquals(followUp.method, "POST");
+  assertEquals(followUp.url, "https://discord.test/api/v10/webhooks/app-1/tok-8");
+  assertEquals(JSON.parse(followUp.body), reply);
+  client.stop();
+});
+
+// A modal (type 9) is only valid as the FIRST response, so components that open
+// one (postQuestion's "Answer", freeform HITL) are not pre-ACKed.
+for (const customId of ["eve_question", "eve_input_freeform:cmVxLTE"]) {
+  Deno.test(`gateway: modal-opening component (${customId}) is NOT pre-ACKed — the modal IS the callback`, async () => {
+    const signer = await createGatewaySigner();
+    const modal = { type: 9, data: { custom_id: "eve_question_modal", title: "Q", components: [] } };
+    const { client, sockets, calls } = interactionClient(signer, (req) => {
+      if (req.url.endsWith("/eve/v1/discord")) return Response.json(modal);
+      return new Response(null, { status: 204 });
+    });
+    client.start();
+    await until(() => sockets.length === 1);
+    sockets[0].emit({ op: 10, d: { heartbeat_interval: 60_000 } });
+    sockets[0].emit({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      s: 1,
+      d: { id: "inter-9", token: "tok-9", type: 3, application_id: "app-1", data: { custom_id: customId, component_type: 2 } },
+    });
+    await until(() => calls.length === 2);
+    await new Promise((r) => setTimeout(r, 30));
+    assert(calls[0].url.endsWith("/eve/v1/discord"));
+    assertEquals(calls[1].url, "https://discord.test/api/v10/interactions/inter-9/tok-9/callback");
+    assertEquals(JSON.parse(calls[1].body), modal);
+    assertEquals(calls.length, 2);
+    client.stop();
+  });
+}
+
+Deno.test("componentOpensModal matches only the modal-opening custom_ids", () => {
+  assert(componentOpensModal("eve_question"));
+  assert(componentOpensModal("eve_input_freeform:abc"));
+  assert(!componentOpensModal("eve_question_modal"));
+  assert(!componentOpensModal("eve_input:abc"));
+  assert(!componentOpensModal("eve_choice:a"));
+  assert(!componentOpensModal(undefined));
 });
 
 Deno.test("gateway: modal submit (type 5) is NOT pre-ACKed — the route's response IS the callback", async () => {

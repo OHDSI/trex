@@ -505,6 +505,7 @@ dependencies = [
  "chrono",
  "duckdb",
  "duckdb-loadable-macros",
+ "futures-util",
  "http-body-util",
  "libduckdb-sys",
  "serde",

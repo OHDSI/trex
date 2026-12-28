@@ -29,6 +29,7 @@
 // that contract.
 import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/assert";
 import type { ToolContext } from "../../../../core/server/agents/eve-shim/types.ts";
+import { toDevxCtx } from "./context.ts";
 
 // Wrapped (eve) tools — the thing under test.
 import BashTool from "../tools/Bash.ts";
@@ -215,4 +216,19 @@ Deno.test("smoke [github family]: GitPush.execute reaches the legacy ctx.sql() t
     Error,
     "GitHub not connected",
   );
+});
+
+Deno.test("smoke [file ops family]: Read on an image file returns core's tool-media result (an attached screenshot)", async () => {
+  const ctx = fakeToolContext({ userId: "img-user" });
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  // Resolve the workspace the same way the tool will, then drop the file in.
+  const ws = (await toDevxCtx(ctx)).workspacePath;
+  await Deno.mkdir(`${ws}/attachments`, { recursive: true });
+  await Deno.writeFile(`${ws}/attachments/0-mock.png`, Uint8Array.from(atob(png), (c) => c.charCodeAt(0)));
+  // deno-lint-ignore no-explicit-any
+  const out = await (ReadTool as { execute: (i: unknown, c: FakeCtx) => Promise<any> })
+    .execute({ path: "attachments/0-mock.png" }, ctx);
+  assertEquals(out.type, "tool-media");
+  assertEquals(out.media[0].mediaType, "image/png");
+  assertEquals(out.media[0].data, png);
 });

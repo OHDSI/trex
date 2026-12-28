@@ -20,6 +20,8 @@
 import { defineTool } from "eve/tools";
 import { postChannelMessage } from "../lib/discord-rest.ts";
 import { isEvalMode, evalStubs } from "../lib/eval-stubs.ts";
+import { readDecisions, type QueryFn } from "../lib/state.ts";
+import { checksDeclinedBy, checksSkippedResult, isChecksMenu } from "../lib/checks-decision.ts";
 
 // Must match CHOICE_CUSTOM_ID in the Discord adapter's handleComponent branch.
 const CHOICE_CUSTOM_ID = "eve_choice";
@@ -27,6 +29,26 @@ const BLURPLE = 0x5865F2;
 
 interface OptionIn { label: string; value: string; description?: string }
 interface Input { channelId: string; title: string; intro?: string; options: OptionIn[]; multi?: boolean }
+
+// The checks menu (ship-coding-task.md step 10) must not go out when the team
+// already said "no PR" / "no checks" — the skill says so, but claw has posted
+// it anyway with exactly that decision in its ledger. Returns the refusal to
+// hand back instead of posting, or null to post as normal. A ledger read
+// failure posts as normal: the guard only ever removes a redundant question.
+export async function checksMenuGuard(
+  sql: QueryFn | undefined,
+  sessionId: string | undefined,
+  options: OptionIn[] | undefined,
+): Promise<ReturnType<typeof checksSkippedResult> | null> {
+  if (!sql || !sessionId || !isChecksMenu(options)) return null;
+  try {
+    const d = checksDeclinedBy(await readDecisions(sql, sessionId));
+    return d ? checksSkippedResult(d) : null;
+  } catch (e) {
+    console.error("postChoice: could not read the decision ledger, posting the menu:", e);
+    return null;
+  }
+}
 
 export default defineTool({
   // This tool's own execute() posts to the channel directly — see postUpdate.ts.
@@ -38,6 +60,8 @@ export default defineTool({
     "short `value` (what claw is told was picked, so keep it meaningful e.g. 'Option B: server-side " +
     "filtering'). On selection, claw's session resumes with that value — continue to Gate 2 with it. " +
     "For a plain approve/reject, use awaitApproval instead. " +
+    "A checks menu is refused (nothing posted) when the decision ledger already says no PR / no " +
+    "checks — the result says so; then proceed without asking the checks question. " +
     "The server overrides channelId with the session's thread channel when available.",
   inputSchema: {
     type: "object",
@@ -63,6 +87,9 @@ export default defineTool({
     required: ["channelId", "title", "options"],
   },
   execute: async (input, ctx) => {
+    // Before the eval stub, so evals exercise the guard too.
+    const refused = await checksMenuGuard(ctx?.sql, ctx?.sessionId, (input as Input).options);
+    if (refused) return refused;
     if (isEvalMode(ctx)) return evalStubs.postChoice();
     const { title, intro, options, multi } = input as Input;
     const channelId = (ctx?.metadata as any)?.channelId ?? (input as Input).channelId;

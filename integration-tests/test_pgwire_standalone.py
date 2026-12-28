@@ -200,12 +200,12 @@ def test_pgwire_rejects_empty_password(node_factory):
     """
     node = node_factory(load_pgwire=True, load_db=False)
 
-    result = node.execute(
-        f"SELECT trex_pgwire_start('127.0.0.1', {node.pgwire_port}, '', '')"
-    )
-    assert "without a password" in result[0][0].lower(), (
-        f"expected mandatory-auth error, got {result[0][0]!r}"
-    )
+    # A refused start is a SQL error, not a result row, so callers such as
+    # the db orchestrator see the failure instead of reporting it as started.
+    with pytest.raises(RuntimeError, match="without a password"):
+        node.execute(
+            f"SELECT trex_pgwire_start('127.0.0.1', {node.pgwire_port}, '', '')"
+        )
 
     status = node.execute("SELECT * FROM trex_pgwire_status()")
     assert len(status) == 0, f"no server should be running, got {len(status)} rows"

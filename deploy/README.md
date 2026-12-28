@@ -21,6 +21,14 @@ pulumi login
 # Initialize a stack (one-time per cloud+environment)
 pulumi stack init aws-dev    # or azure-dev, aws-prod, azure-prod
 
+# Enter the database password and application secret at the hidden prompts.
+pulumi config set --secret deploy:dbPassword
+pulumi config set --secret deploy:authSecret
+
+# Set once per stack. Reuse the existing root when migrating a deployment.
+# Enter the base64 encoding of 32 random bytes at the hidden prompt.
+pulumi config set --secret deploy:rootKey
+
 # Deploy
 pulumi up
 ```
@@ -67,7 +75,7 @@ Internet → ALB (HTTPS 443) → ECS Fargate Task
 Internet → Container Apps Ingress (HTTPS 443) → Container App
                                                     └── trex container (port 8000)
                                                   PostgreSQL Flexible Server
-                                                  Blob Storage (S3-compatible)
+                                                  Blob Storage (not used for uploads yet)
 ```
 
 ## Configuration
@@ -84,18 +92,18 @@ Stack config files (`Pulumi.<stack>.yaml`) contain:
 
 ### Secrets
 
-**Required pre-deploy step.** The AWS stack will refuse to deploy if these
-secrets are not set — there are no placeholder fallbacks. Generate strong
-random values and store them encrypted in Pulumi config:
+Both AWS and Azure require all three values before creating resources.
+For an existing stack, preserve the current values unless you are coordinating
+a rotation. For a new stack, generate independent random values and enter them
+at the hidden prompts.
 
 ```bash
-pulumi config set --secret deploy:authSecret $(openssl rand -base64 48)
-pulumi config set --secret deploy:dbPassword $(openssl rand -base64 32)
+pulumi config set --secret deploy:rootKey  # persistent 32-byte key, base64 encoded
+pulumi config set --secret deploy:authSecret
+pulumi config set --secret deploy:dbPassword
 ```
 
-If you run `pulumi up` without setting these, Pulumi will fail with a
-`Missing required configuration variable 'deploy:authSecret'` (or
-`deploy:dbPassword`) error naming the exact key that needs to be set.
+Pulumi names any missing configuration key during preview or deployment.
 
 ### Secret recovery window
 
@@ -177,3 +185,14 @@ Database migrations are applied automatically on container startup via the built
 | `aws-prod` | ~$680 (Fargate ×2 + RDS r6g.large Multi-AZ + ALB + S3 + EFS) |
 | `azure-dev` | ~$85 (Container Apps + PG Burstable + Blob Storage) |
 | `azure-prod` | ~$425 (Container Apps ×2 + PG GP HA + Blob Storage) |
+
+## Runtime settings
+
+Keep the same root key across replicas and redeployments. Back it up before
+changing the stack. The container derives its service settings at startup.
+Use an image built with this entrypoint. Existing managed databases may need
+a restart to activate logical replication. Allow one walsender and one slot
+per running replica, including rolling updates. Each replica uses a temporary
+slot and resumes at the current WAL position after a disconnect. Clients
+should refresh state on reconnect. Enable this mode consistently across
+all replicas sharing a database.

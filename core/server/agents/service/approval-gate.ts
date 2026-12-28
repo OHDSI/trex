@@ -8,8 +8,9 @@
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
 import { DEFAULT_ESCALATE_LIST, type EscalateList, matchEscalate, resolveApproval } from "./approval-policy.ts";
-import { autoReview, type AutoReviewStore, type GenerateFn, rootUserMessages } from "./auto-review.ts";
-import { coarseScopeKey } from "./scope-key.ts";
+import { autoReview, type AutoReviewStore, type GenerateFn, type ReviewContext, READ_ONLY_RULE, rootUserMessages } from "./auto-review.ts";
+import { readOnlyCommandToRun } from "./read-only-command.ts";
+import { coarseScopeKey, legacyScopeKey } from "./scope-key.ts";
 
 // Exported for tests. An explicit approvalPollMs stays flat (tests depend on a
 // deterministic cadence); the default doubles to a 5s ceiling, cutting a
@@ -47,6 +48,10 @@ export interface ApprovalGateOpts {
   // See approval-policy.ts's ApprovalPolicyInput.approverReachable. Absent is
   // "no approver", so an unwired caller keeps denying hard-tier calls.
   approverReachable?: boolean;
+  // ToolDef needsApproval "human": always a person's decision. Bypasses sticky
+  // consent and the auto-mode reviewer — an LLM approving a plan on the team's
+  // behalf is exactly what such a gate exists to prevent.
+  humanOnly?: boolean;
   escalate?: EscalateList;
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
@@ -59,6 +64,13 @@ export interface ApprovalGateOpts {
   approvalMode?: "ask" | "auto";
   // Shown to the auto-mode reviewer (auto-review.ts's buildReviewInput).
   toolDescription?: string;
+  // Called when a rule, not a person or the reviewer, allowed the call, with
+  // the input to run in its place (read-only-command.ts's readOnlyCommandToRun).
+  onRuleAllowed?: (inputToRun: Record<string, unknown>) => void;
+  // Where the agent works and where its own skills live, also for the
+  // reviewer: a write inside the workspace or its scratch directory is the
+  // project's own, and a skill script the command runs is shown to it.
+  reviewContext?: ReviewContext;
   reviewer?: {
     generate: GenerateFn;
     store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
@@ -99,7 +111,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
   // consent to look up and always goes through the per-call approval
   // flow below, same as when there is no sticky consent at all.
   let consent: "always" | "never" | null = null;
-  if (store && userId && plugin && agentName) {
+  if (store && userId && plugin && agentName && !o.humanOnly) {
     consent = await store.getToolConsent(userId, plugin, agentName, toolName, scopeKey);
     if (consent === null) {
       // A stored row is matched by EXACT scope_key (store.ts's getToolConsent),
@@ -108,10 +120,14 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
       // refusal refusing; an `always` is deliberately NOT honoured, because a
       // grant on `git` never covered `git push` and must not silently widen
       // into it. Fail-safe in both directions, so no rows need deleting.
-      const coarse = coarseScopeKey(scopeKey);
-      if (coarse !== undefined) {
-        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, coarse);
-        if (prior === "never") consent = "never";
+      const legacy = legacyScopeKey(toolName, input, scopeKey);
+      const older = [coarseScopeKey(scopeKey), legacy, legacy && coarseScopeKey(legacy)];
+      for (const key of new Set(older.filter((k): k is string => !!k))) {
+        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, key);
+        if (prior === "never") {
+          consent = "never";
+          break;
+        }
       }
     }
   }
@@ -122,6 +138,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
     unattended: o.unattended === true,
     channelBound: o.channelBound === true,
     approverReachable: o.approverReachable === true,
+    humanOnly: o.humanOnly === true,
     escalate: o.escalate ?? DEFAULT_ESCALATE_LIST,
   });
   if (verdict.outcome === "deny") {
@@ -146,7 +163,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
         return "ask" as const;
       });
     }
-    if (mode === "auto" && o.reviewer && reviewStore && root) {
+    if (mode === "auto" && !o.humanOnly && o.reviewer && reviewStore && root) {
       const decision = await autoReview({
         toolName,
         toolDescription: o.toolDescription,
@@ -158,6 +175,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
         generate: o.reviewer.generate,
         isChild: root.isChild,
         rootUserMessages: root.isChild ? rootUserMessages(await reviewStore.getHistory(root.id)) : undefined,
+        context: o.reviewContext,
         signal: o.signal,
       });
       // A turn aborted while its action was under review runs nothing and
@@ -172,9 +190,14 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
           input,
           scopeKey,
           decision.kind === "allow" ? "approve" : "deny",
-          { risk, authorization, rationale },
+          { risk, authorization, rationale, ...(decision.kind === "allow" && decision.rule ? { rule: decision.rule } : {}) },
         );
-        return decision.kind === "allow" ? null : { error: decision.message };
+        if (decision.kind !== "allow") return { error: decision.message };
+        if (decision.rule === READ_ONLY_RULE) {
+          const { command } = input as { command: string };
+          o.onRuleAllowed?.({ ...(input as Record<string, unknown>), command: readOnlyCommandToRun(command) });
+        }
+        return null;
       }
       // "ask": the reviewer could not or should not decide; a human does.
     }

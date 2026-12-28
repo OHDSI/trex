@@ -1324,3 +1324,26 @@ def test_import_ndjson_invalid_id(fhir):
     assert body["total"]["errors"] == 1
     assert len(body["errorDetails"]) == 1
     assert "invalid" in body["errorDetails"][0]["error"].lower()
+
+def test_export_download_is_a_snapshot(fhir):
+    dataset = _create_dataset(fhir)
+    for name in ["First", "Second"]:
+        assert _create_patient(fhir, dataset, family=name)[0] == 201
+    status, _, headers = fhir.get(f"/{dataset}/Patient/$export")
+    assert status == 202
+    location = headers["content-location"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        status, manifest, _ = fhir.get(location)
+        if status != 202:
+            break
+        time.sleep(0.1)
+    assert status == 200, manifest
+    entry, = manifest["output"]
+    assert entry["count"] == 2
+    assert _create_patient(fhir, dataset, family="Later")[0] == 201
+    status, body, headers = fhir.get(entry["url"])
+    assert status == 200
+    assert headers["content-type"].startswith("application/fhir+ndjson")
+    assert sorted(json.loads(line)["name"][0]["family"] for line in body.splitlines()) == ["First", "Second"]
+    assert fhir.get(entry["url"].replace(dataset, _uid(), 1))[0] == 404

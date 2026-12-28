@@ -97,7 +97,7 @@ pub async fn system_export(
     let types = resource_types.clone();
     let db_name = state.db_name.clone();
     tokio::spawn(async move {
-        if let Err(e) = ndjson::execute_export(&ds_id, &jid, &types, &db_name).await {
+        if let Err(e) = ndjson::execute_export(conn, &ds_id, &jid, &types, &db_name).await {
             eprintln!("[fhir] Export job {} failed: {}", jid, e);
         }
     });
@@ -140,7 +140,7 @@ pub async fn type_export(
     let types = resource_types.clone();
     let db_name = state.db_name.clone();
     tokio::spawn(async move {
-        if let Err(e) = ndjson::execute_export(&ds_id, &jid, &types, &db_name).await {
+        if let Err(e) = ndjson::execute_export(conn, &ds_id, &jid, &types, &db_name).await {
             eprintln!("[fhir] Export job {} failed: {}", jid, e);
         }
     });
@@ -157,8 +157,9 @@ pub async fn type_export(
 
 pub async fn export_status(
     State(state): State<Arc<AppState>>,
-    Path((_dataset_id, job_id)): Path<(String, String)>,
+    Path((dataset_id, job_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
+    validate_dataset_id(&dataset_id)?;
     validate_uuid(&job_id)?;
 
     let meta = state.meta_schema();
@@ -169,10 +170,67 @@ pub async fn export_status(
             eprintln!("[fhir] Failed to get export job: {}", e);
             AppError::Internal("Failed to get export job".to_string())
         })?
+        .filter(|job| job["dataset_id"] == dataset_id)
         .ok_or_else(|| AppError::NotFound(format!("Export job not found: {}", job_id)))?;
 
-    let (status, body) = build_status_response(&job, &_dataset_id, &job_id)?;
+    let (status, body) = build_status_response(&job, &dataset_id, &job_id)?;
     Ok((status, Json(body)))
+}
+
+pub async fn download_export(
+    State(state): State<Arc<AppState>>,
+    Path((dataset, kind, job_id, filename)): Path<(String, String, String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    validate_dataset_id(&dataset)?;
+    validate_resource_type(&kind, &state.registry)?;
+    validate_uuid(&job_id)?;
+    let missing = || AppError::NotFound("Export file not found".into());
+    if filename != format!("{}.ndjson", kind.to_lowercase()) {
+        return Err(missing());
+    }
+    let conn = state.new_request_conn().map_err(AppError::Internal)?;
+    let job = ndjson::get_export_job(&conn, &job_id, &state.meta_schema())
+        .await
+        .map_err(AppError::Internal)?
+        .filter(|j| j["dataset_id"] == dataset && j["status"] == "complete")
+        .ok_or_else(missing)?;
+    let (_, manifest) = build_status_response(&job, &dataset, &job_id)?;
+    let count = manifest["output"]
+        .as_array()
+        .and_then(|files| files.iter().find(|f| f["type"] == kind))
+        .and_then(|f| f["count"].as_u64())
+        .filter(|n| *n > 0)
+        .ok_or_else(missing)?;
+    let table = format!("{}._export_lines", state.qualified_schema(&dataset));
+    let query = format!("SELECT line FROM {table} WHERE job_id = '{job_id}' AND kind = '{kind}'");
+    // Bound memory and let the HTTP client control the pace of database reads.
+    let stream =
+        futures_util::stream::try_unfold((conn, query, 0u64), move |(conn, query, offset)| async move {
+            if offset == count {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let end = (offset + 512).min(count);
+            let sql = format!("{query} AND seq > {offset} AND seq <= {end} ORDER BY seq");
+            let mut chunk = String::new();
+            match conn.execute(sql).await {
+                crate::QueryResult::Select { rows, .. } if rows.len() as u64 == end - offset => {
+                    for row in rows {
+                        let line = row
+                            .first()
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| std::io::Error::other("Invalid export row"))?;
+                        chunk.push_str(line);
+                        chunk.push('\n');
+                    }
+                }
+                _ => return Err(std::io::Error::other("Incomplete export snapshot")),
+            }
+            Ok(Some((chunk, (conn, query, end))))
+        });
+    Ok((
+        [("content-type", "application/fhir+ndjson")],
+        axum::body::Body::from_stream(stream),
+    ))
 }
 
 #[cfg(test)]

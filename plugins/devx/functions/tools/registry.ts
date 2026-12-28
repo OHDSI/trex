@@ -4,6 +4,7 @@ import { setChatSummaryTool } from "./set_chat_summary.ts";
 import { updateTodosTool } from "./update_todos.ts";
 // Shell
 import { bashTool } from "./bash.ts";
+import { bashInputTool, bashKillTool, bashOutputTool, bashStartTool } from "./bg_process.ts";
 // File operations
 import { writeFileTool } from "./write_file.ts";
 import { editFileTool } from "./edit_file.ts";
@@ -81,6 +82,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   updateTodosTool,
   // Shell
   bashTool,
+  bashStartTool,
+  bashOutputTool,
+  bashInputTool,
+  bashKillTool,
   // File operations
   writeFileTool,
   editFileTool,

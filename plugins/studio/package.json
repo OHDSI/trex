@@ -25,6 +25,7 @@
       "api": [
         {
           "source": "/studio-proxy",
+          "adminOnly": true,
           "function": "/functions",
           "allowHostFsAccess": true
         }
@@ -38,8 +39,8 @@
     }
   },
   "devDependencies": {
-    "@vitest/coverage-v8": "^4.0.16",
+    "@vitest/coverage-v8": "^4.1.12",
     "jsdom": "^27.4.0",
-    "vitest": "^4.0.16"
+    "vitest": "^4.1.12"
   }
 }

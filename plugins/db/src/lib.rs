@@ -21,6 +21,7 @@ pub mod orchestrator;
 pub mod service_functions;
 pub mod admission;
 pub mod metrics;
+pub mod shard_layout;
 pub mod shuffle_descriptor;
 pub mod shuffle_partition;
 pub mod shuffle_registry;
@@ -32,10 +33,13 @@ pub mod flight_server;
 pub mod flight_functions;
 pub mod flight_sessions;
 pub mod server_registry;
+pub mod table_output;
 pub mod partition;
 pub mod pool;
 pub mod remote_endpoint;
 pub mod remote_session;
+
+use table_output::{BatchCursor, RowCursor};
 
 use duckdb::{
     core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId},
@@ -389,7 +393,7 @@ struct DbConfigBindData {}
 
 #[repr(C)]
 struct DbConfigInitData {
-    done: AtomicBool,
+    rows: RowCursor,
 }
 
 impl VTab for DbConfigTable {
@@ -404,7 +408,7 @@ impl VTab for DbConfigTable {
 
     fn init(_: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
         Ok(DbConfigInitData {
-            done: AtomicBool::new(false),
+            rows: RowCursor::default(),
         })
     }
 
@@ -412,37 +416,14 @@ impl VTab for DbConfigTable {
         func: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let init_data = func.get_init_data();
-
-        if init_data.done.swap(true, Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let config = match GossipRegistry::instance().get_self_config() {
-            Ok(config) => config,
-            Err(_) => {
-                output.set_len(0);
-                return Ok(());
-            }
-        };
-
-        if config.is_empty() {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let chunk_size = config.len();
-        let key_vec = output.flat_vector(0);
-        let value_vec = output.flat_vector(1);
-
-        for (i, (key, value)) in config.iter().enumerate() {
-            key_vec.insert(i, CString::new(key.clone())?);
-            value_vec.insert(i, CString::new(value.clone())?);
-        }
-
-        output.set_len(chunk_size);
-        Ok(())
+        func.get_init_data().rows.emit(output, || {
+            GossipRegistry::instance()
+                .get_self_config()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, value)| vec![key, value])
+                .collect()
+        })
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -457,7 +438,7 @@ struct DbTablesBindData {}
 
 #[repr(C)]
 struct DbTablesInitData {
-    done: AtomicBool,
+    rows: RowCursor,
 }
 
 impl VTab for DbTablesTable {
@@ -483,7 +464,7 @@ impl VTab for DbTablesTable {
 
     fn init(_: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
         Ok(DbTablesInitData {
-            done: AtomicBool::new(false),
+            rows: RowCursor::default(),
         })
     }
 
@@ -491,44 +472,20 @@ impl VTab for DbTablesTable {
         func: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let init_data = func.get_init_data();
-
-        if init_data.done.swap(true, Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let entries = match catalog::get_all_tables() {
-            Ok(entries) => entries,
-            Err(_) => {
-                output.set_len(0);
-                return Ok(());
-            }
-        };
-
-        if entries.is_empty() {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let chunk_size = entries.len();
-        let node_name_vec = output.flat_vector(0);
-        let table_name_vec = output.flat_vector(1);
-        let approx_rows_vec = output.flat_vector(2);
-        let schema_hash_vec = output.flat_vector(3);
-
-        for (i, entry) in entries.iter().enumerate() {
-            node_name_vec.insert(i, CString::new(entry.node_name.clone())?);
-            table_name_vec.insert(i, CString::new(entry.table_name.clone())?);
-            approx_rows_vec.insert(i, CString::new(entry.approx_rows.to_string())?);
-            schema_hash_vec.insert(
-                i,
-                CString::new(format!("0x{:X}", entry.schema_hash))?,
-            );
-        }
-
-        output.set_len(chunk_size);
-        Ok(())
+        func.get_init_data().rows.emit(output, || {
+            catalog::get_all_tables()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| {
+                    vec![
+                        entry.node_name,
+                        entry.table_name,
+                        entry.approx_rows.to_string(),
+                        format!("0x{:X}", entry.schema_hash),
+                    ]
+                })
+                .collect()
+        })
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -618,7 +575,7 @@ struct DbQueryBindData {
 
 #[repr(C)]
 struct DbQueryInitData {
-    done: AtomicBool,
+    cursor: Mutex<Option<BatchCursor>>,
 }
 
 impl VTab for DbQueryTable {
@@ -692,7 +649,7 @@ impl VTab for DbQueryTable {
 
     fn init(_: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
         Ok(DbQueryInitData {
-            done: AtomicBool::new(false),
+            cursor: Mutex::new(None),
         })
     }
 
@@ -700,44 +657,27 @@ impl VTab for DbQueryTable {
         func: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let init_data = func.get_init_data();
-
-        if init_data.done.swap(true, Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let bind_data = func.get_bind_data();
-
-        let result = bind_data
-            .cached_result
+        let mut cursor = func
+            .get_init_data()
+            .cursor
             .lock()
-            .map_err(|e| format!("Lock error: {e}"))?
-            .take()
-            .ok_or("Query result already consumed")?;
+            .map_err(|e| format!("Lock error: {e}"))?;
 
-        if result.batches.is_empty() {
-            output.set_len(0);
-            return Ok(());
+        if cursor.is_none() {
+            let result = func
+                .get_bind_data()
+                .cached_result
+                .lock()
+                .map_err(|e| format!("Lock error: {e}"))?
+                .take()
+                .ok_or("Query result already consumed")?;
+            *cursor = Some(BatchCursor::new(result.batches));
         }
 
-        let num_cols = result.schema.fields().len();
-        let mut row_count = 0;
-
-        for batch in &result.batches {
-            for row in 0..batch.num_rows() {
-                for col in 0..num_cols {
-                    let col_array = batch.column(col);
-                    let value = arrow::util::display::array_value_to_string(col_array, row)
-                        .unwrap_or_default();
-                    let vec = output.flat_vector(col);
-                    vec.insert(row_count, CString::new(value)?);
-                }
-                row_count += 1;
-            }
+        match cursor.as_mut().and_then(|c| c.next_slice(table_output::vector_size())) {
+            Some(batch) => table_output::write_batch(&batch, output)?,
+            None => output.set_len(0),
         }
-
-        output.set_len(row_count);
         Ok(())
     }
 
@@ -753,7 +693,7 @@ struct DbQueryStatusBindData {}
 
 #[repr(C)]
 struct DbQueryStatusInitData {
-    done: AtomicBool,
+    rows: RowCursor,
 }
 
 impl VTab for DbQueryStatusTable {
@@ -771,7 +711,7 @@ impl VTab for DbQueryStatusTable {
 
     fn init(_: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
         Ok(DbQueryStatusInitData {
-            done: AtomicBool::new(false),
+            rows: RowCursor::default(),
         })
     }
 
@@ -779,43 +719,21 @@ impl VTab for DbQueryStatusTable {
         func: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let init_data = func.get_init_data();
-
-        if init_data.done.swap(true, Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let infos = match admission::get_all_query_info() {
-            Ok(infos) => infos,
-            Err(_) => {
-                output.set_len(0);
-                return Ok(());
-            }
-        };
-
-        if infos.is_empty() {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let chunk_size = infos.len();
-        let query_id_vec = output.flat_vector(0);
-        let status_vec = output.flat_vector(1);
-        let queue_pos_vec = output.flat_vector(2);
-        let submitted_vec = output.flat_vector(3);
-        let user_id_vec = output.flat_vector(4);
-
-        for (i, info) in infos.iter().enumerate() {
-            query_id_vec.insert(i, CString::new(info.query_id.clone())?);
-            status_vec.insert(i, CString::new(info.status.clone())?);
-            queue_pos_vec.insert(i, CString::new(info.queue_position.clone())?);
-            submitted_vec.insert(i, CString::new(info.submitted_at.clone())?);
-            user_id_vec.insert(i, CString::new(info.user_id.clone())?);
-        }
-
-        output.set_len(chunk_size);
-        Ok(())
+        func.get_init_data().rows.emit(output, || {
+            admission::get_all_query_info()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|info| {
+                    vec![
+                        info.query_id,
+                        info.status,
+                        info.queue_position,
+                        info.submitted_at,
+                        info.user_id,
+                    ]
+                })
+                .collect()
+        })
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -1260,7 +1178,7 @@ struct DbPartitionsBindData {}
 
 #[repr(C)]
 struct DbPartitionsInitData {
-    done: AtomicBool,
+    rows: RowCursor,
 }
 
 impl VTab for DbPartitionsTable {
@@ -1285,7 +1203,7 @@ impl VTab for DbPartitionsTable {
 
     fn init(_: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
         Ok(DbPartitionsInitData {
-            done: AtomicBool::new(false),
+            rows: RowCursor::default(),
         })
     }
 
@@ -1293,72 +1211,30 @@ impl VTab for DbPartitionsTable {
         func: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let init_data = func.get_init_data();
-
-        if init_data.done.swap(true, Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let all_metadata = match partition::get_all_partition_metadata() {
-            Ok(m) => m,
-            Err(_) => {
-                output.set_len(0);
-                return Ok(());
-            }
-        };
-
-        if all_metadata.is_empty() {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let mut rows: Vec<(String, String, String, usize, String, String)> = Vec::new();
-        for (table_name, meta) in &all_metadata {
-            let (strategy_str, column_str) = match &meta.strategy {
-                partition::PartitionStrategy::Hash { column, num_partitions } => {
-                    (format!("hash({})", num_partitions), column.clone())
+        func.get_init_data().rows.emit(output, || {
+            let mut rows = Vec::new();
+            for (table_name, meta) in partition::get_all_partition_metadata().unwrap_or_default() {
+                let (strategy, column) = match &meta.strategy {
+                    partition::PartitionStrategy::Hash { column, num_partitions } => {
+                        (format!("hash({})", num_partitions), column)
+                    }
+                    partition::PartitionStrategy::Range { column, ranges } => {
+                        (format!("range({})", ranges.len()), column)
+                    }
+                };
+                for assignment in &meta.assignments {
+                    rows.push(vec![
+                        table_name.clone(),
+                        strategy.clone(),
+                        column.clone(),
+                        assignment.partition_id.to_string(),
+                        assignment.node_name.clone(),
+                        assignment.flight_endpoint.clone(),
+                    ]);
                 }
-                partition::PartitionStrategy::Range { column, ranges } => {
-                    (format!("range({})", ranges.len()), column.clone())
-                }
-            };
-
-            for assignment in &meta.assignments {
-                rows.push((
-                    table_name.clone(),
-                    strategy_str.clone(),
-                    column_str.clone(),
-                    assignment.partition_id,
-                    assignment.node_name.clone(),
-                    assignment.flight_endpoint.clone(),
-                ));
             }
-        }
-
-        if rows.is_empty() {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        let table_name_vec = output.flat_vector(0);
-        let strategy_vec = output.flat_vector(1);
-        let column_vec = output.flat_vector(2);
-        let partition_id_vec = output.flat_vector(3);
-        let node_name_vec = output.flat_vector(4);
-        let flight_endpoint_vec = output.flat_vector(5);
-
-        for (i, (table, strategy, column, pid, node, endpoint)) in rows.iter().enumerate() {
-            table_name_vec.insert(i, CString::new(table.clone())?);
-            strategy_vec.insert(i, CString::new(strategy.clone())?);
-            column_vec.insert(i, CString::new(column.clone())?);
-            partition_id_vec.insert(i, CString::new(pid.to_string())?);
-            node_name_vec.insert(i, CString::new(node.clone())?);
-            flight_endpoint_vec.insert(i, CString::new(endpoint.clone())?);
-        }
-
-        output.set_len(rows.len());
-        Ok(())
+            rows
+        })
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -1633,6 +1509,28 @@ pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>
                 Ok(hp) => hp,
                 Err(_) => return Ok(()),
             };
+
+            // Node-to-node Flight clients (distributed queries, catalog sync,
+            // remote sessions, shuffle, partition DDL) must speak TLS when the
+            // cluster's Flight servers require it. Configure before any
+            // service or catalog refresh can dial a peer.
+            match flight_client::client_tls_from_cluster(&config, node_cfg) {
+                Ok(Some(settings)) => {
+                    logging::SwarmLogger::info(
+                        "flight-client",
+                        &format!(
+                            "Node-to-node Flight clients use TLS (client certificate: {})",
+                            settings.has_identity()
+                        ),
+                    );
+                    flight_client::set_client_tls(Some(settings));
+                }
+                Ok(None) => flight_client::set_client_tls(None),
+                Err(e) => logging::SwarmLogger::error(
+                    "flight-client",
+                    &format!("Flight client TLS config could not be loaded, peers will be dialed without TLS: {e}"),
+                ),
+            }
 
             let seeds: Vec<String> = config
                 .nodes

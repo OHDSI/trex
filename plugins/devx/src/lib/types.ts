@@ -111,7 +111,7 @@ export interface ProviderConfigRecord {
 // Agent model assignment — which provider config each LLM-backed agent
 // (devx's own coder, claw, d2esupport) is assigned to. Mirrors
 // functions/agent_model_selection.ts's AgentModelSelection.
-export type AgentName = "devx" | "claw" | "d2esupport";
+export type AgentName = "devx" | "claw" | "d2esupport" | "triage";
 
 export interface AgentModelSelectionRecord {
   agent: AgentName;

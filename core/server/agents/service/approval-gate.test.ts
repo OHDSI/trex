@@ -1,5 +1,7 @@
 import { assertEquals } from "jsr:@std/assert";
 import { type ApprovalGateStore, runApprovalGate } from "./approval-gate.ts";
+import { deriveScopeKey } from "./scope-key.ts";
+import { readOnlyCommandToRun } from "./read-only-command.ts";
 import type { AgentEvent } from "./events.ts";
 
 // The gate is shared by toolset.ts's authoredTool and the external-engine
@@ -21,9 +23,11 @@ function fakeStore(
   };
 }
 
+// Not a read the auto-mode read-only rule recognises, so an auto-mode test
+// below exercises the reviewer rather than the rule.
 const base = (store: ApprovalGateStore, events: AgentEvent[]) => ({
   toolName: "Bash",
-  input: { command: "ls" },
+  input: { command: "npm run build" },
   scopeKey: "/w+bash:ls",
   sessionId: "s-1",
   turnId: "t-1",
@@ -299,4 +303,163 @@ Deno.test("approval gate (ask mode): the reviewer is never consulted", async () 
   assertEquals(await runApprovalGate({ ...base(store, events), approvalMode: "ask", reviewer }), null);
   assertEquals(store.created.length, 1);
   assertEquals(recorded.length, 0);
+});
+
+Deno.test("approval gate (auto): a read-only command runs without the reviewer, and is recorded as the rule's", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  let reviewed = false;
+  const { reviewer, recorded } = reviewerFor('{"outcome":"deny","risk_level":"high"}');
+  reviewer.generate = () => {
+    reviewed = true;
+    return Promise.resolve('{"outcome":"deny","risk_level":"high"}');
+  };
+  const input = { command: "git status && git log --oneline -5 | head -3" };
+  const ran: unknown[] = [];
+  const onRuleAllowed = (i: unknown) => void ran.push(i);
+  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer, onRuleAllowed }), null);
+  assertEquals(ran, [{ command: readOnlyCommandToRun(input.command) }]);
+  assertEquals(reviewed, false);
+  assertEquals(store.created.length, 0);
+  assertEquals(events.length, 0);
+  assertEquals(recorded.length, 1);
+  assertEquals(recorded[0].decision, "approve");
+  assertEquals((recorded[0].review as { rule?: string }).rule, "read-only-command");
+});
+
+Deno.test("approval gate (auto): the read-only rule never overrides a standing 'never' or a hard tier", async () => {
+  // A 'never' denies before auto mode is reached at all.
+  const never = fakeStore({ consent: "never" });
+  const { reviewer } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(
+    await runApprovalGate({ ...base(never, []), input: { command: "git status" }, approvalMode: "auto", reviewer }),
+    { error: "denied by user" },
+  );
+  // An escalate entry on a read-only command sends it to the reviewer, which
+  // here cannot answer, so a human is asked.
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  let reviewed = false;
+  const asks = reviewerFor("not json");
+  asks.reviewer.generate = () => {
+    reviewed = true;
+    return Promise.resolve("not json");
+  };
+  const result = await runApprovalGate({
+    ...base(store, events),
+    input: { command: "cat a.txt" },
+    scopeKey: "/w+cat",
+    escalate: [{ tool: "Bash", scopes: ["cat"], tier: "hard" }],
+    approverReachable: true,
+    approvalMode: "auto",
+    reviewer: asks.reviewer,
+  });
+  assertEquals(result, null);
+  assertEquals(reviewed, true);
+  assertEquals(store.created.length, 1);
+  assertEquals(asks.recorded.length, 0);
+});
+
+Deno.test("approval gate (auto): a medium-risk answer without authorization opens the human gate, recording nothing", async () => {
+  const store = fakeStore({ decisions: ["deny"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor(
+    '{"outcome":"allow","risk_level":"medium","user_authorization":"low","rationale":"opens a relay"}',
+  );
+  const input = { command: "socat TCP-LISTEN:15432,fork TCP:db:5432" };
+  assertEquals(await runApprovalGate({ ...base(store, events), input, approvalMode: "auto", reviewer }), {
+    error: "denied by user",
+  });
+  assertEquals(store.created.length, 1);
+  assertEquals(events[0].type, "input.requested");
+  assertEquals(recorded.length, 0);
+});
+
+// needsApproval "human" (claw's awaitApproval): the call IS a question for the
+// team. In a channel session (read as unattended since #286) the policy used to
+// answer it with "allow", so every plan "approval" approved itself. It must
+// open a real request, and neither a sticky grant nor the auto-mode reviewer
+// may answer it.
+const humanBase = (store: ApprovalGateStore, events: AgentEvent[]) => ({
+  ...base(store, events),
+  toolName: "awaitApproval",
+  input: { what: "the plan" },
+  scopeKey: "",
+  unattended: true,
+  channelBound: true,
+  humanOnly: true,
+});
+
+Deno.test("approval gate (human): a channel session asks a person instead of allowing", async () => {
+  const store = fakeStore({ decisions: [null, "approve"] });
+  const events: AgentEvent[] = [];
+  assertEquals(await runApprovalGate(humanBase(store, events)), null);
+  assertEquals(store.created.map((c) => c.tool), ["awaitApproval"]);
+  assertEquals(events[0].type, "input.requested");
+});
+
+Deno.test("approval gate (human): the person's deny refuses it", async () => {
+  const store = fakeStore({ decisions: ["deny"] });
+  assertEquals(await runApprovalGate(humanBase(store, [])), { error: "denied by user" });
+});
+
+Deno.test("approval gate (human): a sticky 'always' does not answer it", async () => {
+  const store = fakeStore({ consent: "always", decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  assertEquals(await runApprovalGate(humanBase(store, events)), null);
+  assertEquals(store.created.length, 1, "a grant must not stand in for a new question");
+});
+
+Deno.test("approval gate (human): the auto-mode reviewer is never consulted", async () => {
+  const store = fakeStore({ decisions: ["approve"] });
+  const events: AgentEvent[] = [];
+  const { reviewer, recorded } = reviewerFor('{"outcome":"allow"}');
+  assertEquals(await runApprovalGate({ ...humanBase(store, events), approvalMode: "auto", reviewer }), null);
+  assertEquals(recorded.length, 0, "the reviewer decided a question meant for a person");
+  assertEquals(store.created.length, 1);
+});
+
+Deno.test("approval gate (human): with nobody to ask it is denied, not allowed", async () => {
+  const store = fakeStore();
+  const result = await runApprovalGate({ ...humanBase(store, []), channelBound: false, approverReachable: false });
+  assertEquals(result !== null, true, "an unanswerable approval must not read as approved");
+  assertEquals(store.created.length, 0);
+});
+
+Deno.test("approval gate (auto): the review context reaches the reviewer", async () => {
+  const store = fakeStore();
+  const events: AgentEvent[] = [];
+  const { reviewer } = reviewerFor('{"outcome":"allow"}');
+  let seen = "";
+  const capturing = {
+    ...reviewer,
+    generate: (_s: string, prompt: string) => {
+      seen = prompt;
+      return Promise.resolve('{"outcome":"allow"}');
+    },
+  };
+  assertEquals(
+    await runApprovalGate({
+      ...base(store, events),
+      input: { command: "python3 -m venv /w/.devx-tmp/venv" },
+      approvalMode: "auto",
+      reviewer: capturing,
+      reviewContext: { workspace: "/w", scratchDir: "/w/.devx-tmp", scratchIsTmpdir: true },
+    }),
+    null,
+  );
+  assertEquals(seen.includes("Workspace (the project's working tree; the agent's tools run here): /w"), true);
+  assertEquals(seen.includes("/w/.devx-tmp (TMPDIR, TMP and TEMP point here"), true);
+});
+
+Deno.test("consent keys: an 'always' for one command does not cover a command nested in it, a 'never' does", async () => {
+  const command = "ls $(git fetch)";
+  const call = (store: ApprovalGateStore) => ({
+    ...base(store, []),
+    input: { command },
+    scopeKey: deriveScopeKey("Bash", { command }, "/w"),
+    approvalTimeoutMs: 20,
+  });
+  assertEquals(await runApprovalGate(call(keyedStore({ "/w+ls": "always" }))), { error: "approval timed out" });
+  assertEquals(await runApprovalGate(call(keyedStore({ "/w+ls": "never" }))), { error: "denied by user" });
 });

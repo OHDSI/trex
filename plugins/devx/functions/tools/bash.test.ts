@@ -5,11 +5,21 @@
 // these tests stub that one seam and assert on the SQL Bash sends and on how
 // it renders the bridge's JSON row.
 import { assert, assertEquals, assertMatch, assertStringIncludes } from "jsr:@std/assert";
-import { BASH_DEFAULT_TIMEOUT_S, BASH_MAX_TIMEOUT_S, bashTool, truncateMiddle } from "./bash.ts";
+import { BASH_DEFAULT_TIMEOUT_S, BASH_MAX_TIMEOUT_S, bashScript, bashTool, truncateMiddle } from "./bash.ts";
+import { resetScratchCache } from "./scratch.ts";
 
 type Row = Record<string, unknown>;
 
-async function runWith(row: Row, args: Record<string, unknown>) {
+// Every run sets up the workspace's scratch dir, so the workspace is a
+// throwaway directory rather than a real path.
+const WORKSPACE = Deno.makeTempDirSync({ prefix: "devx-bash-test-" });
+globalThis.addEventListener("unload", () => {
+  try {
+    Deno.removeSync(WORKSPACE, { recursive: true });
+  } catch { /* already gone */ }
+});
+
+async function runWith(row: Row, args: Record<string, unknown>, workspacePath = WORKSPACE) {
   const sql: string[] = [];
   const original = (globalThis as any).Trex;
   (globalThis as any).Trex = {
@@ -26,7 +36,7 @@ async function runWith(row: Row, args: Record<string, unknown>) {
     }),
   };
   try {
-    const out = await bashTool.execute(args as any, { workspacePath: "/tmp" } as any);
+    const out = await bashTool.execute(args as any, { workspacePath } as any);
     return { out, sql };
   } finally {
     (globalThis as any).Trex = original;
@@ -108,4 +118,31 @@ Deno.test("Bash truncates huge output in the middle, keeping head and tail", asy
 
 Deno.test("truncateMiddle leaves short text alone", () => {
   assertEquals(truncateMiddle("short", 100), "short");
+});
+
+Deno.test("Bash runs every command with TMPDIR and friends in the workspace's scratch dir", async () => {
+  const script = bashScript('echo "$TMPDIR"', "/w/app");
+  const [first, second] = script.split("\n");
+  assertStringIncludes(first, "export TMPDIR='/w/app/.devx-tmp'");
+  assertStringIncludes(first, "TMP='/w/app/.devx-tmp' TEMP='/w/app/.devx-tmp' PIP_CACHE_DIR='/w/app/.devx-tmp/pip-cache'");
+  assertEquals(second, 'echo "$TMPDIR"');
+  const out = await new Deno.Command("sh", { args: ["-c", script], stdout: "piped" }).output();
+  assertEquals(new TextDecoder().decode(out.stdout).trim(), "/w/app/.devx-tmp");
+});
+
+Deno.test("Bash creates the scratch dir before the command runs", async () => {
+  const ws = await Deno.makeTempDir({ prefix: "devx-bash-scratch-" });
+  resetScratchCache();
+  try {
+    await runWith(okRow(), { command: "true" }, ws);
+    assertEquals((await Deno.stat(`${ws}/.devx-tmp`)).isDirectory, true);
+  } finally {
+    resetScratchCache();
+    await Deno.remove(ws, { recursive: true });
+  }
+});
+
+Deno.test("Bash's description tells the coder where temporary files go", () => {
+  assertStringIncludes(bashTool.description, "TMPDIR, TMP and TEMP point at the workspace's own scratch directory");
+  assertStringIncludes(bashTool.description, "not in /tmp");
 });

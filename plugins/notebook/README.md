@@ -132,6 +132,19 @@ await kernel.connect({
 })
 ```
 
+## Rich Output
+
+How HTML and SVG cell output is displayed:
+
+| Output | Display |
+|--------|---------|
+| Tables, styled pandas output, plain HTML, SVG charts | Inline, after sanitizing. Styles and SVG drawing elements are kept; scripts and inline event handlers are removed. |
+| HTML that contains a `<script>` or `<iframe>` (Plotly, Folium) | In a sandboxed frame with its own origin. Its scripts run, but cannot reach the page, its storage or the user's session. |
+| Jupyter widgets (`application/vnd.jupyter.widget-view+json`) | Not supported; the `text/plain` fallback is shown. |
+
+Links in framed output open in a new tab. Output that loads a library from a
+CDN needs network access.
+
 ## Import/Export
 
 ```tsx

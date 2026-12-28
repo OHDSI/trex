@@ -1,0 +1,21 @@
+# Copy of supabase/rust-postgres postgres-replication at the rev pinned in
+# ../../Cargo.toml, with one change to UPDATE decoding (see `unsent_columns` in
+# src/protocol.rs). Drop it once etl-lib reports unchanged TOAST columns itself.
+[package]
+name = "postgres-replication"
+version = "0.6.7"
+authors = ["Petros Angelatos <petrosagg@gmail.com>"]
+edition = "2018"
+description = "Protocol definitions for the Postgres logical replication protocol"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sfackler/rust-postgres"
+
+[dependencies]
+bytes = "1.0"
+memchr = "2.0"
+byteorder = "1.0"
+postgres-protocol = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+postgres-types = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+tokio-postgres = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b", features = ["runtime"] }
+futures-util = { version = "0.3", features = ["sink"] }
+pin-project-lite = "0.2"

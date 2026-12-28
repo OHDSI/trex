@@ -531,3 +531,25 @@ Deno.test("onCompact fires pre then post on the drop fallback too", async () => 
   assertEquals((out as { via: string }).via, "drop");
   assertEquals(phases, ["pre", "post"]);
 });
+
+Deno.test("flattenForSummary: an image tool result is rendered as its text plus a marker, never base64", () => {
+  const out = flattenForSummary([{
+    role: "tool",
+    content: [{
+      type: "tool-result",
+      toolCallId: "c",
+      toolName: "Read",
+      output: {
+        type: "content",
+        value: [{ type: "text", text: "mockup.png" }, {
+          type: "image-data",
+          data: "QUJD".repeat(5000),
+          mediaType: "image/png",
+        }],
+      },
+    }],
+  }]);
+  assert(out.includes("mockup.png"));
+  assert(out.includes("[image: image/png]"));
+  assert(!out.includes("QUJD"));
+});

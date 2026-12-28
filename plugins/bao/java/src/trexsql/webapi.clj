@@ -151,6 +151,12 @@
 (defn internal-error [message]
   (response 500 {:error "INTERNAL_ERROR" :message message}))
 
+(defn- unauthorized [message]
+  (response 401 {:error "UNAUTHORIZED" :message message}))
+
+(defn- forbidden [message]
+  (response 403 {:error "FORBIDDEN" :message message}))
+
 (defn unprocessable
   "422 — the request was understood but the cohort expression circe was
    asked to render is incomplete or invalid (e.g. missing StartWindow on
@@ -163,12 +169,24 @@
 (defn service-unavailable [message]
   (response 503 {:error "SERVICE_UNAVAILABLE" :message message}))
 
-(defn- parse-json [s]
-  (when (and s (not (str/blank? s)))
-    (try
-      (json/read-str s :key-fn keyword)
-      (catch Exception e
-        nil))))
+(defn- parse-json
+  "A request body as a map: the servlet has already parsed a JSON body, other
+   callers pass the text. nil when there is none or it is not valid JSON."
+  [body]
+  (if (map? body)
+    (not-empty body)
+    (when-not (str/blank? body)
+      (try
+        (json/read-str body :key-fn keyword)
+        (catch Exception _ nil)))))
+
+(defn- parse-id
+  "An integer given as a number or a numeric string, as a long; nil otherwise."
+  [v]
+  (cond
+    (integer? v) (when (<= Long/MIN_VALUE v Long/MAX_VALUE) (long v))
+    (and (string? v) (re-matches #"-?\d{1,18}" v)) (Long/parseLong v)
+    :else nil))
 
 (defn- java-map->clj [m]
   (cond
@@ -191,6 +209,19 @@
       (if (re-matches #"^\d.*" sanitized)
         (str "_" sanitized)
         sanitized))))
+
+(defn- find-source-key-by-database-code
+  "Key of the source whose cache is stored under database-code, or nil. Undoes
+   sanitize-database-code by trying the keys that could have produced the code;
+   a key mixing hyphens and underscores can't be recovered."
+  [database-code]
+  (let [unprefixed (str/replace database-code #"^_(?=\d)" "")]
+    (->> [database-code unprefixed]
+         (mapcat (fn [k] [k (str/replace k "_" "-")]))
+         distinct
+         (filter #(= database-code (sanitize-database-code %)))
+         (filter find-source-by-key)
+         first)))
 
 (defn- validate-database-code
   "Validate database-code for safe use. Returns nil if valid, error message if invalid."
@@ -284,10 +315,49 @@
 (defn- get-cache-path [cache-base-path database-code]
   (str cache-base-path "/" database-code ".db"))
 
+(defn- outside-cache-dir?
+  "Whether a cache file resolves, links included, to anywhere but directly in
+   the cache directory."
+  [^String cache-path ^File cache-file]
+  (not= (.getCanonicalFile (File. cache-path))
+        (.getParentFile (.getCanonicalFile cache-file))))
+
 ;; Files in the cache directory that are not dataset caches and must never be
 ;; offered for deletion: the job registry the status/jobs endpoints read, and
 ;; the FHIR server's live database, which merely happens to live here.
 (def ^:private protected-cache-files #{"_cache_jobs.db" "FHIR.db"})
+
+(defn- protected-cache? [database-code]
+  (contains? protected-cache-files (str database-code ".db")))
+
+(defn- check-database-code
+  "Error response when a request on source-key may not use database-code, or nil
+   when it may. A code other than the source's own names another cache, so it
+   takes the same access to the source that owns that one. :signed-in accepts
+   any dataset cache."
+  [source-key database-code access]
+  (let [validation-error (validate-database-code database-code)
+        cache-file (when-not validation-error
+                     (File. ^String (get-cache-path (get-cache-path-from-config) database-code)))]
+    (cond
+      validation-error
+      (bad-request validation-error)
+
+      (protected-cache? database-code)
+      (bad-request (str "Reserved database-code: " database-code))
+
+      (outside-cache-dir? (get-cache-path-from-config) cache-file)
+      (bad-request "Resolved path escapes the cache directory")
+
+      (or (= :signed-in access)
+          (= database-code (sanitize-database-code source-key))
+          (if-let [owner (find-source-key-by-database-code database-code)]
+            (identity/source-permitted? owner access)
+            (identity/source-admin?)))
+      nil
+
+      :else
+      (forbidden (str "No access to cache: " database-code)))))
 
 (defn- wal-file ^File [^File cache-file]
   (File. (str (.getAbsolutePath cache-file) ".wal")))
@@ -314,46 +384,12 @@
                                (.getName wal) (.getMessage e))))))
     deleted?))
 
-(defn- handle-create-cache [db source-key body params]
-  (let [source (find-source-by-key source-key)]
-    (if-not source
-      (not-found (str "Source not found: " source-key))
-      (let [request (parse-json body)]
-        (if-not request
-          (bad-request "Invalid JSON body")
-          (if (str/blank? (:schemaName request))
-            (bad-request "schemaName is required")
-            (let [database-code (or (:databaseCode request) (sanitize-database-code source-key))]
-              (if-let [validation-error (validate-database-code database-code)]
-                (bad-request validation-error)
-                (try
-                  (let [cache-path (or (:cachePath params) (get-cache-path-from-config))
-                        credentials (source->credentials source)
-                        vocab-schema (or (:vocabSchemaName request) (get-vocab-schema source))
-                        config-map (build-datamart-config database-code (:schemaName request) vocab-schema
-                                                          cache-path credentials request)
-                        validated-config (datamart/java-map->datamart-config config-map)]
-                    (when-let [error (datamart/validate-config validated-config)]
-                      (throw (IllegalArgumentException. ^String error)))
-                    ;; Dispatch the actual cache build to a background thread.
-                    ;; A full CDM batch copy takes 30s–minutes; HTTP callers
-                    ;; (the d2e dataset gateway) time out at 30s. Progress is
-                    ;; tracked in cache_generation_info — clients poll
-                    ;; GET /trexsql/<source-key>/cache/status to know when the
-                    ;; activeJob transitions to COMPLETE.
-                    (future
-                      (try
-                        (datamart/create-cache db validated-config nil)
-                        (catch Throwable t
-                          (log/error t (format "Async cache build failed for %s" database-code)))))
-                    (accepted {:success true
-                               :sourceKey source-key
-                               :databaseCode database-code
-                               :status "RUNNING"}))
-                  (catch IllegalArgumentException e
-                    (bad-request (.getMessage e)))
-                  (catch Exception e
-                    (internal-error (.getMessage e))))))))))))
+(declare create-cache-handler)
+
+(defn- handle-create-cache [db source-key body]
+  (if-let [request (parse-json body)]
+    (create-cache-handler {:db db :path-params {:source-key source-key} :body-params request})
+    (bad-request "Invalid JSON body")))
 
 ;; Status values written into _cache_jobs.cache_generation_info that mean the
 ;; job is no longer running. The status endpoint surfaces these as `lastJob`
@@ -388,25 +424,30 @@
     (if-not source
       (not-found (str "Source not found: " source-key))
       (let [database-code (or (:databaseCode params) (sanitize-database-code source-key))]
-        (if-let [validation-error (validate-database-code database-code)]
-          (bad-request validation-error)
-          (let [cache-path (or (:cachePath params) (get-cache-path-from-config))
+        (or (check-database-code source-key database-code :signed-in)
+          (let [cache-path (get-cache-path-from-config)
                 cache-file (File. ^String (get-cache-path cache-path database-code))
                 exists? (.exists cache-file)
                 ;; Auto-attach if the cache file exists but isn't currently
-                ;; attached to the main trex handle. After a restart the
+                ;; attached to the trex instance. After a restart the
                 ;; cache is detached until first use; without auto-attach
                 ;; here the frontend sees `cacheAttached:false`, maps to
                 ;; status='error', and refuses to fire any count/inclusion
-                ;; calls.
-                _ (when (and exists?
-                             (not (try (datamart/is-attached? db database-code)
-                                       (catch Exception _ false))))
-                    (try (db/attach-cache-file! db database-code cache-path)
-                         (catch Exception e
-                           (log/warn (format "auto-attach %s failed: %s"
-                                             database-code (.getMessage e))))))
-                attached? (try (datamart/is-attached? db database-code) (catch Exception _ false))
+                ;; calls. Runs on its own session: a preview can hold the
+                ;; shared one for longer than the ATTACH retry waits. The job
+                ;; lookup below stays on `db`, whose jobs DDL is memoized per
+                ;; connection.
+                attached? (try
+                            (db/with-request-session db
+                              (fn [session-db]
+                                (when (and exists?
+                                           (not (datamart/is-attached? session-db database-code)))
+                                  (db/attach-cache-file! session-db database-code cache-path))
+                                (datamart/is-attached? session-db database-code)))
+                            (catch Exception e
+                              (log/warn (format "auto-attach %s failed: %s"
+                                                database-code (.getMessage e)))
+                              false))
                 job-status (try (jobs/get-job-status db database-code) (catch Exception _ nil))
                 terminal? (and job-status
                                (contains? local-terminal-statuses (:status job-status)))
@@ -425,12 +466,21 @@
                  :activeJob (when (and summary (not terminal?)) summary)
                  :lastJob   (when (and summary terminal?) summary)})))))))
 
+(defn- readable-cache?
+  "Whether the caller may see the cache stored under database-code: any cache
+   for a source administrator, otherwise those of sources they may read."
+  [database-code]
+  (or (identity/source-admin?)
+      (when-let [owner (find-source-key-by-database-code database-code)]
+        (identity/source-permitted? owner :read))))
+
 (defn- handle-list-cache-jobs [db params]
   (try
     (let [status (:status params)
-          jobs (if status
-                 (jobs/list-jobs db :status status)
-                 (jobs/list-jobs db))]
+          jobs (filter (comp readable-cache? :database-code)
+                       (if status
+                         (jobs/list-jobs db :status status)
+                         (jobs/list-jobs db)))]
       (ok {:jobs (mapv (fn [job]
                          {:databaseCode (:database-code job)
                           :sourceKey (:source-key job)
@@ -451,24 +501,26 @@
    Deleting a dataset leaves its cache behind, and the per-source endpoints
    can't see those files — find-source-by-key returns nothing, so they answer
    404 and the bytes stay forever. Listing the directory is the only way to
-   surface them, so each entry reports whether a source still claims it."
-  [db params]
+   surface them, so each entry reports whether a source still claims it.
+   Callers who do not manage sources get the caches of sources they may read."
+  [db]
   (try
-    (let [cache-path (or (:cachePath params) (get-cache-path-from-config))
+    (let [cache-path (get-cache-path-from-config)
           dir (File. ^String cache-path)
           files (or (.listFiles dir) (make-array File 0))
           db-files (->> files
                         (filter #(.isFile ^File %))
                         (filter #(str/ends-with? (.getName ^File %) ".db"))
+                        (filter #(readable-cache? (str/replace (.getName ^File %) #"\.db$" "")))
                         (sort-by #(.getName ^File %)))]
-      (ok {:cachePath (.getAbsolutePath dir)
+      (ok {:cachePath (when (identity/source-admin?) (.getAbsolutePath dir))
            :files
            (mapv (fn [^File f]
                    (let [file-name (.getName f)
                          database-code (subs file-name 0 (- (count file-name) 3))
                          protected? (contains? protected-cache-files file-name)
                          source (when-not protected?
-                                  (try (find-source-by-key database-code)
+                                  (try (find-source-key-by-database-code database-code)
                                        (catch Exception _ nil)))]
                      {:fileName file-name
                       :databaseCode database-code
@@ -488,20 +540,27 @@
 (defn- handle-delete-cache-file
   "Delete a cache by its database code, whether or not a source still exists.
    This is the orphan cleanup path; the per-source DELETE can only reach caches
-   whose dataset is still registered."
-  [db database-code params]
+   whose dataset is still registered. Takes write access to the source that owns
+   the cache; an orphan is left to source administrators."
+  [db database-code]
   (if-let [validation-error (validate-database-code database-code)]
     (bad-request validation-error)
-    (if (contains? protected-cache-files (str database-code ".db"))
+    (cond
+      (protected-cache? database-code)
       (bad-request (str "Refusing to delete protected file: " database-code ".db"))
-      (let [cache-path (or (:cachePath params) (get-cache-path-from-config))
-            dir (File. ^String cache-path)
+
+      (not (or (identity/source-admin?)
+               (when-let [owner (find-source-key-by-database-code database-code)]
+                 (identity/source-permitted? owner :write))))
+      (forbidden (str "No access to cache: " database-code))
+
+      :else
+      (let [cache-path (get-cache-path-from-config)
             cache-file (File. ^String (get-cache-path cache-path database-code))]
         ;; validate-database-code already rejects separators, but resolve and
         ;; re-check the parent so nothing outside the cache directory can be
         ;; reached even if that pattern is ever loosened.
-        (if-not (= (.getCanonicalPath dir)
-                   (.getCanonicalPath (.getParentFile (.getCanonicalFile cache-file))))
+        (if (outside-cache-dir? cache-path cache-file)
           (bad-request "Resolved path escapes the cache directory")
           (if-not (.exists cache-file)
             (not-found (str "Cache file not found: " database-code ".db"))
@@ -527,8 +586,12 @@
     (if-not source
       (not-found (str "Source not found: " source-key))
       (let [database-code (or (:databaseCode params) (sanitize-database-code source-key))
-            job-status (try (jobs/get-job-status db database-code) (catch Exception _ nil))]
+            denied (check-database-code source-key database-code :write)
+            job-status (when-not denied
+                         (try (jobs/get-job-status db database-code) (catch Exception _ nil)))]
         (cond
+          denied denied
+
           (nil? job-status)
           (not-found (str "No cache job found for: " database-code))
 
@@ -547,10 +610,15 @@
     (if-not source
       (not-found (str "Source not found: " source-key))
       (let [database-code (or (:databaseCode params) (sanitize-database-code source-key))
-            cache-path (or (:cachePath params) (get-cache-path-from-config))
-            cache-file (File. ^String (get-cache-path cache-path database-code))]
-        (if-not (.exists cache-file)
+            denied (check-database-code source-key database-code :write)
+            cache-file (File. ^String (get-cache-path (get-cache-path-from-config) database-code))]
+        (cond
+          denied denied
+
+          (not (.exists cache-file))
           (not-found (str "Cache not found for source: " source-key))
+
+          :else
           (do
             (when (try (datamart/is-attached? db database-code) (catch Exception _ false))
               (try (datamart/detach-database! db database-code) (catch Exception _)))
@@ -571,7 +639,7 @@
           (bad-request "Invalid JSON body")
           (let [required-fields [:analysisSpecPath :cdmDatabaseSchema :workDatabaseSchema
                                  :outputPath :databaseName :envName :envBaseDir]
-                missing (filter #(str/blank? (get request %)) required-fields)]
+                missing (filter #(str/blank? (str (get request %))) required-fields)]
             (if (seq missing)
               (bad-request (str "Missing required fields: " (str/join ", " (map name missing))))
               (try
@@ -591,6 +659,12 @@
                 (catch Exception e
                   (internal-error (.getMessage e)))))))))))
 
+(defn- source-study-status
+  "Status of a study started on source-key, or nil."
+  [db source-key study-id]
+  (let [study (try (jobs/get-study-status db study-id) (catch Exception _ nil))]
+    (when (= source-key (:source-key study)) study)))
+
 (defn- handle-get-study-status [db source-key params]
   (let [source (find-source-by-key source-key)]
     (if-not source
@@ -598,7 +672,7 @@
       (let [study-id (:studyId params)]
         (if (str/blank? study-id)
           (bad-request "studyId parameter is required")
-          (let [study-status (try (jobs/get-study-status db study-id) (catch Exception _ nil))
+          (let [study-status (source-study-status db source-key study-id)
                 terminal? (and study-status
                                (contains? #{"COMPLETED" "FAILED" "CANCELLED"} (:status study-status)))
                 summary (when study-status (study-status->summary study-status))]
@@ -613,7 +687,7 @@
       (let [study-id (:studyId params)]
         (if (str/blank? study-id)
           (bad-request "studyId parameter is required")
-          (let [study-status (try (jobs/get-study-status db study-id) (catch Exception _ nil))]
+          (let [study-status (source-study-status db source-key study-id)]
             (cond
               (nil? study-status)
               (not-found (str "No study job found for: " study-id))
@@ -631,9 +705,10 @@
 (defn- handle-list-study-jobs [db params]
   (try
     (let [status (:status params)
-          studies (if status
-                    (jobs/list-study-jobs db :status status)
-                    (jobs/list-study-jobs db))]
+          studies (filter #(identity/source-permitted? (:source-key %) :read)
+                          (if status
+                            (jobs/list-study-jobs db :status status)
+                            (jobs/list-study-jobs db)))]
       (ok {:studies (mapv (fn [s]
                             {:studyId (:study-id s)
                              :sourceKey (:source-key s)
@@ -671,7 +746,7 @@
     (if-not request
       (bad-request "Invalid JSON body")
       (let [required-fields [:lockfilePath :envName :envBaseDir]
-            missing (filter #(str/blank? (get request %)) required-fields)]
+            missing (filter #(str/blank? (str (get request %))) required-fields)]
         (if (seq missing)
           (bad-request (str "Missing required fields: " (str/join ", " (map name missing))))
           (try
@@ -694,7 +769,7 @@
     (if (str/blank? base-dir)
       (bad-request "envBaseDir parameter is required")
       (try
-        (let [sql (format "SELECT * FROM hades_envs('%s')"
+        (let [sql (format "SELECT * FROM trex_hades_envs('%s')"
                           (clojure.string/replace base-dir "'" "''"))
               results (db/query db sql)]
           (ok {:environments (mapv (fn [^HashMap row]
@@ -760,9 +835,15 @@
       (not-found (str "Source not found: " source-key))
       (let [query (:query params)
             max-rows (try (Integer/parseInt (or (:maxRows params) "1000")) (catch Exception _ 1000))
-            database-code (or (:databaseCode params) (sanitize-database-code source-key))]
-        (if (str/blank? query)
+            database-code (or (:databaseCode params) (sanitize-database-code source-key))
+            denied (check-database-code source-key database-code :read)]
+        (cond
+          denied denied
+
+          (str/blank? query)
           (bad-request "query parameter is required")
+
+          :else
           (try
             (let [options-map (build-vocab-options db database-code max-rows)
                   clj-options (vocab/java-map->search-options options-map)
@@ -790,13 +871,13 @@
       ;; dataset is gone can still be listed and removed.
       (and (= source-key "cache") (= resource "files"))
       (case [method (some? action)]
-        ["GET" false] (handle-list-cache-files db params)
-        ["DELETE" true] (handle-delete-cache-file db action params)
+        ["GET" false] (handle-list-cache-files db)
+        ["DELETE" true] (handle-delete-cache-file db action)
         (not-found (str "Unknown cache files endpoint: " method " /cache/files")))
 
       (= resource "cache")
       (case [method action]
-        ["POST" nil] (handle-create-cache db source-key body params)
+        ["POST" nil] (handle-create-cache db source-key body)
         ["GET" "status"] (handle-get-cache-status db source-key params)
         ["DELETE" nil] (handle-delete-cache db source-key params)
         ["DELETE" "job"] (handle-cancel-cache-job db source-key params)
@@ -845,15 +926,15 @@
   (handle-list-cache-jobs db query-params))
 
 (defn- list-cache-files-handler
-  [{:keys [db query-params]}]
-  (handle-list-cache-files db query-params))
+  [{:keys [db]}]
+  (handle-list-cache-files db))
 
 (defn- delete-cache-file-handler
-  [{:keys [db path-params query-params]}]
-  (handle-delete-cache-file db (:database-code path-params) query-params))
+  [{:keys [db path-params]}]
+  (handle-delete-cache-file db (:database-code path-params)))
 
 (defn- create-cache-handler
-  [{:keys [db path-params body-params query-params]}]
+  [{:keys [db path-params body-params]}]
   (let [source-key (:source-key path-params)
         source (find-source-by-key source-key)]
     (if-not source
@@ -861,10 +942,9 @@
       (if (str/blank? (:schemaName body-params))
         (bad-request "schemaName is required")
         (let [database-code (or (:databaseCode body-params) (sanitize-database-code source-key))]
-          (if-let [validation-error (validate-database-code database-code)]
-            (bad-request validation-error)
+          (or (check-database-code source-key database-code :write)
             (try
-              (let [cache-path (or (:cachePath query-params) (get-cache-path-from-config))
+              (let [cache-path (get-cache-path-from-config)
                     credentials (source->credentials source)
                     vocab-schema (or (:vocabSchemaName body-params) (get-vocab-schema source))
                     config-map (build-datamart-config database-code (:schemaName body-params) vocab-schema
@@ -872,8 +952,10 @@
                     validated-config (datamart/java-map->datamart-config config-map)]
                 (when-let [error (datamart/validate-config validated-config)]
                   (throw (IllegalArgumentException. ^String error)))
-                ;; Dispatch the actual cache build to a background thread —
-                ;; see handle-create-cache for the rationale. Clients poll
+                ;; Dispatch the actual cache build to a background thread.
+                ;; A full CDM batch copy takes 30s–minutes; HTTP callers
+                ;; (the d2e dataset gateway) time out at 30s. Progress is
+                ;; tracked in cache_generation_info — clients poll
                 ;; cache/status until activeJob status hits COMPLETE.
                 (future
                   (try
@@ -1359,7 +1441,8 @@
     (if-not source
       (not-found (str "Source not found: " source-key))
       (let [{:keys [cohortDefinitionId conceptIds topN]} body-params
-            top-n (or topN 10)
+            top-n (if (nil? topN) 10 (parse-id topN))
+            concept-ids (when (sequential? conceptIds) (mapv parse-id conceptIds))
             cdm-schema (get-cdm-schema source)
             results-schema (get-results-schema source)
             credentials (source->credentials source)]
@@ -1369,6 +1452,13 @@
 
           (not (integer? cohortDefinitionId))
           (bad-request "cohortDefinitionId must be an integer")
+
+          (or (and (some? conceptIds) (not (sequential? conceptIds)))
+              (some nil? concept-ids))
+          (bad-request "conceptIds must be a list of integers")
+
+          (not (and top-n (pos? top-n)))
+          (bad-request "topN must be a positive integer")
 
           (str/blank? cdm-schema)
           (bad-request "CDM schema not configured for this source")
@@ -1438,7 +1528,7 @@
                                  (pg-query conn age-sql))
 
                       ;; Top conditions
-                      conditions-sql (if (and conceptIds (seq conceptIds))
+                      conditions-sql (if (seq concept-ids)
                                        (format
                                          "SELECT c.concept_name as characteristic, co2.condition_concept_id as concept_id,
                                                  COUNT(DISTINCT co2.person_id) as n
@@ -1450,7 +1540,7 @@
                                           GROUP BY c.concept_name, co2.condition_concept_id
                                           ORDER BY n DESC"
                                          results-schema cdm-schema cdm-schema cohort-id
-                                         (str/join "," (map str conceptIds)))
+                                         (str/join "," concept-ids))
                                        (format
                                          "SELECT c.concept_name as characteristic, co2.condition_concept_id as concept_id,
                                                  COUNT(DISTINCT co2.person_id) as n
@@ -1470,7 +1560,7 @@
                                        (pg-query conn conditions-sql))
 
                       ;; Top drugs
-                      drugs-sql (if (and conceptIds (seq conceptIds))
+                      drugs-sql (if (seq concept-ids)
                                   (format
                                     "SELECT c.concept_name as characteristic, de.drug_concept_id as concept_id,
                                             COUNT(DISTINCT de.person_id) as n
@@ -1482,7 +1572,7 @@
                                      GROUP BY c.concept_name, de.drug_concept_id
                                      ORDER BY n DESC"
                                     results-schema cdm-schema cdm-schema cohort-id
-                                    (str/join "," (map str conceptIds)))
+                                    (str/join "," concept-ids))
                                   (format
                                     "SELECT c.concept_name as characteristic, de.drug_concept_id as concept_id,
                                             COUNT(DISTINCT de.person_id) as n
@@ -1734,11 +1824,7 @@
                                  #(dissoc (identity/strip-untrusted %) "authorization"))
                          base extra proxy-timeouts)))
 
-(defn- unauthorized [message]
-  (response 401 {:error "UNAUTHORIZED" :message message}))
-
-(defn- forbidden [message]
-  (response 403 {:error "FORBIDDEN" :message message}))
+(defn- headless-upstream [] (System/getenv "BAO_HEADLESS_UPSTREAM_BASE"))
 
 (defn- agent-proxy-handler
   "Reverse-proxy the Pythia agent-proxy prefixes → the Pythia function on the
@@ -1755,7 +1841,9 @@
 
    With TREX_WEBAPI_AUTH=true (WebAPI hosting trex behind its own login) the
    caller must be a logged-in WebAPI user holding `trex:pythia`, and the
-   request is forwarded as that user — see vouched-forward."
+   request is forwarded as that user — see vouched-forward. Without it any
+   logged-in WebAPI user may call the agent. Only a WebAPI that has no sign-in
+   method at all (identity/security-disabled?) is served without a login."
   [request]
   (let [key @service-role-key
         vouching? (identity/webapi-auth-enabled?)
@@ -1764,7 +1852,7 @@
       (str/blank? key)
       (service-unavailable "Agent service_role key unavailable")
 
-      (and vouching? (nil? login))
+      (and (nil? login) (or vouching? (not (identity/security-disabled?))))
       (unauthorized "Sign in to WebAPI to use Pythia")
 
       (and vouching? (not (identity/permitted? "trex:pythia")))
@@ -1779,10 +1867,21 @@
             ;; instead of handing to the JSON encoder.
             body (normalize-proxy-body (:body request))
             remainder (or (get-in request [:path-params :path]) "")
+            headless? (str/starts-with? remainder "headless/")
+            headless-base (headless-upstream)
             upstream (assoc request :body body :uri (str "/" remainder))]
-        (if vouching?
+        (cond
+          headless?
+          (if (and vouching? (not (str/blank? headless-base))
+                   (re-matches #"headless/eve/v1/(info|health|session(/[a-zA-Z0-9_-]+(/(stream|cancel))?)?)" remainder))
+            (vouched-forward (assoc upstream :uri (subs remainder 8))
+                             headless-base key login {:relay-authorization? true})
+            (response 404 {:error "NOT_FOUND"}))
+
+          vouching?
           (vouched-forward upstream @agent-upstream-base key login
                            {:relay-authorization? true})
+          :else
           (let [auth (get-in request [:headers "authorization"])
                 extra (cond-> {"apikey" key}
                         (not (str/blank? auth)) (assoc "authorization" auth))]
@@ -1822,45 +1921,84 @@
 
 ;; Router
 
+(defn- access-granted? [access request]
+  (case access
+    :signed-in true
+    :source-admin (identity/source-admin?)
+    (:read :write) (identity/source-permitted? (get-in request [:path-params :source-key]) access)))
+
+(defn- wrap-access
+  "Enforce the :access a route declares. Runs on the request thread, before a
+   handler can move work elsewhere: WebAPI's security context is bound to it.
+
+     :read / :write  that access to the source in the path
+     :source-admin   may manage every source
+     :signed-in      any WebAPI user; the handler narrows the rest itself
+     :handler        the handler does its own check
+
+   A route that declares nothing is refused. Without any sign-in method in
+   WebAPI there are no users, and every route but the :handler ones is open."
+  [handler access]
+  (fn [request]
+    (cond
+      (= :handler access) (handler request)
+      (nil? access) (if (= :options (:request-method request))
+                      (handler request)
+                      (forbidden "Endpoint declares no access rule"))
+      (identity/security-disabled?) (handler request)
+      (nil? (identity/login request)) (unauthorized "Sign in to WebAPI to use trexsql")
+      (access-granted? access request) (handler request)
+      :else (forbidden (case access
+                         :source-admin "Missing permission write:source"
+                         (str "Missing " (name access) " access to source "
+                              (get-in request [:path-params :source-key])))))))
+
+(def ^:private access-middleware
+  {:name ::access
+   :compile (fn [{:keys [access]} _]
+              (fn [handler] (wrap-access handler access)))})
+
 (def routes
-  "WebAPI routes."
+  "WebAPI routes. Each endpoint states its :access, see wrap-access."
   (vec
     (concat
-      [["/cache/jobs" {:get {:handler list-cache-jobs-handler}}]
+      [["/cache/jobs" {:get {:handler list-cache-jobs-handler :access :signed-in}}]
        ;; Keyed by file rather than by source so orphaned caches, whose dataset
        ;; is already gone, can still be listed and reclaimed. Must stay ahead of
        ;; "/:source-key" so "cache" is not swallowed as a source key.
-       ["/cache/files" {:get {:handler list-cache-files-handler}}]
-       ["/cache/files/:database-code" {:delete {:handler delete-cache-file-handler}}]
-       ["/study/jobs" {:get {:handler list-study-jobs-handler}}]
-       ["/study/env" {:post {:handler setup-env-handler}}]
-       ["/study/envs" {:get {:handler list-envs-handler}}]
+       ["/cache/files" {:get {:handler list-cache-files-handler :access :signed-in}}]
+       ["/cache/files/:database-code" {:delete {:handler delete-cache-file-handler :access :signed-in}}]
+       ["/study/jobs" {:get {:handler list-study-jobs-handler :access :signed-in}}]
+       ["/study/env" {:post {:handler setup-env-handler :access :source-admin}}]
+       ["/study/envs" {:get {:handler list-envs-handler :access :source-admin}}]
        ["/:source-key"
-        ["/cache" {:post {:handler create-cache-handler}
-                   :delete {:handler delete-cache-handler}}]
-        ["/cache/status" {:get {:handler get-cache-status-handler}}]
-        ["/cache/count" {:post {:handler (queued-preview count-patients-handler)}}]
-        ["/cache/inclusion" {:post {:handler (queued-preview count-inclusion-handler)}}]
-        ["/cache/table1" {:post {:handler table1-handler}}]
-        ["/cache/job" {:delete {:handler cancel-cache-job-handler}}]
-        ["/study/execute" {:post {:handler execute-study-handler}}]
-        ["/study/status" {:get {:handler get-study-status-handler}}]
-        ["/study/cancel" {:delete {:handler cancel-study-handler}}]
-        ["/circe/execute" {:post {:handler execute-circe-handler}}]
-        ["/circe/render" {:post {:handler render-circe-handler}}]
-        ["/vocab/search" {:get {:handler search-vocab-handler}}]]
+        ["/cache" {:post {:handler create-cache-handler :access :write}
+                   :delete {:handler delete-cache-handler :access :write}}]
+        ;; Portals poll this for users who hold no role on the source yet.
+        ["/cache/status" {:get {:handler get-cache-status-handler :access :signed-in}}]
+        ["/cache/count" {:post {:handler (queued-preview count-patients-handler) :access :read}}]
+        ["/cache/inclusion" {:post {:handler (queued-preview count-inclusion-handler) :access :read}}]
+        ["/cache/table1" {:post {:handler table1-handler :access :read}}]
+        ["/cache/job" {:delete {:handler cancel-cache-job-handler :access :write}}]
+        ;; The request names server paths and schemas, so a source grant is not enough.
+        ["/study/execute" {:post {:handler execute-study-handler :access :source-admin}}]
+        ["/study/status" {:get {:handler get-study-status-handler :access :read}}]
+        ["/study/cancel" {:delete {:handler cancel-study-handler :access :write}}]
+        ["/circe/execute" {:post {:handler execute-circe-handler :access :write}}]
+        ["/circe/render" {:post {:handler render-circe-handler :access :read}}]
+        ["/vocab/search" {:get {:handler search-vocab-handler :access :read}}]]
        ;; Agent endpoints are reverse-proxied to the :8001 Pythia function
        ;; (see agent-proxy-handler). The catch-all "/agent/*path" covers
        ;; /agent/chat and /agent/chat/health. Both external prefixes in
        ;; agent-proxy-external-prefixes — /WebAPI/trex/pythia/* (canonical)
        ;; and /WebAPI/trexsql/agent/* (back-compat) — are normalized onto
        ;; this same internal route by trexsql.servlet/wrap-strip-context.
-       ["/agent/*path" {:handler agent-proxy-handler :no-doc true}]
+       ["/agent/*path" {:handler agent-proxy-handler :access :handler :no-doc true}]
        ;; Everything else under /WebAPI/trex/* (normalized onto /trex-proxy by
        ;; trexsql.servlet/wrap-strip-context) goes to the trex node as the
        ;; calling WebAPI user.
-       ["/trex-proxy" {:handler trex-proxy-handler :no-doc true}]
-       ["/trex-proxy/*path" {:handler trex-proxy-handler :no-doc true}]])))
+       ["/trex-proxy" {:handler trex-proxy-handler :access :handler :no-doc true}]
+       ["/trex-proxy/*path" {:handler trex-proxy-handler :access :handler :no-doc true}]])))
 
 (defn- create-proxy-handler [target-url]
   (fn [request]
@@ -1871,6 +2009,7 @@
     (mapcat
       (fn [[path-prefix target-url]]
         (let [handler {:handler (create-proxy-handler target-url)
+                       :access :signed-in
                        :no-doc true}]
           [[(str "/" path-prefix) handler]
            [(str "/" path-prefix "/*path") handler]]))
@@ -1882,7 +2021,8 @@
   (let [proxy-routes (build-proxy-routes (config/get-proxy-routes))
         all-routes (vec (concat proxy-routes routes))]
     (ring/ring-handler
-      (ring/router all-routes {:conflicts nil})
+      (ring/router all-routes {:conflicts nil
+                               :data {:middleware [access-middleware]}})
       (ring/create-default-handler
         {:not-found (constantly (not-found "Endpoint not found"))
          :method-not-allowed (constantly (response 405 {:error "METHOD_NOT_ALLOWED"

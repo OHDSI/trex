@@ -17,20 +17,17 @@ re-starts it on the same port. The cycle repeats several times. PASS = no
 returns a fresh server id (not "Error: ...").
 """
 import json
+from pathlib import Path
 
 
-
-def _start_payload(host: str, port: int) -> str:
-    """Minimal server config JSON. We don't need a real main_service —
-    we never actually hit it, we only care that the server binds the
-    port, listens, and then releases it cleanly on shutdown."""
+def _start_payload(host: str, port: int, tmp_path: Path) -> str:
+    """Boot a real main worker so the server reaches its listen loop."""
+    main = tmp_path / "index.ts"
+    main.write_text('Deno.serve(() => new Response("ok"));', encoding="utf-8")
     cfg = {
         "host": host,
         "port": port,
-        # main.ts under cwd; the start path normalizes it. The server
-        # tolerates a non-existent path enough to bind and listen for the
-        # short window before we call stop.
-        "main_service_path": "main.ts",
+        "main_service_path": str(main),
         "no_module_cache": True,
         # Short request_idle_timeout / graceful exit so stop returns fast.
         "graceful_exit_deadline_sec": 5,
@@ -39,14 +36,14 @@ def _start_payload(host: str, port: int) -> str:
     return json.dumps(cfg).replace("'", "''")
 
 
-def test_runtime_server_restart_same_port(node_factory):
+def test_runtime_server_restart_same_port(node_factory, tmp_path):
     """trex_runtime_start / stop / start on the same port works repeatedly."""
     node = node_factory(load_db=False, load_trexas=True)
 
     # High port to avoid CI collisions.
     port = 28291
     host = "127.0.0.1"
-    cfg_json = _start_payload(host, port)
+    cfg_json = _start_payload(host, port, tmp_path)
 
     for cycle in range(3):
         started = node.execute(
@@ -65,8 +62,7 @@ def test_runtime_server_restart_same_port(node_factory):
         )
 
         # Pull the server_id out of the response so we can stop *exactly*
-        # this server (the id includes a unix-second timestamp, so two
-        # back-to-back starts produce different ids).
+        # this server, even when cycles fall within the same second.
         # Format: "Trex server started: trex_<port>_<unixsec>"
         server_id = msg.split("Trex server started:", 1)[1].strip()
         assert server_id.startswith("trex_"), (
@@ -93,7 +89,7 @@ def test_runtime_server_restart_same_port(node_factory):
         )
 
 
-def test_runtime_stop_releases_port_for_external_bind(node_factory):
+def test_runtime_stop_releases_port_for_external_bind(node_factory, tmp_path):
     """After stop, the underlying TCP port is actually free.
 
     This is the load-bearing assertion for the fix: if the spawned tokio
@@ -105,7 +101,7 @@ def test_runtime_stop_releases_port_for_external_bind(node_factory):
 
     port = 28292
     host = "127.0.0.1"
-    cfg_json = _start_payload(host, port)
+    cfg_json = _start_payload(host, port, tmp_path)
 
     started = node.execute(
         f"SELECT trex_runtime_start_with_config('{cfg_json}')", timeout=120

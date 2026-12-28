@@ -104,7 +104,7 @@ function makeFakeDb(
 Deno.test("getAgentModelSelections: no rows configured returns null for every agent", async () => {
   const { sql } = makeFakeDb([]);
   const result = await getAgentModelSelections(USER, sql);
-  assertEquals(result, { devx: null, claw: null, d2esupport: null });
+  assertEquals(result, { devx: null, claw: null, d2esupport: null, triage: null });
 });
 
 Deno.test("setAgentModelSelection then getAgentModelSelections round-trips", async () => {

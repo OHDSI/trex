@@ -4,14 +4,14 @@ import { exportOutputs, StackOutputs } from "../shared/outputs";
 import { createNetworking } from "./networking";
 import { createPostgres } from "./postgres";
 import { createStorage } from "./storage";
-import { createSecrets } from "./secrets";
+import { requireStackSecrets } from "../shared/secrets";
 import { createContainerApps } from "./container-apps";
 
 export function deployAzure(config: DeployConfig) {
   const env = config.environment;
   const sizing = getSizing("azure", env);
 
-  const secrets = createSecrets();
+  const secrets = requireStackSecrets();
 
   const networking = createNetworking(env, config.region);
 
@@ -40,6 +40,7 @@ export function deployAzure(config: DeployConfig) {
     subnetId: networking.containerAppsSubnet.id,
     databaseUrl: postgres.connectionString,
     authSecret: secrets.authSecretPlain,
+    rootKey: secrets.rootKey,
     s3Endpoint: storage.s3Endpoint,
     s3AccessKey: storage.accessKey,
     s3BucketName: `trex-${env}-storage`,

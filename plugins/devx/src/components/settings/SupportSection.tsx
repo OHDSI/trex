@@ -4,9 +4,11 @@ import { Input } from "@/components/ui/input";
 import { Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useSupportSettings } from "@/hooks/useSupportSettings";
+import { isAdmin } from "@/lib/api";
 
 export function SupportSection() {
   const { userMap, allowlist, loading, saveMapping, removeMapping, addAllowed, removeAllowed } = useSupportSettings();
+  const canEdit = isAdmin();
   const [github, setGithub] = useState("");
   const [discord, setDiscord] = useState("");
   const [slackId, setSlackId] = useState("");
@@ -54,6 +56,7 @@ export function SupportSection() {
 
   return (
     <div className="space-y-8">
+      {!canEdit && <p className="text-sm text-muted-foreground">Only an administrator can change these settings.</p>}
       <section>
         <h3 className="text-base font-medium mb-1">Developer mapping</h3>
         <p className="text-sm text-muted-foreground mb-3">
@@ -64,7 +67,7 @@ export function SupportSection() {
             <div key={e.id} className="flex items-center gap-2 text-sm">
               <span className="w-48 truncate font-mono">{e.github_login}</span>
               <span className="w-48 truncate font-mono text-muted-foreground">{e.discord_user_id}</span>
-              <Button variant="ghost" size="icon" onClick={() => handleRemoveMapping(e.id)}>
+              <Button variant="ghost" size="icon" disabled={!canEdit} onClick={() => handleRemoveMapping(e.id)}>
                 <Trash2 className="h-4 w-4" />
               </Button>
             </div>
@@ -72,7 +75,7 @@ export function SupportSection() {
           <div className="flex items-center gap-2">
             <Input placeholder="github login" value={github} onChange={(e) => setGithub(e.target.value)} className="w-48" />
             <Input placeholder="discord user id" value={discord} onChange={(e) => setDiscord(e.target.value)} className="w-48" />
-            <Button onClick={addMapping}>Add</Button>
+            <Button disabled={!canEdit} onClick={addMapping}>Add</Button>
           </div>
         </div>
       </section>
@@ -87,7 +90,7 @@ export function SupportSection() {
             <div key={e.id} className="flex items-center gap-2 text-sm">
               <span className="w-48 truncate font-mono">{e.slack_user_id}</span>
               <span className="flex-1 truncate text-muted-foreground">{e.note}</span>
-              <Button variant="ghost" size="icon" onClick={() => handleRemoveAllowed(e.id)}>
+              <Button variant="ghost" size="icon" disabled={!canEdit} onClick={() => handleRemoveAllowed(e.id)}>
                 <Trash2 className="h-4 w-4" />
               </Button>
             </div>
@@ -95,7 +98,7 @@ export function SupportSection() {
           <div className="flex items-center gap-2">
             <Input placeholder="slack user id (U…)" value={slackId} onChange={(e) => setSlackId(e.target.value)} className="w-48" />
             <Input placeholder="note (optional)" value={slackNote} onChange={(e) => setSlackNote(e.target.value)} className="flex-1" />
-            <Button onClick={addSlack}>Add</Button>
+            <Button disabled={!canEdit} onClick={addSlack}>Add</Button>
           </div>
         </div>
       </section>

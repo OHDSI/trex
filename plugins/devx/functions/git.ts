@@ -45,6 +45,19 @@ export function pushSql(wsPath: string, remoteUrl: string, branch?: string): str
   return `SELECT * FROM trex_devx_git_push_branch('${escapeSql(wsPath)}', '${escapeSql(remoteUrl)}', '${escapeSql(branch)}')`;
 }
 
+/**
+ * devx-ext's trex_devx_git_diff answers a clean tree (and a git failure, via
+ * unwrap_or_default) with the literal "No changes" instead of "". Callers that
+ * test the diff for emptiness must see "" — otherwise a clean tree reads as an
+ * uncommitted change whose diff is the words "No changes".
+ */
+export const NO_CHANGES_SENTINEL = "No changes";
+
+export function normalizeUncommittedDiff(raw: string | null | undefined): string {
+  const s = raw ?? "";
+  return s.trim() === NO_CHANGES_SENTINEL ? "" : s;
+}
+
 class GitOps {
   private locks = new Map<string, Promise<void>>();
 
@@ -93,10 +106,12 @@ class GitOps {
     return JSON.parse(json);
   }
 
+  /** Uncommitted (staged + unstaged) diff; "" when there is none (see
+   * normalizeUncommittedDiff). */
   async diff(wsPath: string): Promise<string> {
     const json = await duckdb(`SELECT * FROM trex_devx_git_diff('${escapeSql(wsPath)}')`);
     const result = JSON.parse(json);
-    return result.diff;
+    return normalizeUncommittedDiff(result.diff);
   }
 
   async branchList(wsPath: string): Promise<{ current: string; branches: string[] }> {
@@ -166,6 +181,96 @@ class GitOps {
     await this.runGit(repoRoot, `git fetch ${remote} ${ref}`);
   }
 
+  // Fetch one branch INTO its remote-tracking ref. A bare `git fetch origin
+  // develop` moves refs/remotes/origin/develop only when the remote's
+  // configured refspec covers it — a single-branch clone of some feature
+  // branch does not, so the fetch "succeeds" while origin/develop stays where
+  // it was (or never exists). The explicit refspec always moves it.
+  async fetchBranch(repoRoot: string, remote: string, branch: string): Promise<void> {
+    validateBranchName(branch);
+    await this.runGit(repoRoot, `git fetch ${remote} +refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+  }
+
+  // Is a remote of this name configured at all? A repo created locally has
+  // none, and then there is no remote default branch to base work on.
+  async hasRemote(repoRoot: string, remote: string): Promise<boolean> {
+    try {
+      const out = await this.runGit(repoRoot, `git remote`);
+      return out.split("\n").map((r) => r.trim()).includes(remote);
+    } catch {
+      return false;
+    }
+  }
+
+  // Short hash and committer date (ISO 8601) of a commit, or null when the ref
+  // does not resolve. Tells the coder which code it is building on.
+  async commitSummary(repoRoot: string, ref: string): Promise<{ commit: string; date: string } | null> {
+    try {
+      const out = (await this.runGit(repoRoot, `git log -1 --format=%h|%cI ${ref}`)).trim();
+      const [commit, date] = out.split("|");
+      return commit && date ? { commit, date } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The best common ancestor of two refs, or null (unrelated histories, or a
+  // ref that does not resolve).
+  async mergeBase(repoRoot: string, a: string, b: string): Promise<string | null> {
+    try {
+      return (await this.runGit(repoRoot, `git merge-base ${a} ${b}`)).trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  // How many commits `to` has that `from` does not, or null when unknown.
+  async countCommits(repoRoot: string, from: string, to: string): Promise<number | null> {
+    try {
+      const out = (await this.runGit(repoRoot, `git rev-list --count ${from}..${to}`)).trim();
+      const n = Number(out);
+      return out !== "" && Number.isInteger(n) ? n : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Everything the working tree changes relative to `base` (a commit hash):
+  // the branch's commits AND uncommitted edits to tracked files. GitDiff alone
+  // shows only the uncommitted part, which is empty once the coder commits.
+  async diffFrom(wsPath: string, base: string): Promise<string> {
+    if (!/^[0-9a-f]{4,64}$/.test(base)) throw new Error(`Invalid base commit: "${base}"`);
+    // core.quotePath=false: non-ASCII paths stay verbatim, so findings on
+    // them match the diff (code_review_prompt.ts also unquotes).
+    return await this.runGit(wsPath, `git -c core.quotePath=false diff ${base}`);
+  }
+
+  // What commit `to` changed relative to commit `from` (committed content only).
+  async diffRange(wsPath: string, from: string, to: string): Promise<string> {
+    for (const c of [from, to]) {
+      if (!/^[0-9a-f]{4,64}$/.test(c)) throw new Error(`Invalid commit: "${c}"`);
+    }
+    return await this.runGit(wsPath, `git -c core.quotePath=false diff ${from} ${to}`);
+  }
+
+  // Untracked, not-ignored files — new files a diff against a commit omits.
+  async untrackedFiles(wsPath: string): Promise<string[]> {
+    const out = await this.runGit(wsPath, `git -c core.quotePath=false ls-files --others --exclude-standard`);
+    return out.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  }
+
+  // Tracked and untracked-but-not-ignored files whose basename is one of
+  // `names`, relative to `repoRoot`. Honours .gitignore, unlike a directory
+  // walk (target/, dist/, venv/ ...). Throws outside a git repo.
+  async listFilesNamed(repoRoot: string, names: readonly string[]): Promise<string[]> {
+    for (const n of names) {
+      if (!/^[A-Za-z0-9_.-]+$/.test(n)) throw new Error(`Invalid file name: "${n}"`);
+    }
+    const specs = names.flatMap((n) => [n, `*/${n}`]).join(" ");
+    const out = await this.runGit(repoRoot, `git -c core.quotePath=false ls-files -co --exclude-standard -- ${specs}`);
+    return [...new Set(out.split("\n").map((l) => l.trim()).filter((l) => l !== ""))];
+  }
+
   // Does this ref resolve in the repo? Used to tell "the fetch failed but we
   // still have a previously fetched copy of the base branch" from "there is no
   // base branch here at all" — the two need very different handling.
@@ -203,6 +308,17 @@ class GitOps {
     for (const candidate of ["develop", "main", "master"]) {
       if (await this.refExists(repoRoot, `refs/remotes/origin/${candidate}`)) return candidate;
     }
+    // Last resort, and the only network round trip here: a single-branch clone
+    // of a feature branch has neither origin/HEAD nor any of the candidates
+    // locally, but the remote itself still knows its default.
+    try {
+      const out = await this.runGit(repoRoot, `git ls-remote --symref origin HEAD`);
+      const m = out.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD$/m);
+      if (m) {
+        validateBranchName(m[1]);
+        return m[1];
+      }
+    } catch { /* no remote, or unreachable — fall through to the error */ }
     throw new Error(`could not determine the default branch of ${repoRoot} (no origin/HEAD and no origin/develop|main|master)`);
   }
 

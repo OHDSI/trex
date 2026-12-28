@@ -42,7 +42,7 @@ array):
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | string | Memory name, `^[a-z0-9][a-z0-9_]*$` — **no hyphens**. Becomes the Postgres schema `memory_<name>`, so it must be a valid unquoted schema identifier. |
-| `sources` | array | At least one source. Source names allow hyphens (`^[a-z0-9][a-z0-9_-]*$`) — a source is a namespace within the memory, not a schema identifier. |
+| `sources` | array | At least one source. Source names allow hyphens (`^[a-z0-9][a-z0-9_-]*$`) — a source is a namespace within the memory, not a schema identifier — and must be unique within the memory. Each source needs a `repo` or a `dir`. |
 | `sources[].repo` | string | Git source: repository URL to clone. |
 | `sources[].ref` | string | Git ref for a `repo` source. Default `main`. |
 | `sources[].dir` | string | Subdirectory within the repo (git source), or a path inside the plugin package (inline source — no `repo`). Sanitized against `..` traversal. |
@@ -70,7 +70,10 @@ The route is exempt from the standard session middleware at the function
 proxy; instead the worker itself requires an internal shared-secret bearer
 token (`GBRAIN_MEMORY_TOKEN`) on every request and fails closed when the
 token is unset. This is what the generated agent memory tools authenticate
-with. A wrong bearer gets a 401; an undeclared memory name a 404.
+with, so set `GBRAIN_MEMORY_TOKEN` on the host. A wrong bearer gets a 401; an
+undeclared memory name a 404. Agents reach the worker at
+`GBRAIN_MEMORY_INTERNAL_URL` (default
+`http://127.0.0.1:8001/plugins/trex/memory`).
 
 The deployment's Postgres must ship **pgvector** — provisioning a memory
 schema runs `CREATE EXTENSION vector`.
@@ -99,8 +102,9 @@ An [agent plugin](./agent-plugins) links to a declared memory by name via a
 ```
 
 - `mode` is `"read"` (default) or `"readwrite"`. Links are validated at boot
-  against the declared-memory allow-list; a link to an undeclared name is
-  dropped with a warning, not a boot failure.
+  against the declared-memory allow-list; an agent that links an undeclared
+  name is logged and skipped (not mounted), while the plugin's other agents
+  and the rest of the boot continue.
 - For each link, boot generates and stages namespaced tools into the agent's
   directory: `<name>_search`, `<name>_recall`, and `<name>_get_page` for all
   modes, plus `<name>_capture` for `readwrite` links — along with a

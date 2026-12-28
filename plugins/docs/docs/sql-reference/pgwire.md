@@ -16,14 +16,37 @@ Start the PostgreSQL wire protocol server.
 |-----------|------|-------------|
 | host | VARCHAR | Bind address |
 | port | INTEGER | Server port |
-| password | VARCHAR | Default connection password |
-| db_credentials | VARCHAR | JSON credentials for external databases |
+| password | VARCHAR | Password clients must present (SCRAM-SHA-256). Required — the server refuses to start with an empty password. |
+| db_credentials | VARCHAR | Base64-encoded JSON array describing external databases, or `''` for none (see below) |
 
-**Returns:** VARCHAR
+**Returns:** VARCHAR — a status message, or `Error: ...` (for example when a
+server is already running on that host and port).
 
 ```sql
-SELECT trex_pgwire_start('0.0.0.0', 5432, 'mypassword', '{}');
+SELECT trex_pgwire_start('0.0.0.0', 5432, 'mypassword', '');
 ```
+
+`db_credentials` decodes to an array of database entries:
+
+```json
+[
+  {
+    "id": "hana_db",
+    "dialect": "hana",
+    "host": "hana.internal",
+    "port": 39041,
+    "name": "HXE",
+    "credentials": [
+      {"userScope": "Admin", "username": "SYSTEM", "password": "..."}
+    ]
+  }
+]
+```
+
+When a client connects with a database name that matches an entry's `id`,
+statements are routed through the [hana extension](hana) for `dialect: "hana"`
+entries (using the `Admin` credential), and the session switches to that
+database for any other dialect.
 
 :::note
 `start_pgwire_server` is a deprecated alias for this function.
@@ -50,12 +73,16 @@ Update database credentials for the pgwire server at runtime.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| credentials | VARCHAR | JSON credentials object |
+| credentials | VARCHAR | New `db_credentials` value (base64-encoded JSON array, same format as in `trex_pgwire_start`) |
 
-**Returns:** VARCHAR
+The value replaces the `db_credentials` of **every** running pgwire server; it
+does not change the connection password.
+
+**Returns:** VARCHAR — `Database credentials updated for N server(s)`, or
+`Error: No servers are currently running`.
 
 ```sql
-SELECT trex_pgwire_set_credentials('{"default": {"password": "newpass"}}');
+SELECT trex_pgwire_set_credentials(to_base64('[{"id":"analytics","dialect":"duckdb"}]'::BLOB));
 ```
 
 :::note
@@ -66,7 +93,7 @@ SELECT trex_pgwire_set_credentials('{"default": {"password": "newpass"}}');
 
 Return the pgwire extension version.
 
-**Returns:** VARCHAR
+**Returns:** VARCHAR — e.g. `pgwire extension v0.1.0`.
 
 ```sql
 SELECT trex_pgwire_version();
@@ -83,7 +110,7 @@ Show status of all running pgwire servers.
 | hostname | VARCHAR | Server hostname |
 | port | VARCHAR | Server port |
 | uptime_seconds | VARCHAR | Server uptime |
-| has_credentials | VARCHAR | Whether credentials are configured |
+| has_credentials | VARCHAR | Whether `db_credentials` is non-empty |
 
 ```sql
 SELECT * FROM trex_pgwire_status();
@@ -98,13 +125,13 @@ psql -h localhost -p 5432 -U trex -d memory
 ```
 
 The default catalog is `memory`, so `-d memory` connects you to it. The
-username (`-U trex`) is accepted but not validated — `SimpleAuthSource` checks
-only the password.
+username (`-U trex`) is accepted but not validated — authentication is
+SCRAM-SHA-256 against the single password passed to `trex_pgwire_start`.
 
 ## Connection Pool & Session Pinning
 
 The pgwire server backs every client connection with a session from the shared
-[pool extension](#). Three behaviors are worth knowing:
+pool extension. Three behaviors are worth knowing:
 
 - **Default database.** Sessions inherit the pgwire process's default catalog at
   pool initialization time. With the default compose stack that catalog is

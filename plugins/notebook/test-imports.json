@@ -1,0 +1,6 @@
+{
+  "imports": {
+    "@/types/notebook": "./src/types/notebook.ts",
+    "@/types/ipynb": "./src/types/ipynb.ts"
+  }
+}

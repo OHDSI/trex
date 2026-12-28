@@ -656,9 +656,11 @@ pub(crate) fn arrow_type_to_pg_type(arrow_type: &duckdb::arrow::datatypes::DataT
         DataType::Int8 | DataType::Int16 => Type::INT2,
         DataType::Int32 => Type::INT4,
         DataType::Int64 => Type::INT8,
-        DataType::UInt8 | DataType::UInt16 => Type::INT2,
-        DataType::UInt32 => Type::INT4,
-        DataType::UInt64 => Type::INT8,
+        // Match arrow-pg's widened values, including u64 above i64::MAX.
+        DataType::UInt8 => Type::INT2,
+        DataType::UInt16 => Type::INT4,
+        DataType::UInt32 => Type::INT8,
+        DataType::UInt64 => Type::NUMERIC,
         DataType::Float16 | DataType::Float32 => Type::FLOAT4,
         DataType::Float64 => Type::FLOAT8,
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Type::NUMERIC,
@@ -1175,11 +1177,19 @@ pub(crate) fn encode_batches_safely(
     batches: Vec<RecordBatch>,
 ) -> Vec<PgWireResult<pgwire::messages::data::DataRow>> {
     match panic::catch_unwind(AssertUnwindSafe(|| {
-        batches
-            .into_iter()
-            .map(rebuild_record_batch_for_pg)
-            .flat_map(|rb| encode_recordbatch(header.clone(), rb))
-            .collect::<Vec<_>>()
+        let mut rows = Vec::new();
+        for batch in batches {
+            let batch = rebuild_record_batch_for_pg(batch);
+            for row in encode_recordbatch(header.clone(), batch) {
+                // arrow-pg advances only on success. Polling again after an
+                // error would collect the same failing row indefinitely.
+                if row.is_err() {
+                    return vec![row];
+                }
+                rows.push(row);
+            }
+        }
+        rows
     })) {
         Ok(rows) => rows,
         Err(p) => {
@@ -1607,6 +1617,20 @@ impl PgWireServerHandlers for TrexPgWireServerWithAuth {
     }
 }
 
+/// Env var supplying the pgwire password when the caller passes none (e.g. a
+/// SWARM_CONFIG `pgwire` entry without a `password` key). The compose stacks get
+/// it from `./secrets/derived.env`, written by trex-init (scripts/derive-secrets.ts),
+/// so no secret has to be hardcoded into SWARM_CONFIG.
+pub const PGWIRE_PASSWORD_ENV: &str = "TREX_PGWIRE_PASSWORD";
+
+/// The explicit password if non-empty, else the env value if non-empty.
+pub(crate) fn resolve_password(explicit: Option<&str>, env_value: Option<String>) -> Option<String> {
+    match explicit {
+        Some(p) if !p.is_empty() => Some(p.to_string()),
+        _ => env_value.filter(|v| !v.is_empty()),
+    }
+}
+
 pub fn start_pgwire_server_capi(
     host: String,
     port: u16,
@@ -1622,13 +1646,13 @@ pub fn start_pgwire_server_capi(
     // critical auth bypass, especially since the server is routinely bound to
     // a non-loopback address (e.g. 0.0.0.0 in the d2e compose config). Refuse
     // to start rather than silently exposing an open SQL endpoint.
-    let required_password = match password {
-        Some(p) if !p.is_empty() => p.to_string(),
-        _ => {
-            return Err(
-                "pgwire refuses to start without a password: authentication is mandatory"
-                    .to_string(),
-            )
+    let required_password = match resolve_password(password, std::env::var(PGWIRE_PASSWORD_ENV).ok()) {
+        Some(p) => p,
+        None => {
+            return Err(format!(
+                "pgwire refuses to start without a password: authentication is mandatory \
+                 (pass a password or set {PGWIRE_PASSWORD_ENV})"
+            ))
         }
     };
 
@@ -1637,6 +1661,7 @@ pub fn start_pgwire_server_capi(
     let server_host = host.clone();
     let server_port = port;
     let success_host = host.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
     let thread_handle = thread::Builder::new()
         .name(format!("pgwire-server-{}:{}", host, port))
@@ -1647,6 +1672,7 @@ pub fn start_pgwire_server_capi(
 
             let result = rt.block_on(async move {
                 let listener = TcpListener::bind(format!("{}:{}", server_host, server_port)).await?;
+                ready_tx.send(())?;
                 log_debug(&format!("Bound to {}:{}", server_host, server_port));
 
                 let worker_counter = std::sync::atomic::AtomicUsize::new(0);
@@ -1706,6 +1732,15 @@ pub fn start_pgwire_server_capi(
             result
         })
         .map_err(|e| format!("Failed to spawn server thread: {}", e))?;
+
+    // A successful start allows the caller to connect immediately. If the
+    // worker exits before binding, surface its error and leave no registry entry.
+    if ready_rx.recv().is_err() {
+        return Err(match thread_handle.join() {
+            Ok(Err(err)) => format!("Failed to start pgwire on {host}:{port}: {err}"),
+            _ => format!("pgwire worker exited before binding {host}:{port}"),
+        });
+    }
 
     let start_time = SystemTime::now();
     let server_handle = ServerHandle {

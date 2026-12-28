@@ -7,16 +7,20 @@ const config: Config = {
   tagline: "Distributed SQL Engine",
   favicon: "img/favicon.ico",
 
-  url: "http://localhost:8001",
-  baseUrl: "/plugins/trex/docs/",
+  // Served by trex under /plugins/trex/docs/ by default; the GitHub Pages
+  // build (.github/workflows/docs.yml) sets DOCS_URL and DOCS_BASE_URL.
+  url: process.env.DOCS_URL ?? "http://localhost:8001",
+  baseUrl: process.env.DOCS_BASE_URL ?? "/plugins/trex/docs/",
 
   markdown: {
     mermaid: true,
+    hooks: {
+      onBrokenMarkdownLinks: "warn",
+    },
   },
   themes: ["@docusaurus/theme-mermaid"],
 
   onBrokenLinks: "throw",
-  onBrokenMarkdownLinks: "warn",
 
   i18n: {
     defaultLocale: "en",
@@ -66,6 +70,11 @@ const config: Config = {
           sidebarId: "docsSidebar",
           position: "left",
           label: "Documentation",
+        },
+        {
+          href: "https://github.com/OHDSI/trex",
+          label: "GitHub",
+          position: "right",
         },
       ],
     },

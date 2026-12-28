@@ -11,7 +11,10 @@ use tokio::sync::oneshot;
 use crate::credential_mask;
 use crate::destination::DuckDbDestination;
 use crate::pipeline_registry::{self, PipelineMode, PipelineState};
-use crate::store::DuckDbStore;
+use crate::source;
+use crate::sql::{catalog_lock, extract_i64_scalar, extract_string_column};
+use crate::state::StateDb;
+use crate::store::{DuckDbStore, TargetPolicy};
 
 /// rustls 0.23+ requires a CryptoProvider be installed before any TLS handshake.
 /// Both `ring` and `aws-lc-rs` features are pulled in transitively (reqwest, etl-lib),
@@ -252,6 +255,7 @@ pub(crate) struct ParsedConnParams {
     pub password: Option<SecretString>,
     pub publication: String,
     pub schema_name: String,
+    pub resync: bool,
 }
 
 fn parse_pipeline_params(
@@ -290,6 +294,13 @@ fn parse_pipeline_params(
         .unwrap_or("public")
         .to_string();
 
+    let resync = match credential_mask::extract_param(connection_string, "resync") {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => false,
+        Some(v) => return Err(format!("invalid resync value '{v}': use true or false").into()),
+    };
+
     Ok(ParsedConnParams {
         host,
         port,
@@ -298,6 +309,7 @@ fn parse_pipeline_params(
         password,
         publication,
         schema_name,
+        resync,
     })
 }
 
@@ -361,6 +373,7 @@ fn start_pipeline(
         password,
         publication,
         schema_name,
+        resync,
     } = parsed;
 
     let masked_conn = credential_mask::mask_password(connection_string);
@@ -391,10 +404,12 @@ fn start_pipeline(
             &name_for_thread,
             connection_string,
             &schema_name,
+            resync,
             shutdown_rx,
         );
     }
 
+    let copies = mode != PipelineMode::CdcOnly;
     let table_sync_copy = match mode {
         PipelineMode::CdcOnly => etl_lib::config::TableSyncCopyConfig::SkipAllTables,
         _ => etl_lib::config::TableSyncCopyConfig::IncludeAllTables,
@@ -410,19 +425,16 @@ fn start_pipeline(
             rt.block_on(async move {
                 pipeline_registry::registry().update_state(&name, PipelineState::Starting);
 
-                let schemas = Arc::new(Mutex::new(HashMap::new()));
-                let destination =
-                    DuckDbDestination::new(name.clone(), schemas.clone());
-                let store = DuckDbStore::new(name.clone(), schemas);
-
                 // Source PG TLS cert validation: by default the trusted root
                 // store is empty, so only well-known CAs would pass — except
                 // etl-lib seeds an empty RootCertStore, meaning self-signed
                 // certs always fail. Operators can drop a PEM bundle at
-                // /etc/trexsql/etl_pg_ca.pem to extend trust (e.g. for private
-                // CAs or test fixtures with self-signed certs).
-                let trusted_root_certs =
-                    std::fs::read_to_string("/etc/trexsql/etl_pg_ca.pem").unwrap_or_default();
+                // /etc/trexsql/etl_pg_ca.pem, or the path in TREX_ETL_PG_CA_FILE,
+                // to extend trust (e.g. for private CAs or test fixtures with
+                // self-signed certs).
+                let ca_file = std::env::var("TREX_ETL_PG_CA_FILE")
+                    .unwrap_or_else(|_| "/etc/trexsql/etl_pg_ca.pem".to_string());
+                let trusted_root_certs = std::fs::read_to_string(ca_file).unwrap_or_default();
 
                 let pg_config = etl_lib::config::PgConnectionConfig {
                     host,
@@ -437,8 +449,48 @@ fn start_pipeline(
                     keepalive: None,
                 };
 
+                let prepared = async {
+                    let db = StateDb::open(&name)?;
+                    let request = source::Request {
+                        pipeline_name: &name,
+                        publication: &publication,
+                        copies,
+                        resync,
+                    };
+                    let prepared = source::prepare(&db, &pg_config, request).await?;
+                    Ok::<_, String>((db, prepared))
+                }
+                .await;
+                let (db, prepared) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        pipeline_registry::registry().set_error(&name, &e);
+                        return Err(e.into());
+                    }
+                };
+
+                let policy = match (copies, resync) {
+                    (false, _) => TargetPolicy::Attach,
+                    (true, false) => TargetPolicy::Create,
+                    (true, true) => TargetPolicy::Replace,
+                };
+                let schemas = Arc::new(Mutex::new(HashMap::new()));
+                let destination = DuckDbDestination::with_state(
+                    name.clone(),
+                    schemas.clone(),
+                    db.clone(),
+                    &prepared.tables,
+                );
+                let store = DuckDbStore::with_state(
+                    name.clone(),
+                    schemas,
+                    db,
+                    policy,
+                    &prepared.tables,
+                );
+
                 let pipeline_config = etl_lib::config::PipelineConfig {
-                    id: 1,
+                    id: prepared.pipeline_id,
                     publication_name: publication,
                     pg_connection: pg_config,
                     batch: etl_lib::config::BatchConfig {
@@ -543,6 +595,7 @@ fn start_copy_only_pipeline(
     name_for_thread: &str,
     connection_string: &str,
     schema_name: &str,
+    resync: bool,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let pipeline_name = name.to_string();
@@ -586,6 +639,13 @@ fn start_copy_only_pipeline(
                     extract_string_column(&batches, "table_name")
                 };
 
+                let state = StateDb::open(&pipeline_name)?;
+                if !resync {
+                    for table in &tables {
+                        state.check_target(&schema, table)?;
+                    }
+                }
+
                 let mut had_error = false;
                 for table in &tables {
                     match shutdown.try_recv() {
@@ -613,7 +673,7 @@ fn start_copy_only_pipeline(
                     if let Err(e) = trex_pool_client::session_execute(session_id, &ensure_schema_sql) {
                         eprintln!("etl: create schema error for '{}': {}", schema, e);
                     }
-                    match trex_pool_client::session_execute(session_id, &copy_sql) {
+                    match copy_table(session_id, &state, &schema, table, &copy_sql) {
                         Ok(_) => {
                             let count_sql = build_count_table_sql(&schema, table);
                             let row_count = trex_pool_client::session_execute(session_id, &count_sql)
@@ -678,11 +738,39 @@ fn start_copy_only_pipeline(
     Ok(format!("Pipeline '{}' started (copy_only)", name))
 }
 
-/// Strip ETL-specific keys (publication, schema) from a libpq-style connection
+/// Replaces one target table with a new copy and records who created it.
+fn copy_table(
+    session_id: u64,
+    state: &StateDb,
+    schema: &str,
+    table: &str,
+    copy_sql: &str,
+) -> Result<(), String> {
+    let execute = |sql: &str| trex_pool_client::session_execute(session_id, sql).map(|_| ());
+    let drop_sql = format!(
+        "DROP TABLE IF EXISTS \"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        table.replace('"', "\"\"")
+    );
+    execute("BEGIN")?;
+    let result = execute(&drop_sql)
+        .and_then(|_| execute(copy_sql))
+        .and_then(|_| {
+            let _guard = catalog_lock();
+            state.claim_target(&execute, schema, table, None)?;
+            execute("COMMIT")
+        });
+    if result.is_err() {
+        let _ = execute("ROLLBACK");
+    }
+    result
+}
+
+/// Strip ETL-specific keys (publication, schema, resync) from a libpq-style connection
 /// string. The DuckDB postgres scanner forwards the conn string to libpq, which
 /// rejects unknown keys with `invalid connection option "<key>"`.
 fn strip_non_libpq_params(conn_str: &str) -> String {
-    const STRIP_KEYS: &[&str] = &["publication", "schema"];
+    const STRIP_KEYS: &[&str] = &["publication", "schema", "resync"];
 
     let mut result = String::with_capacity(conn_str.len());
     let mut remaining = conn_str;
@@ -741,45 +829,6 @@ fn strip_non_libpq_params(conn_str: &str) -> String {
     }
 
     result.trim().to_string()
-}
-
-/// Extract all values from a named VARCHAR column across Arrow RecordBatches.
-fn extract_string_column(batches: &[trex_pool_client::arrow_array::RecordBatch], column: &str) -> Vec<String> {
-    use trex_pool_client::arrow_array::Array;
-    use trex_pool_client::arrow_array::cast::AsArray;
-
-    let mut result = Vec::new();
-    for batch in batches {
-        if let Some(col_idx) = batch.schema().index_of(column).ok() {
-            let array = batch.column(col_idx).as_string::<i32>();
-            for i in 0..array.len() {
-                if !array.is_null(i) {
-                    result.push(array.value(i).to_string());
-                }
-            }
-        }
-    }
-    result
-}
-
-/// Extract a single i64 scalar from the first column of the first row.
-fn extract_i64_scalar(batches: &[trex_pool_client::arrow_array::RecordBatch]) -> Option<i64> {
-    let batch = batches.first()?;
-    if batch.num_rows() == 0 || batch.num_columns() == 0 {
-        return None;
-    }
-    let col = batch.column(0);
-    // Try common integer/count types
-    if let Some(arr) = col.as_any().downcast_ref::<trex_pool_client::arrow_array::Int64Array>() {
-        return Some(arr.value(0));
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<trex_pool_client::arrow_array::Int32Array>() {
-        return Some(arr.value(0) as i64);
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<trex_pool_client::arrow_array::UInt64Array>() {
-        return Some(arr.value(0) as i64);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -957,6 +1006,16 @@ mod tests {
         assert!(p.password.is_none());
         assert_eq!(p.publication, "p");
         assert_eq!(p.schema_name, "public");
+    }
+
+    #[test]
+    fn parse_params_resync() {
+        let resync = |conn: &str| parse_pipeline_params(conn, &PipelineMode::CopyAndCdc);
+        assert!(!resync("host=h publication=p").unwrap().resync);
+        assert!(!resync("host=h publication=p resync=false").unwrap().resync);
+        assert!(resync("host=h publication=p resync=true").unwrap().resync);
+        assert!(resync("host=h publication=p resync=maybe").is_err());
+        assert!(!strip_non_libpq_params("host=h resync=true").contains("resync"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // Tests for the request-handling shell (mount stripping, admin endpoints).
 import { assertEquals } from "std/assert/mod.ts";
+import { SignJWT } from "jose";
 import { handle, shutdownForTests } from "../functions/app.ts";
 import { resetConfigForTests } from "../functions/config.ts";
 import { closePoolForTests } from "../functions/db.ts";
@@ -62,19 +63,67 @@ Deno.test("admin ready reflects schema cache availability", async () => {
   }
 });
 
-Deno.test("admin config dumps the effective config with the secret redacted", async () => {
-  Deno.env.set("PGRST_JWT_SECRET", "reallyreallyreallyreallyverysafe");
-  Deno.env.set("PGRST_DB_MAX_ROWS", "123");
+const SECRET = "reallyreallyreallyreallyverysafe";
+
+function getAdminConfig(token?: string, mount = "/postgrest"): Promise<Response> {
+  return handle(
+    new Request(`http://localhost${mount}/admin/config`, {
+      headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+    }),
+  );
+}
+
+function signToken(claims: Record<string, unknown>, secret = SECRET): Promise<string> {
+  return new SignJWT(claims).setProtectedHeader({ alg: "HS256" }).sign(new TextEncoder().encode(secret));
+}
+
+Deno.test("admin config requires the service role or an admin", async () => {
+  Deno.env.set("PGRST_JWT_SECRET", SECRET);
+  Deno.env.set("PGRST_DB_ANON_ROLE", "anon");
+  const cases: [string, string | undefined, number][] = [
+    ["no token", undefined, 401],
+    ["invalid token", "garbage", 401],
+    ["other key", await signToken({ role: "service_role" }, "another-secret-of-sufficient-size"), 401],
+    ["anon", await signToken({ role: "anon" }), 401],
+    ["authenticated", await signToken({ role: "authenticated" }), 403],
+    ["non-admin user", await signToken({ role: "authenticated", app_metadata: { trex_role: "user" } }), 403],
+    ["service role", await signToken({ role: "service_role" }), 200],
+    ["admin user", await signToken({ role: "authenticated", app_metadata: { trex_role: "admin" } }), 200],
+  ];
   try {
-    const res = await handle(new Request("http://localhost/plugins/trex/postgrest/admin/config"));
+    for (const mount of ["/postgrest", "/plugins/trex/postgrest"]) {
+      for (const [name, token, status] of cases) {
+        const res = await getAdminConfig(token, mount);
+        const body = await res.json();
+        assertEquals(res.status, status, `${mount}: ${name}`);
+        assertEquals("dbSchemas" in body, status === 200, `${mount}: ${name}`);
+      }
+    }
+  } finally {
+    Deno.env.delete("PGRST_JWT_SECRET");
+    Deno.env.delete("PGRST_DB_ANON_ROLE");
+    await cleanup();
+  }
+});
+
+Deno.test("admin config dumps the effective config with secrets redacted", async () => {
+  Deno.env.set("PGRST_JWT_SECRET", SECRET);
+  Deno.env.set("PGRST_DB_MAX_ROWS", "123");
+  Deno.env.set("PGRST_APP_SETTINGS_api_token", "app-value");
+  try {
+    const res = await getAdminConfig(await signToken({ role: "service_role" }));
     assertEquals(res.status, 200);
-    const body = await res.json();
+    const text = await res.text();
+    assertEquals(text.includes(SECRET) || text.includes("app-value"), false);
+    const body = JSON.parse(text);
     assertEquals(body.jwtSecret, "<redacted>");
+    assertEquals(body.appSettings, { api_token: "<redacted>" });
     assertEquals(body.dbMaxRows, 123);
     assertEquals(body.dbChannelEnabled, false);
   } finally {
     Deno.env.delete("PGRST_JWT_SECRET");
     Deno.env.delete("PGRST_DB_MAX_ROWS");
+    Deno.env.delete("PGRST_APP_SETTINGS_api_token");
     await cleanup();
   }
 });

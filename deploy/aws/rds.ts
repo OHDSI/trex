@@ -19,9 +19,15 @@ export function createRds(
     subnetIds,
   });
 
+  const parameters = new aws.rds.ParameterGroup(`trex-${env}-postgres`, {
+    family: "postgres16",
+    parameters: [{ name: "rds.logical_replication", value: "1", applyMethod: "pending-reboot" }],
+  });
+
   const instance = new aws.rds.Instance(`trex-${env}-db`, {
     engine: "postgres",
     engineVersion: "16",
+    parameterGroupName: parameters.name,
     instanceClass: sizing.dbInstanceClass,
     allocatedStorage: sizing.dbStorageGb,
     storageType: "gp3",

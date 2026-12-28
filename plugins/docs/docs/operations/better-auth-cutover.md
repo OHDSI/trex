@@ -45,12 +45,12 @@ named rather than cited by line, because line numbers into a migration drift
 every time a comment is added to it. What discards them is the runner submitting the file
 as one simple query, leaving atomicity to Postgres's implicit transaction over
 it: `execute_migrations_in_schema`'s Postgres branch
-(`plugins/migration/src/lib.rs:829-845`) issues no `BEGIN` — see its comment,
+(`plugins/migration/src/lib.rs:839-870`) issues no `BEGIN` — see its comment,
 "Postgres handles transactions internally via postgres_execute". So a V17 that
 aborts in normal operation has applied none of itself and written no history
 row.
 
-> Do not "correct" that to the explicit `BEGIN`/`COMMIT` at `lib.rs:388-406`.
+> Do not "correct" that to the explicit `BEGIN`/`COMMIT` at `lib.rs:390-407`.
 > That is the sibling function `execute_migrations`, reached from
 > `trex_migration_run`; `core/schema` goes through `trex_migration_run_schema`
 > and never takes it. Two reviews have now confused the pair, which is why the

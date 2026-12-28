@@ -1,5 +1,6 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition } from "./types.ts";
+import { hasChat, noChatError } from "./chat_scope.ts";
 
 export const compactContextTool: ToolDefinition<{ reason?: string }> = {
   name: "CompactContext",
@@ -16,6 +17,9 @@ export const compactContextTool: ToolDefinition<{ reason?: string }> = {
   modifiesState: true,
 
   async execute(args, ctx) {
+    // Compaction summarizes devx.messages of the chat; without one there is
+    // no stored history to compact.
+    if (!hasChat(ctx)) return noChatError("CompactContext");
     // Fetch messages for this chat
     const msgResult = await ctx.sql(
       `SELECT id, role, content FROM devx.messages

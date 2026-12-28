@@ -17,10 +17,17 @@ import { subscribe } from "./stream.ts";
 import { deriveScopeKey, touchedPaths } from "./scope-key.ts";
 import { type EscalateList } from "./approval-policy.ts";
 import { runApprovalGate } from "./approval-gate.ts";
-import { resolveReviewerModel, reviewerGenerate } from "./auto-review.ts";
+import { resolveReviewerModel, reviewerGenerate, scratchDirFor, skillScriptRoots } from "./auto-review.ts";
 import { TRUNCATION_HEADER_OVERHEAD, truncateMiddle } from "./context/truncate.ts";
 import type { ContextConfig } from "./context/budget.ts";
 import { partitionTools } from "./context/toolsplit.ts";
+import {
+  createMediaStash,
+  type MediaStash,
+  mediaToModelOutput,
+  modelAcceptsImages,
+  resolveMediaResult,
+} from "./tool-media.ts";
 import { type SpawnCapabilities, WAIT_DEFAULT_MS, WAIT_MAX_MS } from "./spawn.ts";
 
 // Re-exported: the gate itself now lives in approval-gate.ts (shared with the
@@ -107,6 +114,12 @@ export interface ToolBuildCtx {
   // See runner.ts's RunTurnOpts.approvalMode.
   approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
+  // Which skills this turn has already loaded (see createSkillLoadTracker).
+  // runner.ts makes one per turn so mid-turn compaction can forget the loads
+  // it summarized away; absent, skillTool makes its own, which is the same
+  // thing whenever buildSdkTools runs once per turn (it does: runner.ts and
+  // /chat each build the tool set once per turn).
+  skillLoads?: SkillLoadTracker;
 }
 
 export function buildSystemPrompt(agent: LoadedAgent, metadata?: unknown): string {
@@ -158,6 +171,7 @@ function authoredTool(
   isAuthored: boolean,
   workspace: string | undefined,
   lock: ToolLock,
+  media: MediaStash,
 ): any {
   const schema = isZodSchema(def.inputSchema) ? def.inputSchema : jsonSchema(def.inputSchema);
   if (def.clientOnly) {
@@ -165,13 +179,19 @@ function authoredTool(
     // finishReason "tool-calls" — the frontend renders it (proposal cards).
     return tool({ description: def.description, inputSchema: schema });
   }
+  // Image results (tool-media.ts): images wait in the turn's shared `media`
+  // stash, keyed by toolCallId, for toModelOutput; the tool's own result
+  // becomes text before anything else (hooks, the step store, clients, the
+  // cap) sees it.
   return tool({
     description: def.description,
     inputSchema: schema,
+    toModelOutput: mediaToModelOutput(media),
     // ai hands every execute the turn's abortSignal; the gate below honours it
     // so a cancelled turn stops waiting for a decision that can no longer
     // drive anything (the cancel route also denies the request outright).
-    execute: async (input: unknown, options?: { abortSignal?: AbortSignal }) => {
+    execute: async (input: unknown, options?: { abortSignal?: AbortSignal; toolCallId?: string }) => {
+      let effectiveInput = input;
       if (def.needsApproval) {
         // `workspace` (resolved once per buildSdkTools call, below) keys the
         // STORED consent row — a grant for one app must not silently cover
@@ -190,8 +210,18 @@ function authoredTool(
           unattended: ctx.unattended,
           channelBound: ctx.channelBound,
           approverReachable: ctx.approverReachable,
+          humanOnly: def.needsApproval === "human",
           approvalMode: ctx.approvalMode,
           toolDescription: typeof def.description === "string" ? def.description : undefined,
+          reviewContext: {
+            workspace,
+            scratchDir: scratchDirFor(workspace, ctx.agent?.config?.scratchDir),
+            // AgentConfig.scratchDir's contract: the agent's own shell tool
+            // points TMPDIR/TMP/TEMP at it.
+            scratchIsTmpdir: true,
+            agentDir: ctx.agent?.dir,
+            scriptRoots: ctx.agent ? skillScriptRoots(ctx.agent) : undefined,
+          },
           // Always offered: the gate reads the session's mode when it runs,
           // so switching auto on mid-turn reaches this turn. The model is
           // resolved only when a review actually happens.
@@ -206,13 +236,15 @@ function authoredTool(
           approvalPollMs: ctx.approvalPollMs,
           approvalTimeoutMs: ctx.approvalTimeoutMs,
           signal: options?.abortSignal,
+          onRuleAllowed: (inputToRun) => {
+            effectiveInput = inputToRun;
+          },
         });
         if (refusal) return refusal;
       }
       // Hooks come from ctx.agent.config, so a subagent turn runs the
       // SUBAGENT's hooks — same posture as filterTools at depth 1.
       const cfg = ctx.agent?.config;
-      let effectiveInput = input;
       if (cfg?.onToolCall) {
         // A configured hook with no hookCtx available is a caller wiring
         // bug, not a hook failure — throw loudly (same posture as
@@ -241,7 +273,7 @@ function authoredTool(
       // frees: the turn is over, and a state-changing tool would otherwise
       // run after the user stopped it.
       const signal = options?.abortSignal;
-      const result = await lock.run(def.modifiesState === true, () => {
+      const rawResult = await lock.run(def.modifiesState === true, () => {
         if (signal?.aborted) {
           throw new Error(`agents: ${name} not run — the turn was aborted (${String(signal.reason ?? "aborted")})`);
         }
@@ -273,6 +305,12 @@ function authoredTool(
         });
       });
 
+      const result = resolveMediaResult(rawResult, {
+        acceptsImages: modelAcceptsImages(ctx.model),
+        toolCallId: options?.toolCallId,
+        stash: media,
+      });
+
       // Task 10: record which paths this call actually touched — AFTER
       // def.execute returned and only on success, never for a call the gate
       // above denied (those never reach here). A result shaped {error} means
@@ -296,8 +334,16 @@ function authoredTool(
           throw new Error("agents: onToolResult hook configured but no request context (hookCtx) available");
         }
         try {
-          return await cfg.onToolResult({ name, input: effectiveInput, result }, ctx.hookCtx);
+          const rewritten = await cfg.onToolResult({ name, input: effectiveInput, result }, ctx.hookCtx);
+          // A hook that replaced the result decided what the model sees; an
+          // image it never saw must not ride along. One that only added to
+          // the text (a PostToolUse note) keeps it.
+          const kept = rewritten === result ||
+            (typeof rewritten === "string" && typeof result === "string" && rewritten.includes(result));
+          if (!kept && options?.toolCallId) media.delete(options.toolCallId);
+          return rewritten;
         } catch (err) {
+          if (options?.toolCallId) media.delete(options.toolCallId);
           // Fail closed for the same reason as onToolCall: a result rewriter
           // that failed must not pass the raw result through as if it had
           // been inspected.
@@ -309,22 +355,73 @@ function authoredTool(
   });
 }
 
+/**
+ * Per-turn record of the skills already loaded, so a second load of the same
+ * skill in the SAME turn can point back at the first result instead of
+ * re-sending the whole document. Only within a turn: history.ts cuts older
+ * turns' tool outputs down (staleToolOutputChars), so a later turn that loads
+ * a skill again genuinely needs the full text. Mid-turn compaction summarizes
+ * older steps of this turn too, which is what forgetToolCalls is for.
+ */
+export interface SkillLoadTracker {
+  /** The earlier load of this exact content in this turn, if the model can still see it. */
+  previous(name: string, content: string): { toolCallId?: string } | undefined;
+  record(name: string, content: string, toolCallId?: string): void;
+  /** Called with the tool calls a mid-turn compaction replaced by its summary. */
+  forgetToolCalls(ids: Iterable<string>): void;
+}
+
+export function createSkillLoadTracker(): SkillLoadTracker {
+  const loads = new Map<string, { content: string; toolCallId?: string }>();
+  return {
+    previous(name, content) {
+      const prev = loads.get(name);
+      return prev && prev.content === content ? { toolCallId: prev.toolCallId } : undefined;
+    },
+    record(name, content, toolCallId) {
+      loads.set(name, { content, toolCallId });
+    },
+    forgetToolCalls(ids) {
+      const gone = new Set(ids);
+      for (const [name, load] of loads) {
+        // A load without a call id cannot be matched, so any compaction drops it.
+        if (load.toolCallId === undefined || gone.has(load.toolCallId)) loads.delete(name);
+      }
+    },
+  };
+}
+
 function skillTool(ctx: ToolBuildCtx): any {
   const { skills } = ctx.agent;
+  const loads = ctx.skillLoads ?? createSkillLoadTracker();
   return tool({
     description: `Load a skill (an on-demand procedure) by name and follow it. Available skills:\n` +
-      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n"),
+      skills.map((s) => `- ${s.name}: ${s.description}`).join("\n") +
+      `\nA skill loaded earlier in this same turn is still in your context: re-read that result instead of loading it again.`,
     inputSchema: jsonSchema({
       type: "object",
       properties: { name: { type: "string", description: "skill name" } },
       required: ["name"],
     }),
-    execute: async (input: unknown) => {
+    execute: async (input: unknown, options?: { toolCallId?: string }) => {
       const name = (input as { name?: string }).name;
       const skill = skills.find((s) => s.name === name);
       if (!skill) return { error: `unknown skill "${name}"`, available: skills.map((s) => s.name) };
       // EDN skills carry pre-extracted content; md skills read from disk.
       const content = skill.content ?? await Deno.readTextFile(skill.path);
+      // Same skill, same text, already loaded this turn: the full result is
+      // still in the model's context, so sending it again only bloats it.
+      const prev = loads.previous(skill.name, content);
+      if (prev) {
+        return {
+          name: skill.name,
+          alreadyLoaded: true,
+          note: `Skill "${skill.name}" was already loaded in this turn` +
+            (prev.toolCallId ? ` (tool call ${prev.toolCallId})` : "") +
+            ` — see the earlier result and keep following it.`,
+        };
+      }
+      loads.record(skill.name, content, options?.toolCallId);
       // A skills/<name>/SKILL.md skill can ship files next to it (scripts,
       // reference docs) that its content refers to by relative path.
       if (skill.path.endsWith("/SKILL.md")) {
@@ -438,6 +535,44 @@ export function restrictChildTools(parentAgent: LoadedAgent, childAgent: LoadedA
     }
   }
   return { ...childAgent, tools };
+}
+
+// A named subagent that declares no model of its own (neither `model` nor a
+// `resolveModel` hook — loader.ts leaves both undefined for an agent.edn
+// without :model and for a subagent with no agent config at all) runs on the
+// model its PARENT's turn would have used, not on the runtime default
+// (TREX_AGENTS_DEFAULT_MODEL). Without this, a parent whose model is chosen
+// per user by a resolveModel hook (devx) delegated to a child that silently
+// fell back to the deployment default — a different provider, and on a
+// stack that only configures the user's provider, a child that fails at its
+// first model call.
+//
+// The parent's hook is handed over as-is, so it runs per child turn with the
+// CHILD turn's HookCtx (same user, bearer token and metadata — see
+// handler.ts's buildSpawnCapabilities), exactly as resolveModelForTurn would
+// call it for the parent. `reasoningEffort` travels with the model it was
+// tuned for, but only when the child declares none: a subagent's own
+// :reasoning-effort stays authoritative. A subagent that declares a model
+// keeps it, and keeps its own reasoningEffort (or none) as before.
+//
+// Self-delegation is returned unchanged — the child IS the parent.
+export function inheritChildModel(parentAgent: LoadedAgent, childAgent: LoadedAgent): LoadedAgent {
+  if (childAgent === parentAgent) return childAgent;
+  const child = childAgent.config;
+  if (child.model !== undefined || child.resolveModel !== undefined) return childAgent;
+  const parent = parentAgent.config;
+  if (parent.model === undefined && parent.resolveModel === undefined) return childAgent;
+  return {
+    ...childAgent,
+    config: {
+      ...child,
+      ...(parent.model !== undefined ? { model: parent.model } : {}),
+      ...(parent.resolveModel !== undefined ? { resolveModel: parent.resolveModel } : {}),
+      ...(child.reasoningEffort === undefined && parent.reasoningEffort !== undefined
+        ? { reasoningEffort: parent.reasoningEffort }
+        : {}),
+    },
+  };
 }
 
 // Runs a delegated subtask as a real child session (see spawn.ts) and blocks
@@ -799,8 +934,11 @@ export async function buildSdkTools(ctx: ToolBuildCtx): Promise<Record<string, a
   // it: they change no workspace state, and a long agent/agent_wait call
   // holding even a shared slot would stall every edit of the turn.
   const lock = createToolLock();
+  // One image stash per turn, shared by every tool, so its byte budget covers
+  // the whole step (tool-media.ts createMediaStash).
+  const media = createMediaStash();
   for (const [name, def] of Object.entries(defs)) {
-    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock);
+    out[name] = authoredTool(name, def, ctx, !dynamicNames.has(name), workspace, lock, media);
   }
 
   // Step 3: built-ins at top level only; authored/dynamic tools of the same

@@ -37,6 +37,8 @@
 
 import type { Express } from "express";
 import express from "express";
+import { webApiHeaders } from "./lib/webapi-headers.ts";
+import { recordWebApiMetric } from "./lib/token-exchange.ts";
 import { logtoAuthn, requireAdmin } from "./auth.ts";
 import { pool } from "../db.ts";
 import { getPluginsJson } from "../plugin/ui.ts";
@@ -318,17 +320,11 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     const target = `http://localhost:8080${safePath}`;
-    const headers = new Headers();
-    for (const [k, v] of Object.entries((req as any).headers as Record<string, string | string[]>)) {
-      // Drop host and length/encoding headers: when the body was already parsed we
-      // re-serialize it below, so the original content-length no longer matches —
-      // let fetch recompute it (a stale content-length truncates/drops the body).
-      const lk = k.toLowerCase();
-      if (!v || lk === "host" || lk === "content-length" || lk === "transfer-encoding" || lk === "accept-encoding") continue;
-      headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+    const headers = webApiHeaders(req);
+    if (!headers) {
+      res.status(401).json({ error: "Missing WebAPI credential" });
+      return;
     }
-    const tok = (req as any).webApiToken;
-    if (tok) headers.set("Authorization", `Bearer ${tok}`);
     let body: BodyInit | undefined;
     if ((req as any).method !== "GET" && (req as any).method !== "HEAD") {
       // A body-parsing middleware populates req.body and consumes the raw request
@@ -346,13 +342,16 @@ export function mountD2eRoutes(app: Express): void {
         if (chunks.length) body = await new Blob(chunks as BlobPart[]).arrayBuffer();
       }
     }
+    const started = performance.now();
     try {
       const r = await fetch(target, { method: (req as any).method, headers, body: body as BodyInit | undefined, redirect: "manual" });
       (res as any).status(r.status);
       r.headers.forEach((val, key) => { if (key.toLowerCase() !== "transfer-encoding") (res as any).setHeader(key, val); });
       (res as any).send(Buffer.from(await r.arrayBuffer()));
-    } catch (e) {
-      console.error(`[d2e-compat] WebAPI proxy error: ${e}`);
+      recordWebApiMetric("proxy", r.status, started);
+    } catch {
+      recordWebApiMetric("proxy", 502, started);
+      console.error("[d2e-compat] WebAPI proxy error");
       (res as any).status(502).json({ error: "WebAPI proxy error" });
     }
   });

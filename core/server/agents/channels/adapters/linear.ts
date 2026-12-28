@@ -63,6 +63,7 @@ import { splitLinearCommentBody } from "../vendor/linear/limits.ts";
 import { renderLinearInputRequest } from "../vendor/linear/hitl.ts";
 import { defaultLinearAuth } from "../vendor/linear/defaults.ts";
 import { queuedAckText } from "../queued-ack.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Linear routing threaded as the channel session `state` — set on
 // send() and read by the delivery (`events`) handlers so comments go back to the
@@ -223,15 +224,14 @@ export function linearChannel(opts: LinearChannelOptions = {}): ChannelDef {
     async "input.requested"(data, channelCtx) {
       const state = stateOf(channelCtx);
       if (!state.issueId) return;
-      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string } }>;
+      const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       try {
         for (const item of requests) {
-          const toolName = item.action?.toolName ?? "action";
           // trex's input.requested is a tool-approval request; shape an approve/deny
           // request for the renderer (→ a reply-instructions comment).
           const text = renderLinearInputRequest({
             requestId: item.requestId,
-            prompt: `Approve \`${toolName}\`?`,
+            prompt: approvalPrompt(item.action, "markdown"),
             display: "confirmation",
             options: [
               { id: "approve", label: "Approve", style: "primary" },

@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import type { ResolvedCredential } from "../auth/sb-keys.ts";
-import { type Channel, onJoinHooks } from "./channel.ts";
+import { type Channel, onJoinHooks, onRefreshHooks } from "./channel.ts";
 
 // db.ts throws at import time if DATABASE_URL is unset (it constructs the shared
 // Pool eagerly). Load it lazily — only when checkAuthorization actually needs the
@@ -28,7 +28,8 @@ function getPool(): Promise<Pool> {
  * untrusted roles can never plant probe rows themselves), and calling it after the
  * role switch would raise "permission denied for function". WRITE is probed by
  * attempting an INSERT as the impersonated role (RLS violation → false), isolated
- * in a SAVEPOINT so its failure doesn't abort the read probe.
+ * in a SAVEPOINT so its failure doesn't abort the read probe. Both are probed once
+ * per extension, since policies may tell broadcast and presence apart.
  */
 // The only DB roles a JWT may impersonate for authz. `set_config('role', $1)`
 // with a NULL/undefined value reverts current_user to the privileged pool login
@@ -37,13 +38,21 @@ function getPool(): Promise<Pool> {
 // service_role is legitimately privileged by design and stays allowlisted.
 const ALLOWED_ROLES = new Set(["authenticated", "anon", "service_role"]);
 
+export interface ChannelAuthorization {
+  read: boolean;
+  write: boolean;
+  presence: { read: boolean; write: boolean };
+}
+
 export async function checkAuthorization(
   claims: ResolvedCredential,
   topic: string, // the sub-topic (channel name without "realtime:")
-): Promise<{ read: boolean; write: boolean }> {
+): Promise<ChannelAuthorization> {
   // Fail closed BEFORE any DB access: an unexpected/NULL role never gets to
   // SET ROLE (which would otherwise revert to the superuser pool role).
-  if (!ALLOWED_ROLES.has(claims?.role)) return { read: false, write: false };
+  if (!ALLOWED_ROLES.has(claims?.role)) {
+    return { read: false, write: false, presence: { read: false, write: false } };
+  }
   const pool = await getPool();
   const client = await pool.connect();
   try {
@@ -59,31 +68,39 @@ export async function checkAuthorization(
 
     // WRITE: try INSERT as the role; RLS violation → false. Savepoint so the
     // failure doesn't abort the whole tx before the read probe runs.
-    let write = false;
-    await client.query("SAVEPOINT w");
-    try {
-      await client.query(
-        "INSERT INTO realtime.messages (topic, extension, event, private) VALUES ($1,'broadcast','authz-probe',true)",
-        [topic],
-      );
-      write = true;
-    } catch {
-      await client.query("ROLLBACK TO SAVEPOINT w");
-    }
+    const canWrite = async (extension: string): Promise<boolean> => {
+      await client.query("SAVEPOINT w");
+      try {
+        await client.query(
+          "INSERT INTO realtime.messages (topic, extension, event, private) VALUES ($1,$2,'authz-probe',true)",
+          [topic, extension],
+        );
+        return true;
+      } catch {
+        await client.query("ROLLBACK TO SAVEPOINT w");
+        return false;
+      }
+    };
+    const write = await canWrite("broadcast");
+    const presenceWrite = await canWrite("presence");
 
-    // READ: can the impersonated role SELECT the probe row back through RLS?
-    let read = false;
+    // READ: which probe rows can the impersonated role SELECT back through RLS?
+    let readable: string[] = [];
     try {
       const res = await client.query(
-        "SELECT count(*)::int > 0 AS ok FROM realtime.messages WHERE topic=$1 AND event='authz-probe'",
+        "SELECT DISTINCT extension FROM realtime.messages WHERE topic=$1 AND event='authz-probe'",
         [topic],
       );
-      read = res.rows[0]?.ok === true;
+      readable = res.rows.map((r: { extension: string }) => r.extension);
     } catch {
-      // SELECT itself denied (no permission) → read stays false.
+      // SELECT itself denied (no permission) → nothing is readable.
     }
 
-    return { read, write };
+    return {
+      read: readable.includes("broadcast"),
+      write,
+      presence: { read: readable.includes("presence"), write: presenceWrite },
+    };
   } finally {
     // Discard the whole probe tx — no probe rows ever persist (never reach the WAL).
     await client.query("ROLLBACK").catch(() => {});
@@ -93,14 +110,19 @@ export async function checkAuthorization(
 
 // Private-channel join hook: a private channel must have read permission to be
 // joined. Refuse the join (Elixir-compatible reason string) when read is denied,
-// and stash write permission on the channel for later broadcast authz.
-onJoinHooks.push(async (ch: Channel) => {
+// and stash the other permissions on the channel for later broadcast/presence authz.
+// Runs again with the new claims when the socket's token is replaced.
+async function authorizeChannel(ch: Channel): Promise<void> {
   if (!ch.isPrivate) return;
-  const { read, write } = await checkAuthorization(ch.socket.claims, ch.subTopic);
+  const { read, write, presence } = await checkAuthorization(ch.socket.claims, ch.subTopic);
   if (!read) {
     throw new Error(
       `You do not have permissions to read from this Channel topic: ${ch.subTopic}`,
     );
   }
   ch.canWrite = write;
-});
+  ch.canReadPresence = presence.read;
+  ch.canWritePresence = presence.write;
+}
+onJoinHooks.push(authorizeChannel);
+onRefreshHooks.push(authorizeChannel);

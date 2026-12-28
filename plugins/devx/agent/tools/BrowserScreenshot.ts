@@ -8,6 +8,7 @@ export default wrap({
   description: browserScreenshotTool.description,
   schema: browserScreenshotTool.parameters,
   execute: browserScreenshotTool.execute,
+  executeRich: browserScreenshotTool.executeRich,
   modifiesState: browserScreenshotTool.modifiesState,
   defaultConsent: browserScreenshotTool.defaultConsent,
 });

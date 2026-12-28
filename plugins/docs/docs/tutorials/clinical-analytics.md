@@ -18,6 +18,15 @@ By the end you'll have:
 - A CQL library translated to ELM with `cql2elm`.
 - A `MeasureReport` produced by the FHIR server's `$evaluate-measure`.
 
+Run the SQL in this tutorial over pgwire
+(`PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main`). pgwire
+refuses to start without a password and the default `docker-compose.yml`
+sets none: add `"password":"trexpass"` to the `pgwire` entry's `config` in
+the `x-swarm-config` block and run `docker compose up -d`. In the default
+two-node compose, `trex-server` forwards every pgwire session to the
+`trex-data` node, so files read by SQL and the FHIR server started from SQL
+live in the **`trex-data`** container.
+
 ```mermaid
 flowchart TD
     OMOP[("OMOP CDM<br/>person, observation,<br/>condition_occurrence...")]
@@ -25,13 +34,13 @@ flowchart TD
     FHIR[("FHIR resources<br/>Patient, Observation, ...")]
     CQL["CQL library"]
 
-    AtlasJSON -->|trex_atlas_json_to_sql + trex_atlas_sql_translate| AtlasSQL["Cohort SQL"]
+    AtlasJSON -->|trex_atlas_generate_and_translate| AtlasSQL["Cohort SQL"]
     AtlasSQL --> CohortTable[("OMOP cohort table")]
 
     CQL -->|trex_fhir_cql_translate| ELM["ELM JSON"]
     FHIR --> FhirServer["fhir extension HTTP server"]
     ELM --> FhirServer
-    FhirServer -->|$evaluate-measure| Report["MeasureReport"]
+    FhirServer -->|"Library + Measure, then $evaluate-measure"| Report["MeasureReport"]
 ```
 
 Prerequisites: [Quickstart: Deploy](../quickstarts/deploy) running and
@@ -68,17 +77,26 @@ pre-converted dataset. The CDM tables you'll need are `person`,
 `observation_period`, `condition_occurrence`, `drug_exposure`,
 `measurement`, `visit_occurrence`, `concept`.
 
-Load into Trex:
+The cohort SQL also expands concept sets through the vocabulary, so include
+`concept_ancestor` too.
+
+Make the files visible to `trex-data`: put the CDM CSVs (and, later, the
+cohort JSON and CQL file) under `./data` next to `docker-compose.yml`, add
+`- ./data:/data` under the `trex-data` service's `volumes:`, and run
+`docker compose up -d trex-data`.
+
+Load into Trex — `read_csv` infers the column types, so no DDL is needed:
 
 ```sql
 CREATE SCHEMA cdm;
 
--- For each table, COPY from the CSV
-COPY cdm.person     FROM '/data/synthea/cdm/person.csv'             (FORMAT CSV, HEADER);
-COPY cdm.observation_period FROM '/data/synthea/cdm/observation_period.csv' (FORMAT CSV, HEADER);
-COPY cdm.condition_occurrence FROM '/data/synthea/cdm/condition_occurrence.csv' (FORMAT CSV, HEADER);
+-- One CREATE TABLE ... AS per CDM table
+CREATE TABLE cdm.person               AS FROM read_csv('/data/synthea/cdm/person.csv');
+CREATE TABLE cdm.observation_period   AS FROM read_csv('/data/synthea/cdm/observation_period.csv');
+CREATE TABLE cdm.condition_occurrence AS FROM read_csv('/data/synthea/cdm/condition_occurrence.csv');
 -- ...etc
-COPY cdm.concept    FROM '/data/synthea/cdm/concept.csv'            (FORMAT CSV, HEADER);
+CREATE TABLE cdm.concept              AS FROM read_csv('/data/synthea/cdm/concept.csv');
+CREATE TABLE cdm.concept_ancestor     AS FROM read_csv('/data/synthea/cdm/concept_ancestor.csv');
 
 -- Sanity-check
 SELECT COUNT(*) AS people FROM cdm.person;
@@ -154,56 +172,56 @@ If you don't have an Atlas instance, use this minimal example
 }
 ```
 
-Save it as `/data/cohort.json`.
+Save it as `data/cohort.json` on the host — `trex-data` sees it at
+`/data/cohort.json`.
 
 ## 3. Render and execute the cohort (5 min)
 
 The `atlas` extension converts the JSON to SQL annotated for SqlRender,
-then translates to a target dialect. There are two important things to
+then translates it to a target dialect. There are two important things to
 know up front:
 
-1. `trex_atlas_json_to_sql` requires the cohort JSON to be **base64-encoded**
-   before it crosses the function boundary. Encode it client-side, or wrap
-   the file read in `encode(...::bytea, 'base64')`.
+1. The cohort functions require the cohort JSON to be **base64-encoded**
+   before it crosses the function boundary. Encode it client-side, or in
+   SQL with `to_base64(encode(<json text>))`.
 2. The render-options object uses **camelCase** keys: `cdmSchema`,
    `vocabularySchema`, `resultSchema`, `targetTable`, `cohortId`,
    `generateStats`. (Don't be misled by the snake_case form some Atlas
    exports use internally.)
 
-The correct pipeline is `json_to_sql` (cohort JSON → annotated SqlRender
-SQL) → `sql_translate` (annotated SQL → dialect-specific SQL).
-`trex_atlas_sql_render_translate` is a separate SqlRender helper for
-already-annotated templates and does *not* take a cohort JSON.
+`trex_atlas_generate_and_translate(base64_json, options)` does both steps —
+`trex_atlas_json_to_sql` (cohort JSON → annotated SqlRender SQL) followed by
+`trex_atlas_sql_translate(sql, 'duckdb')` — and targets the `duckdb`
+dialect, which is what Trex's engine executes. (Call the two functions
+separately when you need another dialect, e.g. to run the cohort on an
+external Postgres.) `trex_atlas_sql_render_translate` is a separate
+SqlRender helper for already-annotated templates and does *not* take a
+cohort JSON.
 
 ```sql
--- Read the JSON, base64-encode it, render to annotated SQL, translate
--- to PostgreSQL — all in one pass.
+-- Read the JSON, base64-encode it, render and translate in one call.
 CREATE TEMP TABLE _cohort AS
-  SELECT trex_atlas_sql_translate(
-    trex_atlas_json_to_sql(
-      encode(cohort_def::bytea, 'base64'),
-      '{
-        "cdmSchema": "cdm",
-        "vocabularySchema": "cdm",
-        "resultSchema": "results",
-        "targetTable": "cohort",
-        "cohortId": 1,
-        "generateStats": false
-      }'
-    ),
-    'postgresql'
+  SELECT trex_atlas_generate_and_translate(
+    to_base64(encode(content)),
+    '{
+      "cdmSchema": "cdm",
+      "vocabularySchema": "cdm",
+      "resultSchema": "results",
+      "targetTable": "cohort",
+      "cohortId": 1,
+      "generateStats": false
+    }'
   ) AS sql_text
-  FROM (SELECT readfile('/data/cohort.json') AS cohort_def) t;
+  FROM read_text('/data/cohort.json');
 
--- Execute the rendered SQL.
--- (Trex's SQL is close enough to PostgreSQL that the postgresql dialect
--- works for most cohort definitions.)
-SELECT * FROM _cohort \gexec
+-- Execute the rendered SQL (psql sends the value of each result cell as a
+-- statement).
+SELECT sql_text FROM _cohort \gexec
 ```
 
 If you'd rather pre-encode the cohort JSON outside the database
-(`base64 -w0 /data/cohort.json`), pass that base64 string straight into
-`trex_atlas_json_to_sql` and skip the `encode(...)` call.
+(`base64 -w0 data/cohort.json`), pass that base64 string straight in as the
+first argument and skip `read_text`/`to_base64`.
 
 If your psql doesn't support `\gexec` (e.g. via JDBC), pull the SQL out
 and submit it as a separate batch. The result: rows in `results.cohort`
@@ -225,19 +243,22 @@ SELECT subject_id, cohort_start_date, cohort_end_date
 ## 4. Bring in FHIR resources (5 min)
 
 Synthea exported FHIR R4 bundles to `./output/fhir/`. Start the FHIR
-server and load the bundles:
+server and load the bundles. The third argument names the catalog that
+holds the FHIR tables; it must already exist, so pass `memory` (the
+default compose's engine catalog — the server's own default, `fhir`, isn't
+attached):
 
 ```sql
-SELECT trex_fhir_start('0.0.0.0', 8080);
+SELECT trex_fhir_start('0.0.0.0', 8080, 'memory');
 SELECT * FROM trex_fhir_status();
 ```
 
-> **Port 8080 is not published by the default `docker-compose.yml`.**
-> Either run curl from inside the container, e.g.
-> `docker compose exec trex-server curl http://localhost:8080/health`, or
-> add a `- "8080:8080"` mapping to the `trex-server` service in compose and
-> restart. The rest of this section assumes you've done one or the
-> other.
+> **Port 8080 is not published by the default `docker-compose.yml`.** The
+> server listens inside the `trex-data` container (where the SQL ran), so
+> add a `- "8080:8080"` entry under `ports:` of the **`trex-data`** service
+> and run `docker compose up -d trex-data`, then repeat the
+> `trex_fhir_start` call — recreating the container stops the server. The
+> rest of this section assumes the port is published.
 
 FHIR routes are scoped under a **dataset id** — `/{dataset_id}/...` —
 not flat at `/`. Before posting bundles, create a dataset:
@@ -246,6 +267,7 @@ not flat at `/`. Before posting bundles, create a dataset:
 curl -X POST http://localhost:8080/datasets \
   -H 'Content-Type: application/json' \
   -d '{"id":"synthea","name":"Synthea Test"}'
+# → 201 Created
 
 # List datasets
 curl http://localhost:8080/datasets
@@ -274,8 +296,12 @@ curl -s 'http://localhost:8080/synthea/Observation?_count=1' | jq '.total'
 
 ## 5. Define a CQL measure (5 min)
 
-A simple HEDIS-style measure: *"Diabetic patients with HbA1c measured in
-the last year."* Save as `/data/diabetes_a1c.cql`:
+A simple measure population: *"Patients with a type 2 diabetes
+diagnosis."* The FHIR server's measure evaluator counts the Measure's
+initial population, so the library defines one boolean
+`"InInitialPopulation"` expression. It uses direct codes — Synthea codes
+type 2 diabetes as SNOMED `44054006` and HbA1c as LOINC `4548-4`. Save as
+`data/diabetes_a1c.cql`:
 
 ```cql
 library DiabetesA1c version '1.0.0'
@@ -284,36 +310,36 @@ using FHIR version '4.0.1'
 
 include FHIRHelpers version '4.0.1' called FHIRHelpers
 
+codesystem "SNOMED": 'http://snomed.info/sct'
+codesystem "LOINC": 'http://loinc.org'
+
+code "Diabetes mellitus type 2": '44054006' from "SNOMED"
+code "HbA1c": '4548-4' from "LOINC"
+
 context Patient
 
-define "InMeasurePopulation":
-  exists [Condition: code in "Diabetes"]
+define "InInitialPopulation":
+  exists [Condition: "Diabetes mellitus type 2"]
 
-define "InNumerator":
-  exists (
-    [Observation: code in "HbA1c"] O
-      where O.effective during Interval[Now() - 1 year, Now()]
-  )
-
-valueset "Diabetes": 'http://example.org/fhir/ValueSet/diabetes'
-valueset "HbA1c":    'http://example.org/fhir/ValueSet/hba1c'
+define "HasHbA1c":
+  exists [Observation: "HbA1c"]
 ```
 
-(Real measures pull from VSAC value sets; for a tutorial we keep them
-abstract.)
+(Real measures pull from VSAC value sets; for a tutorial we keep to two
+codes. Declarations — `codesystem`, `code`, `valueset` — must come before
+`context`.)
 
 ## 6. Translate CQL to ELM (2 min)
 
 ```sql
-SELECT trex_fhir_cql_translate(
-  readfile('/data/diabetes_a1c.cql')
-) AS elm_json;
+SELECT trex_fhir_cql_translate(content) AS elm_json
+  FROM read_text('/data/diabetes_a1c.cql');
 ```
 
-Save the resulting ELM JSON — that's what the FHIR server consumes when
-evaluating the measure.
+The translator resolves `FHIRHelpers` itself. Invalid CQL raises an error
+carrying the translator's message instead of returning a value.
 
-In a real pipeline you'd persist this:
+In a real pipeline you'd persist the ELM next to its source:
 
 ```sql
 CREATE TABLE measures (
@@ -326,30 +352,71 @@ CREATE TABLE measures (
 INSERT INTO measures
 SELECT
   'DiabetesA1c',
-  cql.txt,
-  trex_fhir_cql_translate(cql.txt),
+  content,
+  trex_fhir_cql_translate(content),
   NOW()
-FROM (SELECT readfile('/data/diabetes_a1c.cql') AS txt) cql;
+FROM read_text('/data/diabetes_a1c.cql');
 ```
 
 ## 7. Evaluate the measure (3 min)
 
-The FHIR server exposes `$evaluate-measure`. Hand it the ELM JSON plus the
-population window:
+`$evaluate-measure` works the standard FHIR way: it loads a **Measure**
+resource from the dataset, follows its `library` reference to a
+**Library** resource, takes the ELM from the Library's
+`application/elm+json` content (base64), and counts the patients for whom
+the Measure's `group[0].population[0].criteria.expression` is true.
+
+The evaluator compiles a subset of ELM to SQL. A retrieve's code filter
+must be a bare `CodeRef` (matched against the resource's first
+`code.coding` entry); a `ToList` wrapper around it — which cql-to-elm emits
+for `[Condition: "<code>"]` — is not in that subset and fails with
+`400 CQL compilation error: Unsupported ELM expression type`. The `jq`
+filter below unwraps it (and changes nothing if it isn't there) before the
+ELM is base64-encoded.
+
+Upload the Library with the ELM from Section 6, then a Measure pointing at
+it:
 
 ```bash
-ELM=$(psql -h localhost -p 5433 -U trex -d main -t -A \
-  -c "SELECT elm_json FROM measures WHERE measure_id = 'DiabetesA1c'")
+ELM_B64=$(PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main -t -A \
+  -c "SELECT elm_json FROM measures WHERE measure_id = 'DiabetesA1c'" \
+  | jq -c 'walk(if type == "object" and .type == "ToList" and .operand.type == "CodeRef" then .operand else . end)' \
+  | base64 -w0)
 
-curl -X POST 'http://localhost:8080/synthea/Measure/DiabetesA1c/$evaluate-measure?periodStart=2025-01-01&periodEnd=2025-12-31' \
+curl -X POST http://localhost:8080/synthea/Library \
   -H "Content-Type: application/fhir+json" \
-  -d "$(jq -n --argjson elm "$ELM" '{
-    "resourceType": "Parameters",
-    "parameter": [{
-      "name": "elm",
-      "valueString": ($elm | tostring)
-    }]
+  -d "$(jq -n --arg elm "$ELM_B64" '{
+    resourceType: "Library",
+    url: "http://example.org/Library/DiabetesA1c",
+    version: "1.0.0",
+    status: "active",
+    type: { coding: [{ system: "http://terminology.hl7.org/CodeSystem/library-type", code: "logic-library" }] },
+    content: [{ contentType: "application/elm+json", data: $elm }]
   }')"
+
+curl -X POST http://localhost:8080/synthea/Measure \
+  -H "Content-Type: application/fhir+json" \
+  -d '{
+    "resourceType": "Measure",
+    "url": "http://example.org/Measure/DiabetesA1c",
+    "version": "1.0.0",
+    "status": "active",
+    "scoring": { "coding": [{ "system": "http://terminology.hl7.org/CodeSystem/measure-scoring", "code": "cohort" }] },
+    "library": ["http://example.org/Library/DiabetesA1c"],
+    "group": [{
+      "population": [{
+        "code": { "coding": [{ "system": "http://terminology.hl7.org/CodeSystem/measure-population", "code": "initial-population" }] },
+        "criteria": { "language": "text/cql-identifier", "expression": "InInitialPopulation" }
+      }]
+    }]
+  }'
+```
+
+Evaluate it by canonical URL (or `POST /synthea/Measure/<id>/$evaluate-measure`
+with the server-assigned id from the response above):
+
+```bash
+curl -s 'http://localhost:8080/synthea/Measure/$evaluate-measure?measure=http://example.org/Measure/DiabetesA1c&periodStart=2025-01-01&periodEnd=2025-12-31'
 ```
 
 The response is a `MeasureReport` resource:
@@ -359,23 +426,33 @@ The response is a `MeasureReport` resource:
   "resourceType": "MeasureReport",
   "status": "complete",
   "type": "summary",
-  "measure": "DiabetesA1c",
+  "measure": "http://example.org/Measure/DiabetesA1c",
   "period": {
     "start": "2025-01-01",
     "end": "2025-12-31"
   },
   "group": [{
-    "population": [
-      { "code": { "coding": [{ "code": "initial-population" }] }, "count": 1234 },
-      { "code": { "coding": [{ "code": "denominator" }] },        "count": 1234 },
-      { "code": { "coding": [{ "code": "numerator" }] },          "count":  812 }
-    ],
-    "measureScore": { "value": 0.658 }
+    "population": [{
+      "code": {
+        "coding": [{
+          "system": "http://terminology.hl7.org/CodeSystem/measure-population",
+          "code": "initial-population"
+        }]
+      },
+      "count": 1234
+    }]
   }]
 }
 ```
 
-That's the score: 65.8% of diabetic patients had an HbA1c in the window.
+That count is the number of patients with a type 2 diabetes condition.
+The evaluator compiles only the initial-population expression to SQL: it
+reports no numerator, denominator or `measureScore`, and the
+`periodStart`/`periodEnd` parameters are echoed into the report rather
+than applied as a filter. For other expressions — such as `"HasHbA1c"` —
+point another Measure's criteria at them, or run the CQL ad hoc with
+`POST /synthea/$cql` (body `{"cql": "<library text>"}`), which returns a
+FHIR `Parameters` resource with each `define`'s result.
 
 ## 8. Bringing it together
 
@@ -393,8 +470,10 @@ A practical pipeline:
 
 1. Define cohort in Atlas → render via `atlas` → materialise in OMOP
    results.
-2. Pull cohort patients out as FHIR via the FHIR server's `$everything`
-   operation.
+2. Pull the cohort's patients out as FHIR resources via the dataset's
+   search API (e.g. `GET /{dataset_id}/Patient/{id}`, or
+   `GET /{dataset_id}/Observation?subject=Patient/{id}`), or bulk-export
+   with `$export`.
 3. Run measure evaluation on those patients with `cql2elm` + FHIR.
 4. Persist `MeasureReport`s back into OMOP for longitudinal analysis.
 
@@ -406,20 +485,22 @@ A practical pipeline:
 - **Concept set drift.** When OHDSI publishes a new vocabulary, your
   rendered cohort SQL may pick up new descendants of a parent concept.
   Re-render and diff before re-running.
-- **Memory.** A full Synthea / SynPUF load can be 10s-100s of GB. Use
-  `DATABASE_PATH=/data/trex.db` (persistent on-disk catalog) instead of
-  the default `:memory:`.
+- **Memory.** A full Synthea / SynPUF load can be 10s-100s of GB. Set
+  `DATABASE_PATH` on `trex-data` (e.g. `/data/trex.db`, a persistent
+  on-disk catalog) instead of the default `:memory:`, and pass that
+  catalog's name (`trex`) to `trex_fhir_start` instead of `memory`.
 - **Authorization.** The FHIR server doesn't enforce per-resource
   authorization out of the box. Front it with the auth proxy
   (`apis/auth`) or restrict it to a private network.
 - **Reproducibility.** Save the cohort JSON, the CQL source, the ELM JSON,
   and the vocabulary version together. That tuple is your reproducible
   measure run; missing any one of them, you can't reconstruct the result.
-- **Stability.** Several Atlas / FHIR calls have been observed to crash
-  the trex process in the current image — particularly
-  `trex_atlas_json_to_sql` with malformed input and `trex_fhir_start` on
-  a port that's already bound. Wrap calls in a retry loop and check
-  `docker compose ps` if a session goes silent.
+- **Failure modes.** Malformed (non-base64) cohort input makes the atlas
+  functions raise `base64 decode failed`; `trex_fhir_start` on a
+  `host:port` that is already registered fails, and a bind failure shows
+  up in the engine log and as a missing row in `trex_fhir_status()` rather
+  than in the return value. Check `docker compose logs trex-data` when a
+  call goes quiet.
 
 ## What you built
 

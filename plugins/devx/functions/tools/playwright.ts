@@ -9,6 +9,9 @@
 
 import type { ToolDefinition } from "./types.ts";
 import { duckdb, escapeSql } from "../duckdb.ts";
+import { Buffer } from "node:buffer";
+import { imageForModel, mediaResult } from "./image_view.ts";
+import { ensureScratchDir, SCRATCH_DIR } from "./scratch.ts";
 
 // Known locations for the helper script (checked in order)
 const HELPER_CANDIDATES = [
@@ -276,7 +279,7 @@ export const browserGetTextTool: ToolDefinition<{ current_url: string }> = {
 export const browserScreenshotTool: ToolDefinition<{ current_url: string; full_page?: boolean }> = {
   name: "BrowserScreenshot",
   description:
-    "Capture the current page's visual layout. Returns page text content and computed CSS styles (font sizes, colors, spacing, dimensions) for design analysis.",
+    "Capture the current page's visual layout. Returns the screenshot as an image you can look at (when the model supports image input; viewport captures are best — a very long full-page capture is too large to view), saves it under .devx-tmp/screenshots/ so you can Read it again later, and adds the page text content and computed CSS styles (font sizes, colors, spacing, dimensions) for design analysis.",
   parameters: {
     type: "object",
     properties: {
@@ -294,28 +297,71 @@ export const browserScreenshotTool: ToolDefinition<{ current_url: string; full_p
   defaultConsent: "always",
   modifiesState: false,
 
+  // Legacy loop (string results only): the text half.
   async execute(args, ctx) {
-    const result = await runPlaywright(ctx.workspacePath, "screenshot", {
-      _currentUrl: args.current_url,
-      full_page: args.full_page,
-    });
-    if (!result.ok) {
-      return `Screenshot failed: ${result.error}`;
-    }
-    // Return page text + computed styles for design analysis.
-    // The raw base64 screenshot is omitted from the tool result to avoid
-    // wasting context tokens — LLMs receive tool results as text, not images.
-    let output = `Screenshot captured: ${result.url} (${result.title})\n\n`;
-    output += `--- Page Content ---\n${result.text}\n`;
-    if (result.styles && (result.styles as any[]).length > 0) {
-      output += `\n--- Computed Styles ---\n`;
-      for (const s of result.styles as any[]) {
-        output += `  ${s.selector} (${s.tag}): font=${s.fontSize} ${s.fontFamily}, color=${s.color}, bg=${s.backgroundColor}, padding=${s.padding}, margin=${s.margin}, display=${s.display}, size=${s.width}x${s.height}\n`;
-      }
-    }
-    return output;
+    const r = await captureScreenshot(args, ctx);
+    return typeof r === "string" ? r : r.text;
+  },
+
+  // Agents loop (agent/tools/BrowserScreenshot.ts): the screenshot itself as
+  // core's ToolMediaResult; core shows it to the model only when the model
+  // accepts images and keeps the base64 out of stored results.
+  async executeRich(args, ctx) {
+    const r = await captureScreenshot(args, ctx);
+    if (typeof r === "string") return r;
+    return r.image ? mediaResult(r.text, r.image) : r.text;
   },
 };
+
+async function captureScreenshot(args, ctx) {
+  const result = await runPlaywright(ctx.workspacePath, "screenshot", {
+    _currentUrl: args.current_url,
+    full_page: args.full_page,
+  });
+  if (!result.ok) {
+    return `Screenshot failed: ${result.error}`;
+  }
+  return await screenshotResult(result, ctx.workspacePath);
+}
+
+/**
+ * The helper's screenshot output -> the tool's text (page text + computed
+ * styles, for design analysis), the PNG saved under the workspace scratch dir
+ * (so the coder, or a later turn, can Read it again), and the image for the
+ * model when it is within the provider limits.
+ */
+export async function screenshotResult(
+  result: Record<string, unknown>,
+  workspacePath: string,
+  now = Date.now(),
+): Promise<{ text: string; image?: { type: "image"; data: string; mediaType: string; label: string } }> {
+  let output = `Screenshot captured: ${result.url} (${result.title})\n\n`;
+  let image;
+  if (typeof result.screenshot === "string" && result.screenshot.length > 0) {
+    const bytes = Uint8Array.from(Buffer.from(result.screenshot, "base64"));
+    const rel = `${SCRATCH_DIR}/screenshots/screenshot-${now}.png`;
+    try {
+      await ensureScratchDir(workspacePath);
+      await Deno.mkdir(`${workspacePath}/${SCRATCH_DIR}/screenshots`, { recursive: true });
+      await Deno.writeFile(`${workspacePath}/${rel}`, bytes);
+      output += `Saved to ${rel}\n`;
+    } catch (err) {
+      output += `(Could not save the screenshot file: ${err?.message || err})\n`;
+    }
+    const view = imageForModel(bytes, rel);
+    if (view.ok) image = view.image;
+    else output += `${view.message} For a page screenshot, take a viewport capture (full_page: false) instead.\n`;
+    output += "\n";
+  }
+  output += `--- Page Content ---\n${result.text}\n`;
+  if (result.styles && (result.styles as any[]).length > 0) {
+    output += `\n--- Computed Styles ---\n`;
+    for (const s of result.styles as any[]) {
+      output += `  ${s.selector} (${s.tag}): font=${s.fontSize} ${s.fontFamily}, color=${s.color}, bg=${s.backgroundColor}, padding=${s.padding}, margin=${s.margin}, display=${s.display}, size=${s.width}x${s.height}\n`;
+    }
+  }
+  return image ? { text: output, image } : { text: output };
+}
 
 // ── browser_evaluate ────────────────────────────────────────────────
 

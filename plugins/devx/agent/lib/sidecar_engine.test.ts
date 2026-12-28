@@ -550,12 +550,13 @@ async function autoDecide(
   session: unknown[],
   buildReviewer: SidecarEngineDeps["buildReviewer"],
   env: (k: string) => string | undefined = () => undefined,
+  command = "rm -rf /tmp/x",
 ) {
   const seen: AgentEvent[] = [];
   const unsubscribe = subscribe(SESSION, (e) => seen.push(e));
   try {
     const { stream, decisions } = fakeStream([], {
-      permission: { id: "p-auto", toolName: "Bash", input: { command: "rm -rf /tmp/x" } },
+      permission: { id: "p-auto", toolName: "Bash", input: { command } },
     });
     const engine = createSidecarEngine(
       { ...hookCtx(fakeSql({ session, decision: [{ decision: "approve" }] })), env },
@@ -580,11 +581,25 @@ Deno.test("sidecar engine: in auto mode the reviewer decides a gate before any h
   }, (k) => (k === "TREX_AUTO_REVIEW_MODEL" ? "anthropic/claude-x" : undefined));
   assertEquals(prompts.length, 1);
   assert(prompts[0].includes("rm -rf /tmp/x"));
+  // The reviewer is told where the coder works and where its scratch dir is,
+  // but not that TMPDIR points there: the SDK's own Bash does not set it.
+  assert(prompts[0].includes("Workspace (the project's working tree; the agent's tools run here): /"));
+  assert(prompts[0].includes("/.devx-tmp"));
+  assertEquals(prompts[0].includes("TMPDIR, TMP and TEMP point here"), false);
   assertEquals(envSeen, ["anthropic/claude-x"]);
   assertEquals(out.asked, 0);
   assertEquals(out.decisions.length, 1);
   assertEquals(out.decisions[0].behavior, "deny");
   assert((out.decisions[0] as { message: string }).message.includes("deletes files"));
+});
+
+Deno.test("sidecar engine: git allowed by the read-only rule runs with its config preamble", async () => {
+  const out = await autoDecide(AUTO_SESSION, () => () => Promise.resolve(""), undefined, "git status");
+  assertEquals(out.asked, 0);
+  const d = out.decisions[0] as { behavior: string; updatedInput: { command: string } };
+  assertEquals(d.behavior, "allow");
+  assert(d.updatedInput.command.includes("safe.bareRepository"));
+  assert(d.updatedInput.command.endsWith("\ngit status"));
 });
 
 Deno.test("sidecar engine: in ask mode the reviewer is never consulted", async () => {

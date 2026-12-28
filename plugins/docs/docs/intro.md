@@ -8,7 +8,7 @@ sidebar_position: 1
 Trex is a single-binary, self-hosted backend platform built around an analytical
 column-store engine. One container speaks Postgres wire, runs Deno edge
 functions, hosts a plugin system for UIs and APIs, federates queries across
-Postgres / MySQL / SQLite / BigQuery / ClickHouse / SAP HANA / S3 / HTTP, and
+Postgres / MySQL / SQLite / BigQuery / Snowflake / ClickHouse / SAP HANA / S3 / HTTP, and
 ships an identity provider, GraphQL API, REST API, MCP server, admin UI, and
 Supabase-CLI-compatible management API on top.
 

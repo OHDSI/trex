@@ -9,6 +9,7 @@ import {
 } from "./midturn.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./budget.ts";
 import { SUMMARY_PREFIX } from "./prompts.ts";
+import { limitRequestImages } from "../tool-media.ts";
 
 const user = (content: string) => ({ role: "user", content });
 const call = (id: string, input: unknown = {}) => ({
@@ -227,4 +228,56 @@ Deno.test("compactor counts the steered messages and step text a checkpoint cove
   assertEquals(persisted[1].steeredInPrefix, 1, "now before the split: covered by the prefix");
   assertEquals(persisted[1].summarizedTextChars, "PRE1".length + "PRE5".length);
   assertEquals(JSON.stringify(second).split("STEERED").length - 1, 1);
+});
+
+Deno.test("compactor does not count an inline image's base64 as text tokens", async () => {
+  // A 1.2 MB screenshot is ~300k chars/4 "tokens" by length, but a model
+  // bills it at roughly a fixed ~1.6k; counted by length it would force a
+  // compaction the real prompt never needed.
+  const { c, persisted } = compactor();
+  const msgs: any[] = [user("look at the page"), call("c-1"), {
+    role: "tool",
+    content: [{
+      type: "tool-result",
+      toolCallId: "c-1",
+      toolName: "BrowserScreenshot",
+      output: {
+        type: "content",
+        value: [{ type: "text", text: "Screenshot captured" }, {
+          type: "image-data",
+          data: "A".repeat(1_200_000),
+          mediaType: "image/png",
+        }],
+      },
+    }],
+  }, call("c-2"), result("c-2", "ok")];
+  const out = await c.prepare({ messages: msgs, steps: [] });
+  assertEquals(out, undefined);
+  assertEquals(persisted.length, 0);
+});
+
+// Only the newest images are sent (runner.ts passes tool-media.ts's
+// limitRequestImages as shapeMessages); the estimate must count just those,
+// or every screenshot of the turn would push toward a needless compaction.
+Deno.test("compactor estimates the shaped list (per-request image cap), not every image of the turn", async () => {
+  const imageStep = (id: string) => [call(id), {
+    role: "tool",
+    content: [{
+      type: "tool-result",
+      toolCallId: id,
+      toolName: "Read",
+      output: { type: "content", value: [{ type: "text", text: "img" }, { type: "image-data", data: "QUFB", mediaType: "image/png" }] },
+    }],
+  }];
+  const msgs: any[] = [user("look"), ...["c-1", "c-2", "c-3", "c-4"].flatMap(imageStep), call("c-5"), result("c-5", "ok")];
+  // 4 images ~ 6.4k tokens: over the 3k threshold, so unshaped it compacts.
+  const control = compactor();
+  assert(await control.c.prepare({ messages: msgs, steps: [] }));
+  assertEquals(control.persisted.length, 1);
+
+  const { c, persisted } = compactor({ shapeMessages: (m: any[]) => limitRequestImages(m, 1) });
+  const out = await c.prepare({ messages: msgs, steps: [] });
+  assertEquals(persisted.length, 0, "one image (~1.6k) stays under the threshold");
+  assert(out, "the shaped list is what gets sent");
+  assertEquals(JSON.stringify(out).split("image-data").length - 1, 1);
 });

@@ -42,6 +42,7 @@ export function deployAws(config: DeployConfig) {
     targetGroupArn: networking.targetGroup.arn,
     databaseUrl: rds.connectionString,
     authSecret: secrets.authSecretPlain,
+    rootKey: secrets.rootKey,
     endpointUrl,
     s3BucketName: s3.bucket.bucket,
     pluginsInformationUrl: config.pluginsInformationUrl,

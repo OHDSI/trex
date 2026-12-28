@@ -10,8 +10,8 @@ import { createGoogleGenerativeAI } from "npm:@ai-sdk/google";
 import { createAmazonBedrock } from "npm:@ai-sdk/amazon-bedrock";
 import { buildToolSet, getToolByName } from "./tools/registry.ts";
 import type { AgentContext } from "./tools/types.ts";
-import { ensureWorkspace, ensureAppWorkspace, readProjectRules } from "./tools/workspace.ts";
-import { ensureChatWorktree } from "./chat_worktree.ts";
+import { ensureWorkspace, ensureAppWorkspace, getAppWorkspacePath, readProjectRules } from "./tools/workspace.ts";
+import { describeTaskWorkspace, ensureChatWorktree } from "./chat_worktree.ts";
 import { materializeAttachments, renderAttachmentBlock } from "./attachments.ts";
 import { mcpManager } from "./mcp_manager.ts";
 import { loadHooks, runPreToolHooks, runPostToolHooks, runStopHooks } from "./skills/hooks.ts";
@@ -184,9 +184,15 @@ export async function streamAgentChat({
   // guarantee claude_code_agent.ts gives, now that this engine also serves
   // channel turns. Kept AHEAD of readProjectRules below so the rules come from
   // the worktree the coder will actually run in.
+  // The coder is told which tree it is in and which upstream commit that tree
+  // is built on (coder_context.ts's buildWorktreeRule).
+  let taskWorkspace;
   if (!workspacePathOverride && useWorktree && appId && chatId) {
     const wt = await ensureChatWorktree(userId, appId, chatId, sqlFn);
-    if (wt) workspacePath = wt;
+    if (wt) {
+      workspacePath = wt;
+      taskWorkspace = await describeTaskWorkspace(getAppWorkspacePath(userId, appId), wt, true);
+    }
   }
 
   // Read project rules (TREX.md, legacy AI_RULES.md) from the app workspace,
@@ -218,6 +224,7 @@ export async function streamAgentChat({
     // NEVER ask in plain text) would take away its only real way to ask.
     askToolAvailable: false,
     skills,
+    taskWorkspace,
   });
 
   // Load user consent preferences

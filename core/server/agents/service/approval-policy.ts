@@ -1,6 +1,8 @@
 // Decides what happens when a needsApproval tool is called. Pure by contract so
 // the precedence below is exhaustively testable without Postgres — see
 // approval-policy.test.ts, which pins rule 2 above rules 3 and 4.
+import { runsLikeBash } from "./scope-key.ts";
+
 export type ApprovalOutcome = "allow" | "gate" | "deny";
 
 export interface ApprovalVerdict {
@@ -31,6 +33,8 @@ export interface ApprovalPolicyInput {
   // approver it does not have gets a turn that parks and denies on timeout.
   approverReachable?: boolean;
   escalate: EscalateList;
+  // The tool is itself a question for a person (ToolDef needsApproval "human").
+  humanOnly?: boolean;
 }
 
 // The `!Tool` entries name DEVX TOOLS. An external engine (the claude-code
@@ -131,7 +135,8 @@ export function matchEscalate(
   const parts = scope.split("+");
   let soft: EscalateTier | null = null;
   for (const e of list) {
-    if (e.tool !== toolName) continue;
+    // A `Bash` entry also covers the tools that run a shell command like it.
+    if (e.tool !== toolName && !(e.tool === "Bash" && runsLikeBash(toolName))) continue;
     if (e.scopes.length !== 0 && !e.scopes.some((s) => parts.includes(s))) continue;
     if (e.tier === "hard") return "hard"; // hard wins outright
     soft = "soft";
@@ -139,7 +144,32 @@ export function matchEscalate(
   return soft;
 }
 
+// Tools a sticky "always" does not answer. BashInput's scope key is the text
+// typed (`y`, `yes`, a password), not what it answers: the gate sees only
+// {id, text}, never the process behind the id, so a grant for one prompt would
+// answer every later prompt of every process. A "never" still refuses.
+// Refused at write time by approvals.ts and ignored here at read time, so a
+// grant stored before the refusal existed never answers either.
+const NO_STICKY_GRANT = new Set(["BashInput"]);
+
+export function refusesStickyGrant(tool: string): boolean {
+  return NO_STICKY_GRANT.has(tool);
+}
+
 export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
+  // First, ahead of unattended/consent: a tool whose whole job is to ask a
+  // person must never be answered by the policy. #286 made channel sessions
+  // read as unattended and an unattended session's fallback is "allow", so
+  // claw's awaitApproval — a needsApproval tool on no escalate list — ran its
+  // execute() unasked and returned {approved:true}: every design and plan
+  // "approval" since 2026-08-29 approved itself. A sticky grant cannot stand in
+  // for this either; each question is new.
+  if (input.humanOnly) {
+    // An attended session (someone is watching the UI or driving it, as the
+    // evals do) is answered through the session's respond(), so it gates too.
+    const approver = !input.unattended || input.approverReachable === true || input.channelBound;
+    return approver ? { outcome: "gate" } : { outcome: "deny", reason: "no-approver" };
+  }
   if (input.consent === "never") return { outcome: "deny", reason: "consent-never" };
   const tier = matchEscalate(input.escalate, input.toolName, input.scopeKey);
   // Both tiers sit above the sticky grant, so neither can be bought off with
@@ -154,7 +184,7 @@ export function resolveApproval(input: ApprovalPolicyInput): ApprovalVerdict {
     // Yields to a bot so a coder can run rm/curl, still gates a human.
     return input.unattended ? { outcome: "allow" } : { outcome: "gate" };
   }
-  if (input.consent === "always") return { outcome: "allow" };
+  if (input.consent === "always" && !NO_STICKY_GRANT.has(input.toolName)) return { outcome: "allow" };
   if (input.unattended) return { outcome: "allow" };
   return { outcome: "gate" };
 }
