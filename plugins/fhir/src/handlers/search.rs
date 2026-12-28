@@ -2,7 +2,6 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::AppError;
@@ -12,32 +11,43 @@ use crate::sql_safety::{validate_dataset_id, validate_resource_type};
 use crate::state::AppState;
 
 /// Parse `_count` (max 1000, default 100) and `_offset` (default 0) from search params.
-pub fn parse_pagination_params(params: &HashMap<String, String>) -> (usize, usize) {
-    let count = params
-        .get("_count")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(100)
-        .min(1000);
-    let offset = params
-        .get("_offset")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+pub fn parse_pagination_params<'a>(
+    params: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> (usize, usize) {
+    let (mut count, mut offset) = (100, 0);
+    for (k, v) in params {
+        match (k.as_str(), v.parse::<usize>()) {
+            ("_count", Ok(n)) => count = n.min(1000),
+            ("_offset", Ok(n)) => offset = n,
+            _ => {}
+        }
+    }
     (count, offset)
 }
 
-/// Build the `&key=value` suffix from non-FHIR-control search params (those not starting with `_`).
-pub fn build_search_suffix(params: &HashMap<String, String>) -> String {
-    let query: String = params
-        .iter()
-        .filter(|(k, _)| !k.starts_with('_'))
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join("&");
-    if query.is_empty() {
-        String::new()
-    } else {
-        format!("&{}", query)
-    }
+/// Build the `&key=value` suffix that repeats every parameter except the paging ones,
+/// so that page links keep the same filters.
+pub fn build_search_suffix<'a>(
+    params: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> String {
+    params
+        .into_iter()
+        .map(|(k, v)| (search_parameter::search_param_name(k), v))
+        .filter(|(k, _)| *k != "_count" && *k != "_offset")
+        .map(|(k, v)| format!("&{}={}", encode_query(k), encode_query(v)))
+        .collect()
+}
+
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
 }
 
 /// Build the `link` array (self + optional next + optional previous).
@@ -75,7 +85,7 @@ pub fn build_search_links(
 pub async fn search_resources(
     State(state): State<Arc<AppState>>,
     Path((dataset_id, resource_type)): Path<(String, String)>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, AppError> {
     validate_dataset_id(&dataset_id)?;
     validate_resource_type(&resource_type, &state.registry)?;
@@ -83,13 +93,14 @@ pub async fn search_resources(
     let schema_name = state.qualified_schema(&dataset_id);
     let table_name = resource_type.to_lowercase();
 
-    let (count, offset) = parse_pagination_params(&params);
+    let pairs = || params.iter().map(|(k, v)| (k, v));
+    let (count, offset) = parse_pagination_params(pairs());
 
     let search_where = search_parameter::generate_search_sql(
         &state.search_params,
         &state.registry,
         &resource_type,
-        &params,
+        pairs(),
     )
     .map_err(|e| AppError::BadRequest(e))?;
 
@@ -151,7 +162,7 @@ pub async fn search_resources(
                 })
                 .collect();
 
-            let search_suffix = build_search_suffix(&params);
+            let search_suffix = build_search_suffix(pairs());
             let link = build_search_links(
                 &dataset_id,
                 &resource_type,
@@ -196,6 +207,7 @@ pub async fn search_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
@@ -278,5 +290,17 @@ mod tests {
         assert!(urls[0].ends_with("&name=Smith"));
         assert!(urls[1].ends_with("&name=Smith"));
         assert!(urls[2].ends_with("&name=Smith"));
+    }
+
+    #[test]
+    fn search_suffix_keeps_filters_and_repeated_params_encoded() {
+        let p: Vec<(String, String)> = [("_id", "p1"), ("code", "http://x|1"), ("code[]", "a&b"), ("_offset", "5")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(
+            build_search_suffix(p.iter().map(|(k, v)| (k, v))),
+            "&_id=p1&code=http%3A%2F%2Fx%7C1&code=a%26b"
+        );
     }
 }

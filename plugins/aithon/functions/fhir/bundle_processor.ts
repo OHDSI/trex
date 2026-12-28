@@ -10,17 +10,16 @@ export interface ProcessedEntry {
 }
 
 /**
- * Parse a FHIR request URL like "Patient/123" into [resourceType, id].
- * Returns undefined if the url doesn't have exactly two non-empty parts.
+ * Parse a FHIR request URL like "Patient/123", or an absolute one, into [resourceType, id].
+ * Returns undefined if there is no id; the query of a conditional URL is ignored.
  * Mirrors Rust: parse_request_url
  */
 function parseRequestUrl(url: string): [string, string] | undefined {
-  const idx = url.indexOf("/");
-  if (idx < 1) return undefined;
-  const resourceType = url.slice(0, idx);
-  const id = url.slice(idx + 1);
-  if (id.length === 0) return undefined;
-  return [resourceType, id];
+  let path = url.split("?")[0];
+  if (path.includes("://")) path = path.split("/").slice(3).slice(-2).join("/");
+  const idx = path.indexOf("/");
+  if (idx < 1 || idx === path.length - 1) return undefined;
+  return [path.slice(0, idx), path.slice(idx + 1)];
 }
 
 /**

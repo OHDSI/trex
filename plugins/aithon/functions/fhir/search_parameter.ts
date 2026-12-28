@@ -129,25 +129,68 @@ export class SearchParamRegistry {
 // generateSearchSql — public entry point
 // ---------------------------------------------------------------------------
 
+/** Query parameters, as an object or as `[name, value]` pairs when a name can repeat. */
+export type SearchParams = Record<string, string> | Array<[string, string]>;
+
+/** Splits query parameters into pairs; a trailing `[]` marks a repeated parameter in some clients. */
+export function searchParamPairs(params: SearchParams): Array<[string, string]> {
+  const pairs = Array.isArray(params) ? params : Object.entries(params);
+  return pairs.map(([k, v]) => [k.endsWith("[]") ? k.slice(0, -2) : k, v]);
+}
+
+/** Parameters that shape the response but do not filter it. */
+const RESULT_PARAMS = new Set([
+  "_count", "_offset", "_sort", "_summary", "_elements", "_format", "_pretty", "_total",
+  "_include", "_revinclude", "_contained", "_containedType",
+]);
+
+/** Parameters defined on every resource type. */
+const COMMON_PARAMS: Record<string, SearchParamDef> = {
+  _tag: { name: "_tag", paramType: SearchParamType.Token, expression: "Resource.meta.tag", base: ["Resource"] },
+  _security: { name: "_security", paramType: SearchParamType.Token, expression: "Resource.meta.security", base: ["Resource"] },
+  _profile: { name: "_profile", paramType: SearchParamType.Uri, expression: "Resource.meta.profile", base: ["Resource"] },
+  _source: { name: "_source", paramType: SearchParamType.Uri, expression: "Resource.meta.source", base: ["Resource"] },
+};
+
 export function generateSearchSql(
   searchRegistry: SearchParamRegistry,
   resourceRegistry: ResourceRegistry,
   resourceType: string,
-  params: Record<string, string>,
+  params: SearchParams,
 ): string {
   const conditions: string[] = [];
 
-  for (const [paramName, paramValue] of Object.entries(params)) {
-    if (paramName.startsWith("_")) continue;
-
+  for (const [paramName, rawValue] of searchParamPairs(params)) {
     const colonPos = paramName.indexOf(":");
     const baseName = colonPos !== -1 ? paramName.slice(0, colonPos) : paramName;
     const modifier: string | undefined = colonPos !== -1 ? paramName.slice(colonPos + 1) : undefined;
 
-    const paramDef = searchRegistry.get(resourceType, baseName);
+    if (RESULT_PARAMS.has(baseName)) continue;
+
+    if (baseName === "_id") {
+      checkModifier(baseName, SearchParamType.Token, modifier, resourceRegistry);
+      const ids = rawValue.split(",").map((id) => `'${id.replaceAll("'", "''")}'`).join(", ");
+      conditions.push(`_id ${modifier === "not" ? "NOT IN" : "IN"} (${ids})`);
+      continue;
+    }
+    if (baseName === "_lastUpdated") {
+      checkModifier(baseName, SearchParamType.Date, modifier, resourceRegistry);
+      conditions.push(generateLastUpdatedCondition(rawValue));
+      continue;
+    }
+
+    const paramDef = Object.hasOwn(COMMON_PARAMS, baseName)
+      ? COMMON_PARAMS[baseName]
+      : searchRegistry.get(resourceType, baseName);
     if (paramDef === undefined) {
       throw new Error(`Unknown search parameter '${baseName}' for ${resourceType}`);
     }
+    checkModifier(baseName, paramDef.paramType, modifier, resourceRegistry);
+
+    const paramValue =
+      paramDef.paramType === SearchParamType.Reference && modifier !== undefined && !rawValue.includes("/")
+        ? `${modifier}/${rawValue}`
+        : rawValue;
 
     const jsonPath = fhirpathToJsonPath(paramDef.expression, resourceType);
 
@@ -155,53 +198,66 @@ export function generateSearchSql(
     const segments: string[] = pathStr === "" ? [] : pathStr.split(".");
     const arrayIndices = findArraySegments(resourceRegistry, resourceType, segments);
 
-    let condition: string;
-    if (arrayIndices.length > 0) {
-      condition = buildArrayCondition(segments, arrayIndices, paramDef.paramType, paramValue, modifier);
-    } else {
-      switch (paramDef.paramType) {
-        case SearchParamType.String:
-          condition = generateStringCondition(jsonPath, paramValue, modifier);
-          break;
-        case SearchParamType.Token:
-          condition = generateTokenCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Reference:
-          condition = generateReferenceCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Date:
-          condition = generateDateCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Number:
-          condition = generateNumberCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Quantity:
-          condition = generateQuantityCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Uri:
-          condition = generateUriCondition(jsonPath, paramValue);
-          break;
-        case SearchParamType.Composite:
-        case SearchParamType.Special:
-          continue;
-        default:
-          continue;
-      }
-    }
+    const condition = arrayIndices.length > 0
+      ? buildArrayCondition(segments, arrayIndices, paramDef, paramValue, modifier)
+      : generateCondition("_raw", jsonPath, paramDef, paramValue, modifier);
 
-    conditions.push(condition);
+    // `:not` also matches resources without the element, where the condition is NULL.
+    conditions.push(modifier === "not" ? `NOT COALESCE((${condition}), false)` : condition);
   }
 
-  if (conditions.length === 0) {
-    return "";
-  }
-
-  return conditions.join(" AND ");
+  // Conditions can contain a bare OR: parenthesize each one before joining, callers wrap the whole.
+  if (conditions.length === 1) return conditions[0];
+  return conditions.map((c) => `(${c})`).join(" AND ");
 }
 
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
+
+function checkModifier(
+  name: string,
+  paramType: SearchParamType,
+  modifier: string | undefined,
+  resourceRegistry: ResourceRegistry,
+): void {
+  if (modifier === undefined) return;
+  const supported =
+    (paramType === SearchParamType.String && (modifier === "exact" || modifier === "contains")) ||
+    (paramType === SearchParamType.Token && modifier === "not") ||
+    (paramType === SearchParamType.Reference && resourceRegistry.isKnownResourceType(modifier));
+  if (!supported) {
+    throw new Error(`Unsupported modifier ':${modifier}' for search parameter '${name}'`);
+  }
+}
+
+/** Builds the condition for one parameter against the JSON column or alias `col`. */
+function generateCondition(
+  col: string,
+  jsonPath: string,
+  paramDef: SearchParamDef,
+  value: string,
+  modifier: string | undefined,
+): string {
+  switch (paramDef.paramType) {
+    case SearchParamType.String:
+      return generateStringCondition(col, jsonPath, value, modifier);
+    case SearchParamType.Token:
+      return generateTokenCondition(col, jsonPath, value);
+    case SearchParamType.Reference:
+      return generateReferenceCondition(col, jsonPath, value);
+    case SearchParamType.Date:
+      return generateDateCondition(col, jsonPath, value);
+    case SearchParamType.Number:
+      return generateNumberCondition(col, jsonPath, value);
+    case SearchParamType.Quantity:
+      return generateQuantityCondition(col, jsonPath, value);
+    case SearchParamType.Uri:
+      return generateUriCondition(col, jsonPath, value);
+    default:
+      throw new Error(`Unsupported search parameter '${paramDef.name}'`);
+  }
+}
 
 /** Picks the `|` alternative for `resourceType`; params shared across types list one per type. */
 export function selectAlternative(expression: string, resourceType: string): string {
@@ -294,7 +350,7 @@ function findArraySegments(
 function buildArrayCondition(
   segments: string[],
   arrayIndices: number[],
-  paramType: SearchParamType,
+  paramDef: SearchParamDef,
   value: string,
   modifier: string | undefined,
 ): string {
@@ -302,37 +358,13 @@ function buildArrayCondition(
   const innerSegments = segments.slice(lastArrayIdx + 1);
   const innerJsonPath = innerSegments.length === 0 ? "$" : `$.${innerSegments.join(".")}`;
 
-  let innerCondition: string;
-  switch (paramType) {
-    case SearchParamType.String:
-      innerCondition = generateStringCondition(innerJsonPath, value, modifier);
-      break;
-    case SearchParamType.Token:
-      innerCondition = generateTokenCondition(innerJsonPath, value);
-      break;
-    case SearchParamType.Reference:
-      innerCondition = generateReferenceCondition(innerJsonPath, value);
-      break;
-    case SearchParamType.Date:
-      innerCondition = generateDateCondition(innerJsonPath, value);
-      break;
-    case SearchParamType.Number:
-      innerCondition = generateNumberCondition(innerJsonPath, value);
-      break;
-    case SearchParamType.Quantity:
-      innerCondition = generateQuantityCondition(innerJsonPath, value);
-      break;
-    case SearchParamType.Uri:
-      innerCondition = generateUriCondition(innerJsonPath, value);
-      break;
-    default:
-      throw new Error("Unsupported search parameter type for array search");
-  }
-
-  const innermostDepth = arrayIndices.length - 1;
-  innerCondition = innerCondition.replaceAll("_raw", `_arr${innermostDepth}.value`);
-
-  let result = innerCondition;
+  let result = generateCondition(
+    `_arr${arrayIndices.length - 1}.value`,
+    innerJsonPath,
+    paramDef,
+    value,
+    modifier,
+  );
   for (let depth = arrayIndices.length - 1; depth >= 0; depth--) {
     const arrIdx = arrayIndices[depth];
     const alias = `_arr${depth}`;
@@ -350,6 +382,7 @@ function buildArrayCondition(
 }
 
 function generateStringCondition(
+  col: string,
   jsonPath: string,
   value: string,
   modifier: string | undefined,
@@ -358,15 +391,15 @@ function generateStringCondition(
 
   switch (modifier) {
     case "exact":
-      return `json_extract_string(_raw, '${jsonPath}') = '${escapedValue}'`;
+      return `json_extract_string(${col}, '${jsonPath}') = '${escapedValue}'`;
     case "contains":
-      return `LOWER(json_extract_string(_raw, '${jsonPath}')) LIKE '%${escapedValue.toLowerCase()}%'`;
+      return `LOWER(json_extract_string(${col}, '${jsonPath}')) LIKE '%${escapedValue.toLowerCase()}%'`;
     default:
-      return `LOWER(json_extract_string(_raw, '${jsonPath}')) LIKE '${escapedValue.toLowerCase()}%'`;
+      return `LOWER(json_extract_string(${col}, '${jsonPath}')) LIKE '${escapedValue.toLowerCase()}%'`;
   }
 }
 
-function generateTokenCondition(jsonPath: string, value: string): string {
+function generateTokenCondition(col: string, jsonPath: string, value: string): string {
   const escapedValue = value.replaceAll("'", "''");
 
   const pipePos = escapedValue.indexOf("|");
@@ -377,44 +410,44 @@ function generateTokenCondition(jsonPath: string, value: string): string {
     if (system === "") {
       // code-only via pipe: |code
       return (
-        `json_extract_string(_raw, '${jsonPath}.code') = '${code}' OR ` +
-        `EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '${code}')`
+        `json_extract_string(${col}, '${jsonPath}.code') = '${code}' OR ` +
+        `EXISTS (SELECT 1 FROM json_each(json_extract(${col}, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '${code}')`
       );
     } else if (code === "") {
       // system-only: system|
       return (
-        `json_extract_string(_raw, '${jsonPath}.system') = '${system}' OR ` +
-        `EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '${system}')`
+        `json_extract_string(${col}, '${jsonPath}.system') = '${system}' OR ` +
+        `EXISTS (SELECT 1 FROM json_each(json_extract(${col}, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '${system}')`
       );
     } else {
       // system|code
       return (
-        `(json_extract_string(_raw, '${jsonPath}.system') = '${system}' AND json_extract_string(_raw, '${jsonPath}.code') = '${code}') OR ` +
-        `EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '${system}' AND json_extract_string(c.value, '$.code') = '${code}')`
+        `(json_extract_string(${col}, '${jsonPath}.system') = '${system}' AND json_extract_string(${col}, '${jsonPath}.code') = '${code}') OR ` +
+        `EXISTS (SELECT 1 FROM json_each(json_extract(${col}, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '${system}' AND json_extract_string(c.value, '$.code') = '${code}')`
       );
     }
   } else {
     // No pipe: bare code or boolean
     return (
-      `json_extract_string(_raw, '${jsonPath}.code') = '${escapedValue}' OR ` +
-      `json_extract_string(_raw, '${jsonPath}') = '${escapedValue}' OR ` +
-      `EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '${escapedValue}')`
+      `json_extract_string(${col}, '${jsonPath}.code') = '${escapedValue}' OR ` +
+      `json_extract_string(${col}, '${jsonPath}') = '${escapedValue}' OR ` +
+      `EXISTS (SELECT 1 FROM json_each(json_extract(${col}, '${jsonPath}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '${escapedValue}')`
     );
   }
 }
 
-function generateReferenceCondition(jsonPath: string, value: string): string {
+function generateReferenceCondition(col: string, jsonPath: string, value: string): string {
   const escapedValue = value.replaceAll("'", "''");
   return (
-    `json_extract_string(_raw, '${jsonPath}.reference') = '${escapedValue}' OR ` +
-    `json_extract_string(_raw, '${jsonPath}.reference') LIKE '%/${escapedValue}'`
+    `json_extract_string(${col}, '${jsonPath}.reference') = '${escapedValue}' OR ` +
+    `json_extract_string(${col}, '${jsonPath}.reference') LIKE '%/${escapedValue}'`
   );
 }
 
-function generateDateCondition(jsonPath: string, value: string): string {
+function generateDateCondition(col: string, jsonPath: string, value: string): string {
   const [prefix, dateValue] = parsePrefix(value);
   const escapedDate = dateValue.replaceAll("'", "''");
-  const field = `json_extract_string(_raw, '${jsonPath}')`;
+  const field = `json_extract_string(${col}, '${jsonPath}')`;
 
   switch (prefix) {
     case "eq":
@@ -437,14 +470,14 @@ function generateDateCondition(jsonPath: string, value: string): string {
   }
 }
 
-function generateNumberCondition(jsonPath: string, value: string): string {
+function generateNumberCondition(col: string, jsonPath: string, value: string): string {
   const [prefix, numValue] = parsePrefix(value);
-  const parsed = parseFloat(numValue);
+  const parsed = parseNumber(numValue);
   if (isNaN(parsed)) {
     throw new Error(`Invalid numeric value: ${numValue}`);
   }
 
-  const field = `CAST(json_extract_string(_raw, '${jsonPath}') AS DOUBLE)`;
+  const field = `CAST(json_extract_string(${col}, '${jsonPath}') AS DOUBLE)`;
 
   switch (prefix) {
     case "eq":
@@ -465,7 +498,7 @@ function generateNumberCondition(jsonPath: string, value: string): string {
   }
 }
 
-function generateQuantityCondition(jsonPath: string, value: string): string {
+function generateQuantityCondition(col: string, jsonPath: string, value: string): string {
   const [prefix, rest] = parsePrefix(value);
   // Mirror Rust's rest.splitn(3, '|'): at most 3 parts; the 3rd absorbs any remaining pipes.
   const rawParts = rest.split("|");
@@ -475,15 +508,15 @@ function generateQuantityCondition(jsonPath: string, value: string): string {
   const numStr = parts[0];
 
   // NOTE: Rust parses num_value via .parse::<f64>() then embeds via Display (always decimal,
-  // e.g. 0.0000001 not 1e-7). JS parseFloat + template-literal can emit scientific notation for
+  // e.g. 0.0000001 not 1e-7). JS Number + template-literal can emit scientific notation for
   // very small inputs (e.g. 1e-7). This is a documented minor divergence; scientific-notation
   // quantity values do not occur in real FHIR searches.
-  const parsed = parseFloat(numStr);
+  const parsed = parseNumber(numStr);
   if (isNaN(parsed)) {
     throw new Error(`Invalid numeric quantity value: ${numStr}`);
   }
 
-  const field = `CAST(json_extract_string(_raw, '${jsonPath}.value') AS DOUBLE)`;
+  const field = `CAST(json_extract_string(${col}, '${jsonPath}.value') AS DOUBLE)`;
 
   let numCondition: string;
   switch (prefix) {
@@ -513,18 +546,78 @@ function generateQuantityCondition(jsonPath: string, value: string): string {
   if (parts.length >= 3) {
     const system = parts[1].replaceAll("'", "''");
     const code = parts[2].replaceAll("'", "''");
-    return `(${numCondition} AND json_extract_string(_raw, '${jsonPath}.system') = '${system}' AND json_extract_string(_raw, '${jsonPath}.code') = '${code}')`;
+    return `(${numCondition} AND json_extract_string(${col}, '${jsonPath}.system') = '${system}' AND json_extract_string(${col}, '${jsonPath}.code') = '${code}')`;
   } else if (parts.length === 2) {
     const code = parts[1].replaceAll("'", "''");
-    return `(${numCondition} AND (json_extract_string(_raw, '${jsonPath}.code') = '${code}' OR json_extract_string(_raw, '${jsonPath}.unit') = '${code}'))`;
+    return `(${numCondition} AND (json_extract_string(${col}, '${jsonPath}.code') = '${code}' OR json_extract_string(${col}, '${jsonPath}.unit') = '${code}'))`;
   } else {
     return numCondition;
   }
 }
 
-function generateUriCondition(jsonPath: string, value: string): string {
+/** Parses a finite decimal number; NaN for anything else. */
+function parseNumber(value: string): number {
+  return /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value) && isFinite(Number(value)) ? Number(value) : NaN;
+}
+
+function generateLastUpdatedCondition(value: string): string {
+  const [prefix, dateValue] = parsePrefix(value);
+  const [start, end] = parseDateRange(dateValue);
+  // Older rows can lack meta.lastUpdated; the column holds the write time.
+  const field = `COALESCE(TRY_CAST(json_extract_string(_raw, '$.meta.lastUpdated') AS TIMESTAMP), _last_updated)`;
+
+  switch (prefix) {
+    case "eq":
+    case "":
+      return `${field} >= TIMESTAMP '${start}' AND ${field} < TIMESTAMP '${end}'`;
+    case "ne":
+      return `${field} < TIMESTAMP '${start}' OR ${field} >= TIMESTAMP '${end}'`;
+    case "lt":
+    case "eb":
+      return `${field} < TIMESTAMP '${start}'`;
+    case "gt":
+    case "sa":
+      return `${field} >= TIMESTAMP '${end}'`;
+    case "ge":
+      return `${field} >= TIMESTAMP '${start}'`;
+    case "le":
+      return `${field} < TIMESTAMP '${end}'`;
+    default:
+      throw new Error(`Unknown date prefix: ${prefix}`);
+  }
+}
+
+/** The UTC half-open range `[start, end)` covered by a FHIR date or dateTime of any precision. */
+function parseDateRange(value: string): [string, string] {
+  const invalid = () => new Error(`Invalid date value: ${value}`);
+  const m = value.match(
+    /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T(\d{2}:\d{2})(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})?)?)?)?$/,
+  );
+  if (m === null || (m[6] !== undefined && m[5] === undefined)) throw invalid();
+  const [, year, month, day, minutes, seconds, fraction, zone] = m;
+
+  const date = `${year}-${month ?? "01"}-${day ?? "01"}`;
+  const midnight = new Date(`${date}T00:00:00Z`);
+  // Date rolls an out-of-range day over to the next month.
+  if (isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== date) throw invalid();
+
+  const start = minutes === undefined
+    ? midnight
+    : new Date(`${date}T${minutes}${seconds ?? ":00"}${(fraction ?? ".000").slice(0, 4)}${zone ?? "Z"}`);
+  if (isNaN(start.getTime())) throw invalid();
+
+  const end = new Date(start);
+  if (month === undefined) end.setUTCFullYear(end.getUTCFullYear() + 1);
+  else if (day === undefined) end.setUTCMonth(end.getUTCMonth() + 1);
+  else if (minutes === undefined) end.setUTCDate(end.getUTCDate() + 1);
+  else end.setTime(end.getTime() + (fraction !== undefined ? 1 : seconds !== undefined ? 1000 : 60_000));
+
+  return [start, end].map((d) => d.toISOString().replace("T", " ").replace("Z", "")) as [string, string];
+}
+
+function generateUriCondition(col: string, jsonPath: string, value: string): string {
   const escapedValue = value.replaceAll("'", "''");
-  return `json_extract_string(_raw, '${jsonPath}') = '${escapedValue}'`;
+  return `json_extract_string(${col}, '${jsonPath}') = '${escapedValue}'`;
 }
 
 function parsePrefix(value: string): [string, string] {

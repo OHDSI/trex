@@ -288,3 +288,21 @@ Deno.test("searchResources_count_sql_uses_as_cnt_alias", async () => {
   const body = await res.json();
   assertEquals(body.total, 3);
 });
+
+Deno.test("buildSearchSuffix_keeps_filters_and_repeated_params_encoded", () => {
+  assertEquals(
+    buildSearchSuffix([["_id", "p1"], ["code", "http://x|1"], ["code", "a&b"], ["_offset", "5"]]),
+    "&_id=p1&code=http%3A%2F%2Fx%7C1&code=a%26b",
+  );
+});
+
+Deno.test("searchResources_rejects_unsupported_filter_with_400", async () => {
+  const { conn, calls } = makeFakeConn(new Map());
+  const err = await assertRejects(
+    () => searchResources("ds1", "Patient", [["_text", "x"]], conn, makeState(["Patient"])),
+    FhirError,
+    "Unknown search parameter '_text'",
+  );
+  assertEquals((err as FhirError).status, 400);
+  assertEquals(calls.length, 0);
+});
