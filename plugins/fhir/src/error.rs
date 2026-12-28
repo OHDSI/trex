@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 pub enum AppError {
     NotFound(String),
     BadRequest(String),
+    Unauthorized(String),
     Forbidden(String),
     Conflict(String),
     Gone(String),
@@ -19,6 +20,7 @@ impl AppError {
         match self {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Gone(_) => StatusCode::GONE,
@@ -31,6 +33,7 @@ impl AppError {
         match self {
             AppError::NotFound(_) => "not-found",
             AppError::BadRequest(_) => "invalid",
+            AppError::Unauthorized(_) => "login",
             AppError::Forbidden(_) => "forbidden",
             AppError::Conflict(_) => "conflict",
             AppError::Gone(_) => "deleted",
@@ -43,6 +46,7 @@ impl AppError {
         match self {
             AppError::NotFound(msg)
             | AppError::BadRequest(msg)
+            | AppError::Unauthorized(msg)
             | AppError::Forbidden(msg)
             | AppError::Conflict(msg)
             | AppError::Gone(msg)
@@ -88,6 +92,7 @@ mod tests {
     fn status_code_mapping() {
         assert_eq!(AppError::NotFound("x".into()).status_code(), StatusCode::NOT_FOUND);
         assert_eq!(AppError::BadRequest("x".into()).status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(AppError::Unauthorized("x".into()).status_code(), StatusCode::UNAUTHORIZED);
         assert_eq!(AppError::Forbidden("x".into()).status_code(), StatusCode::FORBIDDEN);
         assert_eq!(AppError::Conflict("x".into()).status_code(), StatusCode::CONFLICT);
         assert_eq!(AppError::Gone("x".into()).status_code(), StatusCode::GONE);
@@ -99,6 +104,7 @@ mod tests {
     fn issue_code_mapping() {
         assert_eq!(AppError::NotFound("x".into()).issue_code(), "not-found");
         assert_eq!(AppError::BadRequest("x".into()).issue_code(), "invalid");
+        assert_eq!(AppError::Unauthorized("x".into()).issue_code(), "login");
         assert_eq!(AppError::Forbidden("x".into()).issue_code(), "forbidden");
         assert_eq!(AppError::Conflict("x".into()).issue_code(), "conflict");
         assert_eq!(AppError::Gone("x".into()).issue_code(), "deleted");
