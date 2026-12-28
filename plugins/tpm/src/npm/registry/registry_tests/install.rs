@@ -1,7 +1,9 @@
 // Owned by Stream 3.
 
 use super::super::*;                                          // npm::registry::*
-use crate::npm::test_support::{build_minimal_tarball, build_tarball_with_paths, sha1_hex};
+use crate::npm::test_support::{
+  build_minimal_tarball, build_tarball_with_link, build_tarball_with_paths, sha1_hex,
+};
 
 fn mocked_registry(server: &mockito::Server) -> NpmRegistry {
   NpmRegistry::with_registry_url(Some(server.url())).expect("client builds")
@@ -309,4 +311,110 @@ fn install_package_with_deps_continues_after_dependency_failure() {
   let dep_failed = results.iter().any(|x| x.package == "baddep" && !x.success);
   assert!(root_ok, "root should have succeeded: {:?}", results);
   assert!(dep_failed, "baddep should have failed: {:?}", results);
+}
+
+/// Install `tarball` as `widget@<version>` into `dir` from a mocked registry.
+fn install_widget(dir: &Path, version: &str, tarball: Vec<u8>) -> NpmResult<InstallResponse> {
+  let mut server = mockito::Server::new();
+  let shasum = sha1_hex(&tarball);
+  let tarball_url = format!("{}/widget.tgz", server.url());
+  let body = metadata_body("widget", version, &tarball_url, &shasum, "{}");
+  let _meta = server.mock("GET", "/widget").with_status(200).with_body(body).create();
+  let _tgz = server.mock("GET", "/widget.tgz").with_status(200).with_body(tarball).create();
+  mocked_registry(&server).install_package("widget", dir.to_str().unwrap())
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+  let mut names: Vec<String> = std::fs::read_dir(dir)
+    .unwrap()
+    .map(|e| e.unwrap().file_name().into_string().unwrap())
+    .collect();
+  names.sort();
+  names
+}
+
+#[test]
+fn install_package_only_writes_inside_package_dir() {
+  for kind in [tar::EntryType::Symlink, tar::EntryType::Link] {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install = tmp.path().join("plugins");
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("file"), "original").unwrap();
+    let (target, file) = if kind == tar::EntryType::Symlink {
+      (other.clone(), "package/link/file")
+    } else {
+      (other.join("file"), "package/link")
+    };
+
+    let tarball = build_tarball_with_link(kind, "package/link", target.to_str().unwrap(), file);
+    let err = install_widget(&install, "2.0.0", tarball).expect_err("links are not installed");
+
+    assert!(err.to_string().contains("Unsupported tar entry type"), "{}", err);
+    assert_eq!(std::fs::read_to_string(other.join("file")).unwrap(), "original");
+    assert_eq!(dir_names(&other), ["file"]);
+    assert!(dir_names(&install).is_empty(), "{:?}", dir_names(&install));
+  }
+}
+
+#[test]
+fn failed_update_keeps_previous_version() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  install_widget(tmp.path(), "1.0.0", build_minimal_tarball("widget", "1.0.0", "")).expect("ok");
+
+  let bad = build_tarball_with_paths(&[
+    ("package/package.json", br#"{"name":"widget","version":"2.0.0"}"#),
+    ("package/../../out.txt", b"x"),
+  ]);
+  install_widget(tmp.path(), "2.0.0", bad).expect_err("unsafe entry");
+  let mut truncated = build_minimal_tarball("widget", "2.0.0", "");
+  truncated.truncate(truncated.len() / 2);
+  install_widget(tmp.path(), "2.0.0", truncated).expect_err("truncated archive");
+
+  let pkg = std::fs::read_to_string(tmp.path().join("widget/package.json")).unwrap();
+  assert!(pkg.contains(r#""version":"1.0.0""#), "{}", pkg);
+  assert_eq!(dir_names(tmp.path()), ["widget"]);
+}
+
+#[test]
+fn update_replaces_previous_version() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let v1 = build_tarball_with_paths(&[
+    ("package/package.json", br#"{"name":"widget","version":"1.0.0"}"#),
+    ("package/dropped.js", b"x"),
+  ]);
+  install_widget(tmp.path(), "1.0.0", v1).expect("ok");
+  install_widget(tmp.path(), "2.0.0", build_minimal_tarball("widget", "2.0.0", "")).expect("ok");
+
+  let pkg = std::fs::read_to_string(tmp.path().join("widget/package.json")).unwrap();
+  assert!(pkg.contains(r#""version":"2.0.0""#), "{}", pkg);
+  assert_eq!(dir_names(&tmp.path().join("widget")), ["package.json"]);
+  assert_eq!(dir_names(tmp.path()), ["widget"]);
+}
+
+#[test]
+fn replace_dir_restores_previous_contents_on_failure() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let dest = tmp.path().join("widget");
+  std::fs::create_dir(&dest).unwrap();
+  std::fs::write(dest.join("package.json"), "old").unwrap();
+
+  // No `new` directory in the staging area, so the final rename fails.
+  let mut staging = StagingDir::create(tmp.path()).unwrap();
+  assert!(replace_dir(&mut staging, &dest).is_err());
+  drop(staging);
+
+  assert_eq!(std::fs::read_to_string(dest.join("package.json")).unwrap(), "old");
+  assert_eq!(dir_names(tmp.path()), ["widget"]);
+}
+
+#[test]
+fn copy_dir_copies_nested_contents() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let from = tmp.path().join("from");
+  std::fs::create_dir_all(from.join("a/b")).unwrap();
+  std::fs::write(from.join("a/b/file"), "x").unwrap();
+  copy_dir(&from, &tmp.path().join("to")).unwrap();
+  assert_eq!(std::fs::read_to_string(tmp.path().join("to/a/b/file")).unwrap(), "x");
 }

@@ -1,7 +1,8 @@
 use reqwest::blocking::Client;
 use semver::{Version, VersionReq};
 use sha1::{Digest, Sha1};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::types::{
@@ -93,6 +94,211 @@ fn assert_path_contained(root: &Path, child: &Path) -> NpmResult<()> {
       child.display()
     )))
   }
+}
+
+// Temporary directory next to the package being installed, removed on drop.
+// Package scanners skip it: its contents sit one level deeper than they look.
+struct StagingDir {
+  path: PathBuf,
+  keep: bool,
+}
+
+impl StagingDir {
+  fn create(parent: &Path) -> NpmResult<Self> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+      let path = parent.join(format!(
+        ".tpm-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+      ));
+      match std::fs::create_dir(&path) {
+        Ok(()) => return Ok(Self { path, keep: false }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        Err(e) => {
+          return Err(NpmError::Other(format!(
+            "Failed to create staging directory {}: {}",
+            path.display(),
+            e
+          )))
+        }
+      }
+    }
+  }
+}
+
+impl Drop for StagingDir {
+  fn drop(&mut self) {
+    if !self.keep {
+      let _ = std::fs::remove_dir_all(&self.path);
+    }
+  }
+}
+
+fn extract_tarball(data: &[u8], dest_dir: &Path) -> NpmResult<()> {
+  use flate2::read::GzDecoder;
+  use std::io::Cursor;
+
+  let cursor = Cursor::new(data);
+  let decoder = GzDecoder::new(cursor);
+  let mut archive = tar::Archive::new(decoder);
+
+  archive.set_preserve_permissions(true);
+  archive.set_preserve_mtime(true);
+  archive.set_unpack_xattrs(false);
+
+  for entry in archive
+    .entries()
+    .map_err(|e| NpmError::Other(e.to_string()))?
+  {
+    let mut entry = entry.map_err(|e| NpmError::Other(e.to_string()))?;
+
+    let kind = entry.header().entry_type();
+    if kind.is_pax_global_extensions() {
+      continue;
+    }
+    // `npm pack` only emits regular files and directories.
+    if !(kind.is_file()
+      || kind.is_dir()
+      || kind.is_contiguous()
+      || kind.is_gnu_sparse())
+    {
+      return Err(NpmError::Other(format!(
+        "Unsupported tar entry type {:?}: {}",
+        kind,
+        entry.path().map_err(|e| NpmError::Other(e.to_string()))?.display()
+      )));
+    }
+
+    let path = entry.path().map_err(|e| NpmError::Other(e.to_string()))?;
+
+    let stripped_path = path.strip_prefix("package").unwrap_or(&path);
+
+    // Reject any tar entry that would escape dest_dir: absolute paths,
+    // parent components, or root/prefix components. The tar crate's
+    // Entry::unpack() does NOT validate this on its own (per its docs).
+    if stripped_path.is_absolute()
+      || stripped_path.components().any(|c| {
+        matches!(
+          c,
+          Component::ParentDir | Component::Prefix(_) | Component::RootDir
+        )
+      })
+    {
+      return Err(NpmError::Other(format!(
+        "Refusing tar entry with unsafe path: {}",
+        stripped_path.display()
+      )));
+    }
+
+    let dest_path = dest_dir.join(stripped_path);
+
+    if let Some(parent) = dest_path.parent() {
+      if let Err(e) = std::fs::create_dir_all(parent) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+          return Err(NpmError::Other(format!(
+            "Failed to create directory {}: {}",
+            parent.display(),
+            e
+          )));
+        }
+      }
+    }
+
+    if let Err(e) = entry.unpack(&dest_path) {
+      if e.kind() == std::io::ErrorKind::NotFound {
+        use std::io::{Read, Write};
+
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).map_err(|e| {
+          NpmError::Other(format!("Failed to read entry content: {}", e))
+        })?;
+
+        let mut file = std::fs::File::create(&dest_path).map_err(|e| {
+          NpmError::Other(format!(
+            "Failed to create file {}: {}",
+            dest_path.display(),
+            e
+          ))
+        })?;
+
+        file.write_all(&content).map_err(|e| {
+          NpmError::Other(format!(
+            "Failed to write file {}: {}",
+            dest_path.display(),
+            e
+          ))
+        })?;
+      } else {
+        return Err(NpmError::Other(format!(
+          "Failed to extract file {}: {}",
+          dest_path.display(),
+          e
+        )));
+      }
+    }
+  }
+
+  Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+  std::fs::create_dir(to)?;
+  for entry in std::fs::read_dir(from)? {
+    let entry = entry?;
+    let (src, dst) = (entry.path(), to.join(entry.file_name()));
+    let kind = entry.file_type()?;
+    if kind.is_dir() {
+      copy_dir(&src, &dst)?;
+    } else if kind.is_symlink() {
+      #[cfg(unix)]
+      std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+      #[cfg(not(unix))]
+      std::fs::copy(&src, &dst)?;
+    } else {
+      std::fs::copy(&src, &dst)?;
+    }
+  }
+  std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
+}
+
+// Put `<staging>/new` in place of `dest`. The previous contents stay in
+// `<staging>/old` until then and are moved back if the swap fails.
+fn replace_dir(staging: &mut StagingDir, dest: &Path) -> NpmResult<()> {
+  let backup = staging.path.join("old");
+  let swap = || -> std::io::Result<()> {
+    if dest.symlink_metadata().is_ok() {
+      if let Err(e) = std::fs::rename(dest, &backup) {
+        // overlayfs refuses to rename directories that come from an image layer.
+        if e.kind() != std::io::ErrorKind::CrossesDevices {
+          return Err(e);
+        }
+        if let Err(e) = copy_dir(dest, &backup) {
+          let _ = std::fs::remove_dir_all(&backup);
+          return Err(e);
+        }
+        std::fs::remove_dir_all(dest)?;
+      }
+    }
+    std::fs::rename(staging.path.join("new"), dest)
+  };
+
+  swap().map_err(|e| {
+    let mut message = format!("Failed to replace {}: {}", dest.display(), e);
+    if backup.exists() {
+      let _ = std::fs::remove_dir_all(dest);
+      if let Err(e) = std::fs::rename(&backup, dest) {
+        staging.keep = true;
+        message = format!(
+          "{}; previous version kept in {}: {}",
+          message,
+          backup.display(),
+          e
+        );
+      }
+    }
+    NpmError::Other(message)
+  })
 }
 
 pub struct NpmRegistry {
@@ -352,97 +558,23 @@ impl NpmRegistry {
       std::path::Path::new(install_dir).join(&resolved.package)
     };
 
-    std::fs::create_dir_all(&package_dir).map_err(|e| {
+    let parent_dir = package_dir
+      .parent()
+      .ok_or_else(|| NpmError::Other("Path has no parent".to_string()))?;
+    std::fs::create_dir_all(parent_dir).map_err(|e| {
       NpmError::Other(format!("Failed to create install directory: {}", e))
     })?;
 
-    // After mkdir we can canonicalize and confirm containment within install_dir.
+    // With the parent in place, confirm containment within install_dir.
     assert_path_contained(std::path::Path::new(install_dir), &package_dir)?;
 
-    use flate2::read::GzDecoder;
-    use std::io::Cursor;
-
-    let cursor = Cursor::new(tarball_bytes);
-    let decoder = GzDecoder::new(cursor);
-    let mut archive = tar::Archive::new(decoder);
-
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_mtime(true);
-    archive.set_unpack_xattrs(false);
-
-    for entry in archive
-      .entries()
-      .map_err(|e| NpmError::Other(e.to_string()))?
-    {
-      let mut entry = entry.map_err(|e| NpmError::Other(e.to_string()))?;
-      let path = entry.path().map_err(|e| NpmError::Other(e.to_string()))?;
-
-      let stripped_path = path.strip_prefix("package").unwrap_or(&path);
-
-      // Reject any tar entry that would escape package_dir: absolute paths,
-      // parent components, or root/prefix components. The tar crate's
-      // Entry::unpack() does NOT validate this on its own (per its docs).
-      if stripped_path.is_absolute()
-        || stripped_path.components().any(|c| {
-          matches!(
-            c,
-            Component::ParentDir | Component::Prefix(_) | Component::RootDir
-          )
-        })
-      {
-        return Err(NpmError::Other(format!(
-          "Refusing tar entry with unsafe path: {}",
-          stripped_path.display()
-        )));
-      }
-
-      let dest_path = package_dir.join(stripped_path);
-
-      if let Some(parent) = dest_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-          if e.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(NpmError::Other(format!(
-              "Failed to create directory {}: {}",
-              parent.display(),
-              e
-            )));
-          }
-        }
-      }
-
-      if let Err(e) = entry.unpack(&dest_path) {
-        if e.kind() == std::io::ErrorKind::NotFound {
-          use std::io::{Read, Write};
-
-          let mut content = Vec::new();
-          entry.read_to_end(&mut content).map_err(|e| {
-            NpmError::Other(format!("Failed to read entry content: {}", e))
-          })?;
-
-          let mut file = std::fs::File::create(&dest_path).map_err(|e| {
-            NpmError::Other(format!(
-              "Failed to create file {}: {}",
-              dest_path.display(),
-              e
-            ))
-          })?;
-
-          file.write_all(&content).map_err(|e| {
-            NpmError::Other(format!(
-              "Failed to write file {}: {}",
-              dest_path.display(),
-              e
-            ))
-          })?;
-        } else {
-          return Err(NpmError::Other(format!(
-            "Failed to extract file {}: {}",
-            dest_path.display(),
-            e
-          )));
-        }
-      }
-    }
+    let mut staging = StagingDir::create(parent_dir)?;
+    let new_dir = staging.path.join("new");
+    std::fs::create_dir(&new_dir).map_err(|e| {
+      NpmError::Other(format!("Failed to create {}: {}", new_dir.display(), e))
+    })?;
+    extract_tarball(&tarball_bytes, &new_dir)?;
+    replace_dir(&mut staging, &package_dir)?;
 
     Ok(InstallResponse {
       package: resolved.package,

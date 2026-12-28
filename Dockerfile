@@ -392,7 +392,7 @@ RUN set -eu; \
       arm64) ONNX_RID=linux-arm64; ONNX_SHA256="$ONNXRUNTIME_SHA256_ARM64" ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH for onnxruntime" >&2; exit 1 ;; \
     esac; \
-    cd /tmp && curl -fsSL -o onnxruntime.nupkg \
+    cd /tmp && curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 180 --retry-max-time 300 -o onnxruntime.nupkg \
       "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg" && \
     unzip -q -j onnxruntime.nupkg "runtimes/${ONNX_RID}/native/libonnxruntime.so" -d onnxruntime && \
     echo "${ONNX_SHA256}  onnxruntime/libonnxruntime.so" | sha256sum -c - && \
