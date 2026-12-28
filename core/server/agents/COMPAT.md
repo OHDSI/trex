@@ -1,12 +1,63 @@
 # eve compatibility notes
 
 This documents how trex's `agents` plugin type (spec `specs/006-agents-plugin-type/`)
-compares to real eve, as reconciled against `npm:eve@0.19.0` (`npm pack eve@latest`,
+compares to real eve. It was first reconciled against `npm:eve@0.19.0` (`npm pack eve@latest`,
 2026-07-03 — docs and source read from the packed tarball under
-`docs/` and `dist/`). It supersedes the provisional vocabulary this
+`docs/` and `dist/`); the surface `eve eval` and other eve clients talk to was
+then updated to eve 1.10.0 (2026-12-10) — see "eve 1.10 (stream version 27)"
+below, which takes precedence over older notes where they disagree. It supersedes the provisional vocabulary this
 implementation started with; `core/server/agents/service/events.ts` and
 `handler.ts` were updated in the same commit as this file so the wire surface
 matches what's documented below, not the earlier guesses.
+
+## eve 1.10 (stream version 27)
+
+eve 1.0 replaced the session stream format (v26 → v27, most event names
+changed) and tightened the health and info contracts. eve 1.x clients
+(`eve eval --url`, `eve/client`) refuse anything else, and they send no
+version preference, so trex now serves the 1.x contract by default on the
+same `/eve/v1` routes. Verified end to end with the real `eve@1.10.0` CLI
+against the real handler/store/loader (single turn, a follow-up on the same
+session, and a raw POST read back with `t.target.attach(id).nextTurn()`).
+
+- **Health:** `GET /eve/v1/health` → `{ ok: true, status: "ready", workflowId }`
+  (eve validates this shape strictly).
+- **Info:** `GET /eve/v1/info` is agent-info version 5 (`service/agent-info.ts`).
+  trex's additions ride inside the entries: `clientOnly` on tools, `pack` on
+  skills.
+- **Delivery ids:** `POST /eve/v1/session` and `POST /eve/v1/session/:id` return
+  `{ sessionId, deliveryId }`. The id is recorded on the turn as
+  `metadata.eveDeliveryId`, and the stream admits that turn's delivery under
+  it, which is what eve 1.x clients wait for.
+- **Stream:** `GET /eve/v1/session/:id/stream` is version 27 by default
+  (`service/stream-v27.ts`): `x-eve-stream-version: 27`,
+  `x-eve-stream-format: ndjson`, `x-eve-stream-tail-index`, and eve's
+  `startIndex` (negative counts from the tail), `follow` and
+  `includeTailIndex` semantics. The lines are derived from the persisted
+  turns and steps — not the live publish() fan-out — so every read of a
+  session numbers its lines identically, and translated by eve's own v26
+  reader, taken over unmodified (apart from import paths) from eve 1.10.0 into
+  `eve-protocol/` (Apache-2.0, see its LICENSE and NOTICE). trex's built-in
+  `skill` tool is reported as a skill load (`calledSkill`), and a tool call
+  with no stored result is settled `interrupted` when its turn ends.
+- **v26 opt-in:** send `x-eve-stream-version: 26` or `?streamVersion=26` to get
+  the previous vocabulary, byte for byte. trex's own clients (devx, claw,
+  d2esupport, web) pin this until they move to v27.
+
+Known gaps:
+
+- Publish-only events (text deltas, `tool.event`, `message.queued`, …) have no
+  stored row and so are absent from the v27 stream; a v27 reader sees each
+  reply when it completes.
+- A message queued behind a running turn is stored without metadata, so the
+  turn that later drains it does not carry that POST's delivery id.
+- Approvals are not translated to v27 interactions yet (`input.requested` is
+  publish-only), and eve 1.x `answers` are not accepted — use
+  `inputResponses` or the approval route.
+- The eve channel adapter's stream (`channels/adapters/eve.ts`) still serves
+  v26.
+- eve 1.x routes `cancel`, `clear`, `compact` and `end` are not implemented.
+- The `eve` CLI 1.x needs Node.js 24 or newer.
 
 ## What we implement
 
@@ -19,8 +70,32 @@ An eve-layout agent directory (`instructions.md`, `agent.ts`, `tools/*.ts`,
   header.
 - `POST /eve/v1/session/:id` — send a follow-up turn (`message`) and/or answer
   a pending human-input request (`inputResponses`).
+- trex addition on both routes above, when the body carries a `message`: the
+  response says what that message did — `turnId` when it started a turn (the
+  id every event of that turn carries as `data.turnId`), or `queued: true` and
+  `runningTurnId` when a turn was already running and the message waits in its
+  follow-up queue. Neither field means the message was not started at all. A
+  client attaching the stream from a cursor uses `turnId` to skip an earlier
+  turn's replayed `message.completed`/`turn.completed` instead of taking it for
+  its own reply.
 - `GET /eve/v1/session/:id/stream` — NDJSON (one JSON object per line) event
-  stream, replayable from `?startIndex=<n>`.
+  stream, replayable from `?startIndex=<n>`. trex addition on v26:
+  `?turnId=<id>` makes the cross-worker fallback wait for that turn rather
+  than whichever turn is latest at attach time, and its `session.waiting` /
+  `session.failed` carry that `turnId`.
+- `POST /eve/v1/session/:id/cancel` — trex addition: interrupt the running
+  turn (owner-only; `{cancelled: false}` when nothing runs). The turn ends as
+  `turn.failed` with `cancelled: true` (stored as `failed` + error
+  `turn cancelled by user`), the session goes to `session.waiting`, its
+  pending approval is denied, and queued messages stay queued for the next
+  message. The v27 stream reports it as eve's `turn.cancelled`. The next
+  turn's model input carries a `<turn_aborted>` note
+  (`service/context/history.ts`). Per worker: a turn running on another
+  worker is only marked cancelled in the database (`service/aborts.ts`).
+  A message sent while a top-level turn runs is still queued (and
+  acknowledged with `message.queued`), but is now steered into that turn at
+  its next step boundary (`service/steer.ts`), persisted as a
+  `user-message` step and announced/replayed as `message.steered`.
 - `GET /eve/v1/health`, `GET /eve/v1/info` — target verification routes (the
   ones eve's own `eve eval --url` / `eve dev <url>` poll before treating a URL
   as a live target).
@@ -2026,15 +2101,17 @@ tools touched, without the caller re-reading the whole tree. Two pieces make
 it work:
 
 - **Recording** (`toolset.ts`'s `authoredTool`): after a call to `Write`,
-  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile` or `RenameFile`
-  (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`, reused by its new
+  `Edit`, `DeleteFile`, `SearchReplace`, `CopyFile`, `RenameFile` or
+  `ApplyPatch` (`scope-key.ts`'s `PATH_TOOLS`/`PAIR_TOOLS`/`PATCH_TOOLS`, reused by its new
   `touchedPaths` helper so this can never drift from the escalate floor's own
   path/pair scope-key derivation) returns successfully — never for a call the
   approval gate denied, and never for a tool result shaped `{error}` (a tool
   that itself failed did not touch what it claims to) — the normalized
   path(s) are appended to `agents.turns.touched_paths` (migration `V12`, a
   `TEXT[]` column, default `{}`) via `store.recordTouchedPaths`. A copy/rename
-  records BOTH endpoints separately, not one JSON-joined pair.
+  records BOTH endpoints separately, not one JSON-joined pair; an `ApplyPatch`
+  records every file its patch adds, updates, deletes or moves (both ends of
+  a move).
 - **Serving** (`handler.ts`): the route first checks
   `store.turnBelongsToSession(turnId, sessionId)` — a turn from another
   session 404s exactly like an unknown one, never distinguishing the two

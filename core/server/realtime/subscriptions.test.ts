@@ -1,5 +1,6 @@
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Pool } from "pg";
+import { onRefreshHooks } from "./channel.ts";
 import {
   _deleteSubscriptions,
   _insertSubscriptions,
@@ -50,6 +51,16 @@ Deno.test({
         [ch.subscriptionIds[0]],
       );
       assertEquals(rows.rows[0].n, 1);
+
+      // A replaced token carries over to the stored claims.
+      ch.socket.claims = { role: "anon" };
+      for (const hook of onRefreshHooks) await hook(ch);
+      const refreshed = await pool.query(
+        "SELECT claims, claims_role::text AS role FROM realtime.subscription WHERE subscription_id = $1",
+        [ch.subscriptionIds[0]],
+      );
+      assertEquals(refreshed.rows[0], { claims: { role: "anon" }, role: "anon" });
+
       await _deleteSubscriptions(ch);
       assert(!hasSubscribers("public", "rt_sub_test"));
       await clearAllSubscriptions();

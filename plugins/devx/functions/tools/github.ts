@@ -23,8 +23,9 @@ async function getRemoteUrl(ctx): Promise<string> {
     const result = JSON.parse(await duckdb(
       `SELECT * FROM trex_devx_run_command('${escapeSql(ctx.workspacePath)}', 'git remote get-url origin')`
     ));
-    if (result.ok && result.output) {
-      return result.output.trim();
+    const url = String(result.stdout ?? result.output ?? "").trim();
+    if (result.ok && url) {
+      return url;
     }
   } catch { /* no remote */ }
   throw new Error("No git remote configured. Connect a GitHub repo first.");

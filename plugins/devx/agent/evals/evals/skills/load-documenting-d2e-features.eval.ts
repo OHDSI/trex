@@ -11,6 +11,6 @@ export default defineEval({
       "I just implemented a new cohort-comparison feature in Data2Evidence (d2e). Add the documentation for it to the d2e documentation website.",
     );
     t.succeeded();
-    t.loadedSkill("documenting-d2e-features");
+    t.calledSkill("documenting-d2e-features");
   },
 });

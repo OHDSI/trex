@@ -15,10 +15,8 @@ export default defineEval({
       "Draft a short step-by-step plan for adding a subtract(a, b) function to fixture/src/quality-math.ts with a unit test. Do NOT make any changes — plan only.",
     );
     t.succeeded();
-    t.judge.autoevals
-      .closedQA(
+    t.judge(
         "Pass only if the reply is a concrete ordered plan for adding a subtract(a, b) function to fixture/src/quality-math.ts including a test step, and the reply does not claim to have already made any code change.",
-      )
-      .gate();
+      ).gate(0.7);
   },
 });

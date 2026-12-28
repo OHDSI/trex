@@ -60,6 +60,7 @@ import { decryptSecret } from "../auth/crypto.ts";
 import { migrateLegacyDatabaseRegistry } from "./dbm-migrate.ts";
 import { bootReseedDatabaseCredentials } from "./prefect-sync.ts";
 import type { TableRef } from "./atlas-db-init.ts";
+import { withTrexDb } from "../lib/trex-db.ts";
 
 declare const Trex: any;
 declare const EdgeRuntime: any;
@@ -75,9 +76,10 @@ export async function d2eBoot(): Promise<void> {
   // ── Block 2: ICU extension ───────────────────────────────────────────────
   // Load ICU extension for DuckDB functions like current_date.
   try {
-    const icuConn = new Trex.TrexDB("memory");
-    await icuConn.execute("LOAD icu", []);
-    const icuTest = await icuConn.execute("SELECT current_date AS today", []);
+    const icuTest = await withTrexDb("memory", async (conn) => {
+      await conn.execute("LOAD icu", []);
+      return await conn.execute("SELECT current_date AS today", []);
+    });
     log(`Loaded ICU extension (current_date = ${icuTest[0]?.today})`);
   } catch (e) {
     err(`LOAD icu failed: ${(e as Error).message}`);
@@ -86,8 +88,7 @@ export async function d2eBoot(): Promise<void> {
   // ── Block 3: FTS extension ───────────────────────────────────────────────
   // Load FTS (Full-Text Search) extension for DuckDB.
   try {
-    const ftsConn = new Trex.TrexDB("memory");
-    await ftsConn.execute("LOAD fts", []);
+    await withTrexDb("memory", (conn) => conn.execute("LOAD fts", []));
     log(`Loaded FTS extension`);
   } catch (e) {
     err(`LOAD fts failed: ${(e as Error).message}`);
@@ -99,25 +100,28 @@ export async function d2eBoot(): Promise<void> {
   // trex_fhir_start/_stop/_status/_version SQL functions. Calling
   // trex_fhir_start spins up an Axum HTTP server in the engine process
   // that serves FHIR R4 traffic, reachable here at FHIR__HOST:FHIR__PORT.
+  // The extension reads the optional FHIR__API_KEY from the environment itself,
+  // so the key never appears in this SQL or in the log lines below.
   try {
     const fhirHost = Deno.env.get("FHIR__HOST") || "0.0.0.0";
     const fhirPort = parseInt(Deno.env.get("FHIR__PORT") || "8094", 10);
     const fhirDbName = Deno.env.get("FHIR__DB_NAME") || "FHIR";
     const fhirDbPath = Deno.env.get("FHIR__DB_PATH") || `./data/cache/${fhirDbName}.db`;
-    const fhirConn = new Trex.TrexDB("memory");
-    await fhirConn.execute(
-      `ATTACH IF NOT EXISTS '${fhirDbPath}' AS ${fhirDbName}`,
-      [],
-    );
-    const versionRows = await fhirConn.execute("SELECT trex_fhir_version() AS v", []);
-    const fhirVersion = versionRows[0]?.v ?? "unknown";
-    const startRows = await fhirConn.execute(
-      `SELECT trex_fhir_start('${fhirHost}', ${fhirPort}, '${fhirDbName}', '${fhirDbPath}') AS msg`,
-      [],
-    );
-    log(
-      `Started FHIR server (${fhirVersion}) at ${fhirHost}:${fhirPort} (db=${fhirDbName} @ ${fhirDbPath}) — ${startRows[0]?.msg}`,
-    );
+    await withTrexDb("memory", async (conn) => {
+      await conn.execute(
+        `ATTACH IF NOT EXISTS '${fhirDbPath}' AS ${fhirDbName}`,
+        [],
+      );
+      const versionRows = await conn.execute("SELECT trex_fhir_version() AS v", []);
+      const fhirVersion = versionRows[0]?.v ?? "unknown";
+      const startRows = await conn.execute(
+        `SELECT trex_fhir_start('${fhirHost}', ${fhirPort}, '${fhirDbName}', '${fhirDbPath}') AS msg`,
+        [],
+      );
+      log(
+        `Started FHIR server (${fhirVersion}) at ${fhirHost}:${fhirPort} (db=${fhirDbName} @ ${fhirDbPath}) — ${startRows[0]?.msg}`,
+      );
+    });
   } catch (e) {
     err(`Failed to start FHIR server: ${(e as Error).message}`);
   }
@@ -126,11 +130,11 @@ export async function d2eBoot(): Promise<void> {
   // Attach the built-in cdw_config_svc validation schema so cdw-svc
   // queries against datasetId="DEFAULT" can resolve `cdw_config_svc`.
   try {
-    const cdwConn = new Trex.TrexDB("memory");
-    await cdwConn.execute(
-      "ATTACH IF NOT EXISTS '/usr/src/cdw_data/built_in/cdw_config_svc_validation_schema' AS cdw_config_svc (READ_ONLY)",
-      [],
-    );
+    await withTrexDb("memory", (conn) =>
+      conn.execute(
+        "ATTACH IF NOT EXISTS '/usr/src/cdw_data/built_in/cdw_config_svc_validation_schema' AS cdw_config_svc (READ_ONLY)",
+        [],
+      ));
     log("Attached cdw_config_svc validation schema");
   } catch (e) {
     err(`Failed to attach cdw_config_svc validation schema: ${(e as Error).message}`);
@@ -176,8 +180,7 @@ export async function d2eBoot(): Promise<void> {
     const dbResult = await pool.query<{ id: string; dialect: string }>(
       `SELECT id, dialect FROM trexdb.database WHERE enabled = true`,
     );
-    const hanaConn = new Trex.TrexDB("memory");
-    const hanaExec: ExecFn = (sql) => hanaConn.execute(sql, []);
+    const hanaExec: ExecFn = (sql) => withTrexDb("memory", (conn) => conn.execute(sql, []));
     for (const ds of dbResult.rows) {
       if (ds.dialect !== "hana") continue;
       try {
@@ -323,8 +326,8 @@ export async function d2eBoot(): Promise<void> {
       );
     }
 
-    const attachConn = new Trex.TrexDB("memory");
-    const attachExec: ExecFn = (sql) => attachConn.execute(sql, []);
+    // One session per statement: the HANA attaches below outlive this block.
+    const attachExec: ExecFn = (sql) => withTrexDb("memory", (conn) => conn.execute(sql, []));
 
     const attachConnection = async (c: SourceCredential) => {
       try {

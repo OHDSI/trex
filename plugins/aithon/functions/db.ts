@@ -31,6 +31,19 @@ export async function withConnection<T>(fn: (conn: Conn) => Promise<T>): Promise
   }
 }
 
+/** Run `fn` in a transaction on `conn`; any error rolls it back and is rethrown. */
+export async function inTransaction<T>(conn: Conn, fn: () => Promise<T>): Promise<T> {
+  await conn.query("BEGIN TRANSACTION");
+  try {
+    const result = await fn();
+    await conn.query("COMMIT");
+    return result;
+  } catch (e) {
+    try { await conn.query("ROLLBACK"); } catch { /* DuckDB may have ended it already */ }
+    throw e;
+  }
+}
+
 /** Convenience: a query helper that returns the first row's `column0` JSON string,
  *  matching how the native handlers read scalar JSON results. */
 export async function scalarJson(conn: Conn, sql: string, params: unknown[] = []): Promise<string> {

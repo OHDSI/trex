@@ -125,3 +125,13 @@ def test_migrate_ordering(node_factory, tmp_path):
     assert result[0] == (1, "first", "applied")
     assert result[1] == (2, "second", "applied")
     assert result[2] == (3, "third", "applied")
+
+
+def test_named_schema_history_survives_pool_leases(node_factory):
+    node = _node(node_factory)
+    database = node.execute("SELECT current_database()")[0][0]
+    sql = f"SELECT * FROM trex_migration_run_schema('{MIGRATIONS_DIR}', 'custom', '{database}')"
+    assert [row[2] for row in node.execute(sql)] == ["applied", "applied"]
+    assert [row[2] for row in node.execute(sql)] == ["skipped", "skipped"]
+    assert node.execute("SELECT count(*) FROM custom.refinery_schema_history") == [(2,)]
+    assert node.execute("SELECT count(*) FROM custom.users") == [(0,)]

@@ -1,5 +1,6 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition } from "./types.ts";
+import { hasChat, noChatError } from "./chat_scope.ts";
 
 export const cronCreateTool: ToolDefinition<{
   schedule: string;
@@ -31,6 +32,8 @@ export const cronCreateTool: ToolDefinition<{
   modifiesState: true,
   execute: async (args, ctx) => {
     const label = args.name || args.prompt.slice(0, 50);
+    // devx.scheduled_tasks.chat_id is NOT NULL: each run posts into its chat.
+    if (!hasChat(ctx)) return noChatError("CronCreate", "Scheduled tasks run inside a devx chat.");
     try {
       await ctx.sql(
         `INSERT INTO devx.scheduled_tasks (chat_id, user_id, schedule, prompt, name) VALUES ($1, $2, $3, $4, $5)`,

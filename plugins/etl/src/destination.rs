@@ -3,20 +3,58 @@ use std::sync::{Arc, Mutex};
 
 use etl_lib::destination::Destination;
 use etl_lib::error::EtlResult;
-use etl_lib::types::{Event, TableId, TableRow};
+use etl_lib::types::{Cell, Event, PgLsn, TableId, TableRow};
 use etl_postgres::types::{ColumnSchema, TableSchema};
 
 use crate::pipeline_registry;
+use crate::sql::{catalog_lock, extract_i64_scalar, quote_ident, Session};
+use crate::state::{Position, StateDb, TableState};
 use crate::type_mapping::{cell_to_sql_literal, pg_type_to_duckdb};
 
 /// trexsql destination for the Supabase ETL pipeline.
 ///
 /// Implements the ETL `Destination` trait, writing CDC events and table rows
 /// into the local trexsql database via the shared trex_pool write queue.
-#[derive(Clone)]
 pub struct DuckDbDestination {
     pipeline_name: String,
+    /// Schemas read from the source catalog when a table was synchronised.
     schemas: Arc<Mutex<HashMap<TableId, TableSchema>>>,
+    progress: Option<Progress>,
+    stream: Mutex<Stream>,
+}
+
+/// Stored positions, shared by all workers of a pipeline.
+#[derive(Clone)]
+struct Progress {
+    db: StateDb,
+    applied: Arc<Mutex<HashMap<TableId, Position>>>,
+}
+
+/// What one replication connection has sent so far.
+#[derive(Default)]
+struct Stream {
+    relations: HashMap<TableId, TableSchema>,
+    positions: HashMap<TableId, Position>,
+}
+
+/// etl-lib clones the destination for every worker attempt, and every attempt
+/// opens a new replication connection, so a clone starts with an empty stream.
+impl Clone for DuckDbDestination {
+    fn clone(&self) -> Self {
+        Self {
+            pipeline_name: self.pipeline_name.clone(),
+            schemas: self.schemas.clone(),
+            progress: self.progress.clone(),
+            stream: Mutex::default(),
+        }
+    }
+}
+
+enum Statement {
+    /// Adds exactly one row.
+    Insert(String),
+    /// Reports the number of rows it changed.
+    Change(String),
 }
 
 impl DuckDbDestination {
@@ -27,20 +65,95 @@ impl DuckDbDestination {
         Self {
             pipeline_name,
             schemas,
+            progress: None,
+            stream: Mutex::default(),
+        }
+    }
+
+    /// A destination that commits its position with the rows it writes and skips
+    /// changes that `tables` already contains.
+    pub fn with_state(
+        pipeline_name: String,
+        schemas: Arc<Mutex<HashMap<TableId, TableSchema>>>,
+        db: StateDb,
+        tables: &std::collections::BTreeMap<TableId, TableState>,
+    ) -> Self {
+        let applied = tables.iter().map(|(id, t)| (*id, t.applied)).collect();
+        Self {
+            progress: Some(Progress {
+                db,
+                applied: Arc::new(Mutex::new(applied)),
+            }),
+            ..Self::new(pipeline_name, schemas)
         }
     }
 
     fn execute_sql(&self, sql: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let session_id = trex_pool_client::create_session()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let result = trex_pool_client::session_execute(session_id, sql);
-        let _ = trex_pool_client::destroy_session(session_id);
-        result
-            .map(|_| ())
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+        Session::open()?.execute(sql)?;
+        Ok(())
     }
 
-    fn build_ensure_schema_sql(schema_name: &str) -> String {
+    /// Runs the statements and stores the new positions in one transaction.
+    /// Returns the number of rows changed.
+    fn apply(
+        &self,
+        statements: &[Statement],
+        positions: &HashMap<TableId, Position>,
+    ) -> Result<u64, String> {
+        fn flush(session: &Session, inserts: &mut Vec<&str>) -> Result<u64, String> {
+            let rows = inserts.len() as u64;
+            if rows > 0 {
+                session.execute(&inserts.join(";\n"))?;
+                inserts.clear();
+            }
+            Ok(rows)
+        }
+
+        Session::open()?.transaction(|session| {
+            let mut rows = 0;
+            let mut inserts = Vec::new();
+            for statement in statements {
+                match statement {
+                    Statement::Insert(sql) => inserts.push(sql.as_str()),
+                    Statement::Change(sql) => {
+                        rows += flush(session, &mut inserts)?;
+                        let result = session.execute(sql)?;
+                        rows += extract_i64_scalar(&result).unwrap_or(0) as u64;
+                    }
+                }
+            }
+            rows += flush(session, &mut inserts)?;
+            if let Some(progress) = &self.progress {
+                for (id, position) in positions {
+                    progress.db.save_position(session, *id, *position)?;
+                }
+            }
+            Ok(rows)
+        })
+    }
+
+    /// The schema to decode a table's changes with, given a relation message.
+    ///
+    /// With REPLICA IDENTITY FULL every column is flagged as part of the key, so
+    /// the primary key has to come from the catalog schema. Otherwise the flags
+    /// name the columns that old rows contain, which need not be the primary key.
+    fn relation_schema(catalog: Option<&TableSchema>, relation: &TableSchema) -> TableSchema {
+        let mut schema = relation.clone();
+        let Some(catalog) = catalog else {
+            return schema;
+        };
+        let identity_full = relation.column_schemas.iter().all(|c| c.primary);
+        for column in &mut schema.column_schemas {
+            let known = catalog.column_schemas.iter().find(|c| c.name == column.name);
+            column.nullable = known.map_or(true, |c| c.nullable);
+            if identity_full {
+                column.primary = known.is_some_and(|c| c.primary);
+            }
+        }
+        schema
+    }
+
+    pub(crate) fn build_ensure_schema_sql(schema_name: &str) -> String {
         format!(
             "CREATE SCHEMA IF NOT EXISTS \"{}\"",
             schema_name.replace('"', "\"\"")
@@ -51,7 +164,66 @@ impl DuckDbDestination {
         self.execute_sql(&Self::build_ensure_schema_sql(schema_name))
     }
 
-    fn build_ensure_table_sql(table_schema: &TableSchema) -> String {
+    fn column_type(col: &ColumnSchema) -> String {
+        // PostgreSQL numeric typmod packs precision and signed 11-bit scale
+        // after a four-byte varlena header. Keep out-of-range values as text.
+        if col.typ == etl_lib::types::Type::NUMERIC && col.modifier >= 4 {
+            let modifier = col.modifier - 4;
+            let precision = modifier >> 16;
+            let scale = modifier & 0x7ff;
+            if (1..=38).contains(&precision) && scale <= precision {
+                return format!("DECIMAL({precision},{scale})");
+            }
+        }
+        pg_type_to_duckdb(&col.typ).to_owned()
+    }
+
+    fn destination_error(detail: String) -> etl_lib::error::EtlError {
+        etl_lib::error::EtlError::from((
+            etl_lib::error::ErrorKind::DestinationQueryFailed,
+            "cannot apply replication event",
+            detail,
+        ))
+    }
+
+    fn batch_schema<'a>(
+        &self,
+        batch: &'a mut HashMap<TableId, TableSchema>,
+        id: TableId,
+    ) -> EtlResult<&'a TableSchema> {
+        use std::collections::hash_map::Entry;
+        Ok(match batch.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let cache = self
+                    .schemas
+                    .lock()
+                    .map_err(|e| Self::destination_error(e.to_string()))?;
+                let schema = cache
+                    .get(&id)
+                    .ok_or_else(|| Self::destination_error(format!("missing schema for {id:?}")))?;
+                entry.insert(schema.clone())
+            }
+        })
+    }
+
+    pub(crate) fn build_drop_table_sql(table_schema: &TableSchema) -> String {
+        format!(
+            "DROP TABLE IF EXISTS {}.{}",
+            quote_ident(&table_schema.name.schema),
+            quote_ident(&table_schema.name.name)
+        )
+    }
+
+    /// `"column" = value`, or `IS NULL`, which `= NULL` would never match.
+    fn match_clause(column: &ColumnSchema, value: &Cell) -> String {
+        match value {
+            Cell::Null => format!("{} IS NULL", quote_ident(&column.name)),
+            value => format!("{} = {}", quote_ident(&column.name), cell_to_sql_literal(value)),
+        }
+    }
+
+    pub(crate) fn build_ensure_table_sql(table_schema: &TableSchema) -> String {
         let schema_name = &table_schema.name.schema;
         let table_name = &table_schema.name.name;
 
@@ -59,7 +231,7 @@ impl DuckDbDestination {
             .column_schemas
             .iter()
             .map(|col| {
-                let duckdb_type = pg_type_to_duckdb(&col.typ);
+                let duckdb_type = Self::column_type(col);
                 format!(
                     "\"{}\" {}",
                     col.name.replace('"', "\"\""),
@@ -80,6 +252,7 @@ impl DuckDbDestination {
         &self,
         table_schema: &TableSchema,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _guard = catalog_lock();
         self.ensure_schema(&table_schema.name.schema)?;
         self.execute_sql(&Self::build_ensure_table_sql(table_schema))
     }
@@ -92,7 +265,7 @@ impl DuckDbDestination {
             .column_schemas
             .iter()
             .map(|col| {
-                let duckdb_type = pg_type_to_duckdb(&col.typ);
+                let duckdb_type = Self::column_type(col);
                 format!(
                     "ALTER TABLE \"{}\".\"{}\" ADD COLUMN IF NOT EXISTS \"{}\" {}",
                     schema_name.replace('"', "\"\""),
@@ -109,7 +282,7 @@ impl DuckDbDestination {
         table_schema: &TableSchema,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         for sql in Self::build_schema_evolution_sqls(table_schema) {
-            let _ = self.execute_sql(&sql);
+            self.execute_sql(&sql)?;
         }
         Ok(())
     }
@@ -143,6 +316,8 @@ impl DuckDbDestination {
         table: &str,
         columns: &[ColumnSchema],
         row: &TableRow,
+        old: Option<&TableRow>,
+        is_unsent: impl Fn(usize) -> bool,
     ) -> Option<String> {
         let pk_cols: Vec<(usize, &ColumnSchema)> = columns
             .iter()
@@ -150,42 +325,44 @@ impl DuckDbDestination {
             .filter(|(_, c)| c.primary)
             .collect();
 
-        if pk_cols.is_empty() {
+        if pk_cols.is_empty() || row.values.len() != columns.len() {
             return None;
         }
 
+        // Without another value to write the key is set to itself.
+        let only_key = columns
+            .iter()
+            .enumerate()
+            .all(|(i, c)| c.primary || is_unsent(i));
         let set_clauses: Vec<String> = columns
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.primary)
-            .filter_map(|(i, c)| {
-                row.values.get(i).map(|v| {
-                    format!(
-                        "\"{}\" = {}",
-                        c.name.replace('"', "\"\""),
-                        cell_to_sql_literal(v)
-                    )
-                })
+            .filter(|(i, c)| {
+                if c.primary {
+                    old.is_some() || only_key
+                } else {
+                    !is_unsent(*i)
+                }
+            })
+            .map(|(i, c)| {
+                format!("{} = {}", quote_ident(&c.name), cell_to_sql_literal(&row.values[i]))
             })
             .collect();
-
-        if set_clauses.is_empty() {
-            return None;
-        }
 
         let where_clauses: Vec<String> = pk_cols
             .iter()
             .filter_map(|(i, c)| {
-                row.values.get(*i).map(|v| {
-                    format!(
-                        "\"{}\" = {}",
-                        c.name.replace('"', "\"\""),
-                        cell_to_sql_literal(v)
-                    )
-                })
+                // etl-lib moves an old value that did not change into the new row.
+                old.and_then(|o| o.values.get(*i))
+                    .filter(|v| **v != Cell::Null)
+                    .or(row.values.get(*i))
+                    .map(|v| Self::match_clause(c, v))
             })
             .collect();
 
+        if where_clauses.len() != pk_cols.len() {
+            return None;
+        }
         Some(format!(
             "UPDATE \"{}\".\"{}\" SET {} WHERE {}",
             schema.replace('"', "\"\""),
@@ -214,17 +391,12 @@ impl DuckDbDestination {
 
         let where_clauses: Vec<String> = pk_cols
             .iter()
-            .filter_map(|(i, c)| {
-                row.values.get(*i).map(|v| {
-                    format!(
-                        "\"{}\" = {}",
-                        c.name.replace('"', "\"\""),
-                        cell_to_sql_literal(v)
-                    )
-                })
-            })
+            .filter_map(|(i, c)| row.values.get(*i).map(|v| Self::match_clause(c, v)))
             .collect();
 
+        if where_clauses.len() != pk_cols.len() {
+            return None;
+        }
         Some(format!(
             "DELETE FROM \"{}\".\"{}\" WHERE {}",
             schema.replace('"', "\"\""),
@@ -239,35 +411,9 @@ impl Destination for DuckDbDestination {
         "duckdb"
     }
 
-    async fn truncate_table(&self, table_id: TableId) -> EtlResult<()> {
-        let schema = self
-            .schemas
-            .lock()
-            .map_err(|e| {
-                etl_lib::error::EtlError::from((
-                    etl_lib::error::ErrorKind::DestinationError,
-                    "schema lock failed",
-                    e.to_string(),
-                ))
-            })?
-            .get(&table_id)
-            .cloned();
-
-        if let Some(ts) = schema {
-            let sql = format!(
-                "DELETE FROM \"{}\".\"{}\"",
-                ts.name.schema.replace('"', "\"\""),
-                ts.name.name.replace('"', "\"\"")
-            );
-            self.execute_sql(&sql).map_err(|e| {
-                etl_lib::error::EtlError::from((
-                    etl_lib::error::ErrorKind::DestinationQueryFailed,
-                    "truncate failed",
-                    e.to_string(),
-                ))
-            })?;
-        }
-
+    async fn truncate_table(&self, _table_id: TableId) -> EtlResult<()> {
+        // Called before a copy starts. The store recreates a target it may replace
+        // and `cdc_only` must keep the existing rows, so there is nothing to do.
         Ok(())
     }
 
@@ -337,95 +483,133 @@ impl Destination for DuckDbDestination {
     async fn write_events(&self, events: Vec<Event>) -> EtlResult<()> {
         pipeline_registry::registry().transition_to_streaming_once(&self.pipeline_name);
 
-        let mut sql_batch = Vec::new();
-        let mut rows_written: u64 = 0;
-        let mut current_schemas: std::collections::HashMap<TableId, TableSchema> =
-            std::collections::HashMap::new();
+        let applied = match &self.progress {
+            Some(progress) => progress
+                .applied
+                .lock()
+                .map_err(|e| Self::destination_error(e.to_string()))?
+                .clone(),
+            None => HashMap::new(),
+        };
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|e| Self::destination_error(e.to_string()))?;
+        let Stream { relations, positions } = &mut *stream;
+        let mut new_positions: HashMap<TableId, Position> = HashMap::new();
+        // Advances the table's position; false if the change was applied before.
+        let mut advance = |id: TableId, commit_lsn: PgLsn, start_lsn: PgLsn| {
+            let position = positions.entry(id).or_default();
+            *position = position.next(commit_lsn, start_lsn);
+            let is_new = applied.get(&id).map_or(true, |a| *position > *a);
+            if is_new {
+                new_positions.insert(id, *position);
+            }
+            is_new
+        };
 
+        let mut statements = Vec::new();
         for event in &events {
             match event {
                 Event::Relation(rel) => {
-                    let ts = &rel.table_schema;
-                    if let Err(e) = self.ensure_table(ts) {
-                        eprintln!("etl: ensure_table error: {}", e);
-                    }
-                    if let Err(e) = self.handle_schema_evolution(ts) {
-                        eprintln!("etl: schema_evolution error: {}", e);
-                    }
-                    current_schemas.insert(ts.id, ts.clone());
-                    if let Ok(mut cache) = self.schemas.lock() {
-                        cache.insert(ts.id, ts.clone());
-                    }
+                    let ts = {
+                        let catalog = self
+                            .schemas
+                            .lock()
+                            .map_err(|e| Self::destination_error(e.to_string()))?;
+                        Self::relation_schema(catalog.get(&rel.table_schema.id), &rel.table_schema)
+                    };
+                    self.ensure_table(&ts)
+                        .and_then(|_| self.handle_schema_evolution(&ts))
+                        .map_err(|e| Self::destination_error(e.to_string()))?;
+                    relations.insert(ts.id, ts);
                 }
                 Event::Insert(ins) => {
-                    if let Some(ts) = current_schemas.get(&ins.table_id) {
-                        let stmt = self.build_insert_sql(
-                            &ts.name.schema,
-                            &ts.name.name,
-                            &ts.column_schemas,
-                            &ins.table_row,
-                        );
-                        sql_batch.push(stmt);
-                        rows_written += 1;
+                    if !advance(ins.table_id, ins.commit_lsn, ins.start_lsn) {
+                        continue;
                     }
+                    let ts = self.batch_schema(relations, ins.table_id)?;
+                    statements.push(Statement::Insert(self.build_insert_sql(
+                        &ts.name.schema,
+                        &ts.name.name,
+                        &ts.column_schemas,
+                        &ins.table_row,
+                    )));
                 }
                 Event::Update(upd) => {
-                    if let Some(ts) = current_schemas.get(&upd.table_id) {
-                        if let Some(stmt) = self.build_update_sql(
+                    if !advance(upd.table_id, upd.commit_lsn, upd.start_lsn) {
+                        continue;
+                    }
+                    let ts = self.batch_schema(relations, upd.table_id)?;
+                    let old = upd.old_table_row.as_ref();
+                    // See `unsent_columns` in vendor/postgres-replication: next to a key
+                    // tuple, NULL marks a value that the source did not send.
+                    let is_unsent = |i: usize| {
+                        old.is_some_and(|(is_key, row)| {
+                            *is_key && row.values.get(i) == Some(&Cell::Null)
+                        })
+                    };
+                    statements.push(Statement::Change(
+                        self.build_update_sql(
                             &ts.name.schema,
                             &ts.name.name,
                             &ts.column_schemas,
                             &upd.table_row,
-                        ) {
-                            sql_batch.push(stmt);
-                            rows_written += 1;
-                        }
-                    }
+                            old.map(|(_, row)| row),
+                            is_unsent,
+                        )
+                        .ok_or_else(|| Self::destination_error("missing update identity".into()))?,
+                    ));
                 }
                 Event::Delete(del) => {
-                    if let Some(old_row) = &del.old_table_row {
-                        if let Some(ts) = current_schemas.get(&del.table_id) {
-                            if let Some(stmt) = self.build_delete_sql(
-                                &ts.name.schema,
-                                &ts.name.name,
-                                &ts.column_schemas,
-                                &old_row.1,
-                            ) {
-                                sql_batch.push(stmt);
-                                rows_written += 1;
-                            }
-                        }
+                    if !advance(del.table_id, del.commit_lsn, del.start_lsn) {
+                        continue;
                     }
+                    let ts = self.batch_schema(relations, del.table_id)?;
+                    let stmt = del.old_table_row.as_ref().and_then(|(_, row)| {
+                        self.build_delete_sql(&ts.name.schema, &ts.name.name, &ts.column_schemas, row)
+                    });
+                    statements.push(Statement::Change(
+                        stmt.ok_or_else(|| Self::destination_error("missing delete identity".into()))?,
+                    ));
                 }
                 Event::Truncate(trunc) => {
                     for rel_id in &trunc.rel_ids {
-                        let tid = TableId::new(*rel_id);
-                        if let Some(ts) = current_schemas.get(&tid) {
-                            sql_batch.push(format!(
-                                "DELETE FROM \"{}\".\"{}\"",
-                                ts.name.schema.replace('"', "\"\""),
-                                ts.name.name.replace('"', "\"\"")
-                            ));
+                        let id = TableId::new(*rel_id);
+                        if !advance(id, trunc.commit_lsn, trunc.start_lsn) {
+                            continue;
                         }
+                        let ts = self.batch_schema(relations, id)?;
+                        statements.push(Statement::Change(format!(
+                            "DELETE FROM {}.{}",
+                            quote_ident(&ts.name.schema),
+                            quote_ident(&ts.name.name)
+                        )));
                     }
                 }
                 Event::Begin(_) | Event::Commit(_) | Event::Unsupported => {}
             }
         }
 
-        if !sql_batch.is_empty() {
-            let combined = sql_batch.join(";\n") + ";";
-            self.execute_sql(&combined).map_err(|e| {
-                etl_lib::error::EtlError::from((
-                    etl_lib::error::ErrorKind::DestinationQueryFailed,
-                    "batch SQL execution failed",
-                    e.to_string(),
-                ))
-            })?;
+        if statements.is_empty() {
+            return Ok(());
         }
-
-        if rows_written > 0 {
-            pipeline_registry::registry().update_stats(&self.pipeline_name, rows_written);
+        let rows_changed = self.apply(&statements, &new_positions).map_err(|e| {
+            etl_lib::error::EtlError::from((
+                etl_lib::error::ErrorKind::DestinationQueryFailed,
+                "batch SQL execution failed",
+                e,
+            ))
+        })?;
+        if let Some(progress) = &self.progress {
+            progress
+                .applied
+                .lock()
+                .map_err(|e| Self::destination_error(e.to_string()))?
+                .extend(new_positions);
+        }
+        if rows_changed > 0 {
+            pipeline_registry::registry().update_stats(&self.pipeline_name, rows_changed);
         }
 
         Ok(())
@@ -435,7 +619,7 @@ impl Destination for DuckDbDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use etl_lib::types::{Cell, TableRow, Type};
+    use etl_lib::types::Type;
     use etl_postgres::types::{ColumnSchema, TableId, TableName, TableSchema};
     use std::sync::Arc;
 
@@ -614,7 +798,7 @@ mod tests {
             values: vec![Cell::I32(7), Cell::String("bob".into()), Cell::Bool(true)],
         };
         let sql = d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None, |_| false)
             .unwrap();
         assert_eq!(
             sql,
@@ -630,21 +814,52 @@ mod tests {
             values: vec![Cell::I32(1), Cell::I32(2)],
         };
         assert!(d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None, |_| false)
             .is_none());
     }
 
     #[test]
-    fn build_update_sql_all_columns_primary_returns_none() {
-        // No non-primary columns → no SET clauses → None.
+    fn key_only_update_uses_previous_identity() {
         let d = dest();
         let s = make_schema(vec![("a", Type::INT4, true), ("b", Type::INT4, true)]);
-        let row = TableRow {
+        let old = TableRow {
             values: vec![Cell::I32(1), Cell::I32(2)],
         };
-        assert!(d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
-            .is_none());
+        let new = TableRow {
+            values: vec![Cell::I32(1), Cell::I32(3)],
+        };
+        let sql = d
+            .build_update_sql("public", "t", &s.column_schemas, &new, Some(&old), |_| false)
+            .unwrap();
+        assert_eq!(
+            sql,
+            r#"UPDATE "public"."t" SET "a" = 1, "b" = 3 WHERE "a" = 1 AND "b" = 2"#
+        );
+    }
+
+    #[test]
+    fn schema_survives_batch_boundary_and_unknown_table_fails() {
+        let d = dest();
+        let s = make_schema(vec![("id", Type::INT4, true)]);
+        let id = s.id;
+        assert!(d.batch_schema(&mut HashMap::new(), id).is_err());
+        d.schemas.lock().unwrap().insert(id, s);
+        assert_eq!(d.batch_schema(&mut HashMap::new(), id).unwrap().id, id);
+    }
+
+    #[test]
+    fn numeric_preserves_representable_scale() {
+        let mut s = make_schema(vec![("n", Type::NUMERIC, false)]);
+        let col = &mut s.column_schemas[0];
+        for (modifier, expected) in [
+            (-1, "VARCHAR"),
+            ((18 << 16) + 6 + 4, "DECIMAL(18,6)"),
+            ((39 << 16) + 4, "VARCHAR"),
+            ((18 << 16) + 2047 + 4, "VARCHAR"),
+        ] {
+            col.modifier = modifier;
+            assert_eq!(DuckDbDestination::column_type(col), expected);
+        }
     }
 
     #[test]
@@ -659,7 +874,7 @@ mod tests {
             values: vec![Cell::I32(1), Cell::I32(2), Cell::String("x".into())],
         };
         let sql = d
-            .build_update_sql("public", "t", &s.column_schemas, &row)
+            .build_update_sql("public", "t", &s.column_schemas, &row, None, |_| false)
             .unwrap();
         assert_eq!(
             sql,
@@ -711,6 +926,89 @@ mod tests {
         assert_eq!(
             sql,
             "DELETE FROM \"public\".\"t\" WHERE \"a\" = 1 AND \"b\" = 2"
+        );
+    }
+
+    // --- unsent (unchanged TOAST) columns ---
+
+    #[test]
+    fn build_update_sql_leaves_unsent_columns_alone() {
+        let d = dest();
+        let s = make_schema(vec![
+            ("id", Type::INT4, true),
+            ("big", Type::TEXT, false),
+            ("n", Type::INT4, false),
+        ]);
+        let new = TableRow {
+            values: vec![Cell::I32(1), Cell::String(String::new()), Cell::I32(2)],
+        };
+        let old = TableRow {
+            values: vec![Cell::I32(1), Cell::Null, Cell::I32(0)],
+        };
+        let sql = d
+            .build_update_sql("public", "t", &s.column_schemas, &new, Some(&old), |i| i == 1)
+            .unwrap();
+        assert_eq!(
+            sql,
+            r#"UPDATE "public"."t" SET "id" = 1, "n" = 2 WHERE "id" = 1"#
+        );
+    }
+
+    #[test]
+    fn build_update_sql_with_only_unsent_columns_is_valid() {
+        let d = dest();
+        let s = make_schema(vec![("id", Type::INT4, true), ("big", Type::TEXT, false)]);
+        let new = TableRow {
+            values: vec![Cell::I32(1), Cell::String(String::new())],
+        };
+        let sql = d
+            .build_update_sql("public", "t", &s.column_schemas, &new, None, |i| i == 1)
+            .unwrap();
+        assert_eq!(sql, r#"UPDATE "public"."t" SET "id" = 1 WHERE "id" = 1"#);
+    }
+
+    // --- relation_schema ---
+
+    #[test]
+    fn identity_full_keeps_the_catalog_primary_key() {
+        let catalog = make_schema(vec![("id", Type::INT4, true), ("v", Type::TEXT, false)]);
+        let relation = make_schema(vec![("id", Type::INT4, true), ("v", Type::TEXT, true)]);
+        let got = DuckDbDestination::relation_schema(Some(&catalog), &relation);
+        assert_eq!(got, catalog);
+    }
+
+    #[test]
+    fn identity_index_columns_are_used_for_matching() {
+        let catalog = make_schema(vec![("id", Type::INT4, true), ("code", Type::TEXT, false)]);
+        let relation = make_schema(vec![("id", Type::INT4, false), ("code", Type::TEXT, true)]);
+        let got = DuckDbDestination::relation_schema(Some(&catalog), &relation);
+        assert!(!got.column_schemas[0].primary);
+        assert!(got.column_schemas[1].primary);
+    }
+
+    #[test]
+    fn relation_columns_unknown_to_the_catalog_are_kept() {
+        let catalog = make_schema(vec![("id", Type::INT4, true)]);
+        let relation = make_schema(vec![("id", Type::INT4, true), ("extra", Type::INT8, true)]);
+        let got = DuckDbDestination::relation_schema(Some(&catalog), &relation);
+        assert_eq!(got.column_schemas.len(), 2);
+        assert!(got.column_schemas[0].primary);
+        assert!(!got.column_schemas[1].primary);
+    }
+
+    #[test]
+    fn null_key_values_match_null() {
+        let d = dest();
+        let s = make_schema(vec![("a", Type::INT4, true), ("b", Type::INT4, true)]);
+        let row = TableRow {
+            values: vec![Cell::I32(1), Cell::Null],
+        };
+        let sql = d
+            .build_delete_sql("public", "t", &s.column_schemas, &row)
+            .unwrap();
+        assert_eq!(
+            sql,
+            r#"DELETE FROM "public"."t" WHERE "a" = 1 AND "b" IS NULL"#
         );
     }
 }

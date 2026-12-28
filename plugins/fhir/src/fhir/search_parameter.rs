@@ -1,3 +1,4 @@
+use chrono::{DateTime, Duration, Months, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -124,28 +125,82 @@ impl SearchParamRegistry {
     }
 }
 
-pub fn generate_search_sql(
+/// Splits off the name; a trailing `[]` marks a repeated parameter in some clients.
+pub fn search_param_name(name: &str) -> &str {
+    name.strip_suffix("[]").unwrap_or(name)
+}
+
+/// Parameters that shape the response but do not filter it.
+const RESULT_PARAMS: [&str; 12] = [
+    "_count", "_offset", "_sort", "_summary", "_elements", "_format", "_pretty", "_total",
+    "_include", "_revinclude", "_contained", "_containedType",
+];
+
+/// Parameters defined on every resource type.
+fn common_param(name: &str) -> Option<SearchParamDef> {
+    let (param_type, expression) = match name {
+        "_tag" => (SearchParamType::Token, "Resource.meta.tag"),
+        "_security" => (SearchParamType::Token, "Resource.meta.security"),
+        "_profile" => (SearchParamType::Uri, "Resource.meta.profile"),
+        "_source" => (SearchParamType::Uri, "Resource.meta.source"),
+        _ => return None,
+    };
+    Some(SearchParamDef {
+        name: name.to_string(),
+        param_type,
+        expression: expression.to_string(),
+        base: vec!["Resource".to_string()],
+    })
+}
+
+/// Takes `(name, value)` pairs; a repeated name adds one more condition.
+pub fn generate_search_sql<'a>(
     registry: &SearchParamRegistry,
     resource_registry: &ResourceRegistry,
     resource_type: &str,
-    params: &HashMap<String, String>,
+    params: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> Result<String, String> {
     let mut conditions = Vec::new();
 
-    for (param_name, param_value) in params {
-        if param_name.starts_with('_') {
+    for (raw_name, raw_value) in params {
+        let param_name = search_param_name(raw_name);
+        let (base_name, modifier) = match param_name.split_once(':') {
+            Some((base, modifier)) => (base, Some(modifier)),
+            None => (param_name, None),
+        };
+
+        if RESULT_PARAMS.contains(&base_name) {
             continue;
         }
 
-        let (base_name, modifier) = if let Some(pos) = param_name.find(':') {
-            (&param_name[..pos], Some(&param_name[pos + 1..]))
-        } else {
-            (param_name.as_str(), None)
-        };
+        if base_name == "_id" {
+            check_modifier(base_name, SearchParamType::Token, modifier, resource_registry)?;
+            let ids = raw_value
+                .split(',')
+                .map(|id| format!("'{}'", id.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let op = if modifier == Some("not") { "NOT IN" } else { "IN" };
+            conditions.push(format!("_id {} ({})", op, ids));
+            continue;
+        }
+        if base_name == "_lastUpdated" {
+            check_modifier(base_name, SearchParamType::Date, modifier, resource_registry)?;
+            conditions.push(generate_last_updated_condition(raw_value)?);
+            continue;
+        }
 
-        let param_def = registry
-            .get(resource_type, base_name)
+        let param_def = common_param(base_name)
+            .or_else(|| registry.get(resource_type, base_name).cloned())
             .ok_or_else(|| format!("Unknown search parameter '{}' for {}", base_name, resource_type))?;
+        check_modifier(base_name, param_def.param_type, modifier, resource_registry)?;
+
+        let param_value = match modifier {
+            Some(target) if param_def.param_type == SearchParamType::Reference && !raw_value.contains('/') => {
+                format!("{}/{}", target, raw_value)
+            }
+            _ => raw_value.clone(),
+        };
 
         let json_path = fhirpath_to_json_path(&param_def.expression, resource_type);
 
@@ -157,43 +212,75 @@ pub fn generate_search_sql(
         };
         let array_indices = find_array_segments(resource_registry, resource_type, &segments);
 
-        let condition = if !array_indices.is_empty() {
-            build_array_condition(
-                &segments,
-                &array_indices,
-                param_def.param_type,
-                param_value,
-                modifier,
-            )?
+        let condition = if array_indices.is_empty() {
+            generate_condition("_raw", &json_path, &param_def, &param_value, modifier)?
         } else {
-            match param_def.param_type {
-                SearchParamType::String => {
-                    generate_string_condition(&json_path, param_value, modifier)?
-                }
-                SearchParamType::Token => generate_token_condition(&json_path, param_value)?,
-                SearchParamType::Reference => {
-                    generate_reference_condition(&json_path, param_value)?
-                }
-                SearchParamType::Date => generate_date_condition(&json_path, param_value)?,
-                SearchParamType::Number => generate_number_condition(&json_path, param_value)?,
-                SearchParamType::Quantity => {
-                    generate_quantity_condition(&json_path, param_value)?
-                }
-                SearchParamType::Uri => generate_uri_condition(&json_path, param_value)?,
-                SearchParamType::Composite | SearchParamType::Special => {
-                    continue;
-                }
-            }
+            build_array_condition(&segments, &array_indices, &param_def, &param_value, modifier)?
         };
 
-        conditions.push(condition);
+        // `:not` also matches resources without the element, where the condition is NULL.
+        conditions.push(if modifier == Some("not") {
+            format!("NOT COALESCE(({}), false)", condition)
+        } else {
+            condition
+        });
     }
 
-    if conditions.is_empty() {
-        return Ok(String::new());
+    // Conditions can contain a bare OR: parenthesize each one before joining, callers wrap the whole.
+    if conditions.len() == 1 {
+        return Ok(conditions.remove(0));
     }
+    Ok(conditions
+        .iter()
+        .map(|c| format!("({})", c))
+        .collect::<Vec<_>>()
+        .join(" AND "))
+}
 
-    Ok(conditions.join(" AND "))
+fn check_modifier(
+    name: &str,
+    param_type: SearchParamType,
+    modifier: Option<&str>,
+    resource_registry: &ResourceRegistry,
+) -> Result<(), String> {
+    let supported = match (param_type, modifier) {
+        (_, None) => true,
+        (SearchParamType::String, Some(m)) => m == "exact" || m == "contains",
+        (SearchParamType::Token, Some(m)) => m == "not",
+        (SearchParamType::Reference, Some(m)) => resource_registry.is_known_type(m),
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unsupported modifier ':{}' for search parameter '{}'",
+            modifier.unwrap_or_default(),
+            name
+        ))
+    }
+}
+
+/// Builds the condition for one parameter against the JSON column or alias `col`.
+fn generate_condition(
+    col: &str,
+    json_path: &str,
+    param_def: &SearchParamDef,
+    value: &str,
+    modifier: Option<&str>,
+) -> Result<String, String> {
+    match param_def.param_type {
+        SearchParamType::String => generate_string_condition(col, json_path, value, modifier),
+        SearchParamType::Token => generate_token_condition(col, json_path, value),
+        SearchParamType::Reference => generate_reference_condition(col, json_path, value),
+        SearchParamType::Date => generate_date_condition(col, json_path, value),
+        SearchParamType::Number => generate_number_condition(col, json_path, value),
+        SearchParamType::Quantity => generate_quantity_condition(col, json_path, value),
+        SearchParamType::Uri => generate_uri_condition(col, json_path, value),
+        SearchParamType::Composite | SearchParamType::Special => {
+            Err(format!("Unsupported search parameter '{}'", param_def.name))
+        }
+    }
 }
 
 /// Picks the `|` alternative for `resource_type`; params shared across types list one per type.
@@ -296,7 +383,7 @@ fn find_array_segments(
 fn build_array_condition(
     segments: &[&str],
     array_indices: &[usize],
-    param_type: SearchParamType,
+    param_def: &SearchParamDef,
     value: &str,
     modifier: Option<&str>,
 ) -> Result<String, String> {
@@ -308,22 +395,8 @@ fn build_array_condition(
         format!("$.{}", inner_segments.join("."))
     };
 
-    let inner_condition = match param_type {
-        SearchParamType::String => generate_string_condition(&inner_json_path, value, modifier)?,
-        SearchParamType::Token => generate_token_condition(&inner_json_path, value)?,
-        SearchParamType::Reference => generate_reference_condition(&inner_json_path, value)?,
-        SearchParamType::Date => generate_date_condition(&inner_json_path, value)?,
-        SearchParamType::Number => generate_number_condition(&inner_json_path, value)?,
-        SearchParamType::Quantity => generate_quantity_condition(&inner_json_path, value)?,
-        SearchParamType::Uri => generate_uri_condition(&inner_json_path, value)?,
-        _ => return Err("Unsupported search parameter type for array search".to_string()),
-    };
-
-    let innermost_depth = array_indices.len() - 1;
-    let inner_condition =
-        inner_condition.replace("_raw", &format!("_arr{}.value", innermost_depth));
-
-    let mut result = inner_condition;
+    let innermost = format!("_arr{}.value", array_indices.len() - 1);
+    let mut result = generate_condition(&innermost, &inner_json_path, param_def, value, modifier)?;
     for (depth, &arr_idx) in array_indices.iter().enumerate().rev() {
         let alias = format!("_arr{}", depth);
 
@@ -351,6 +424,7 @@ fn build_array_condition(
 }
 
 fn generate_string_condition(
+    col: &str,
     json_path: &str,
     value: &str,
     modifier: Option<&str>,
@@ -359,17 +433,17 @@ fn generate_string_condition(
 
     match modifier {
         Some("exact") => Ok(format!(
-            "json_extract_string(_raw, '{}') = '{}'",
+            "json_extract_string({col}, '{}') = '{}'",
             json_path, escaped_value
         )),
         Some("contains") => Ok(format!(
-            "LOWER(json_extract_string(_raw, '{}')) LIKE '%{}%'",
+            "LOWER(json_extract_string({col}, '{}')) LIKE '%{}%'",
             json_path,
             escaped_value.to_lowercase()
         )),
         _ => {
             Ok(format!(
-                "LOWER(json_extract_string(_raw, '{}')) LIKE '{}%'",
+                "LOWER(json_extract_string({col}, '{}')) LIKE '{}%'",
                 json_path,
                 escaped_value.to_lowercase()
             ))
@@ -377,7 +451,7 @@ fn generate_string_condition(
     }
 }
 
-fn generate_token_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_token_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let escaped_value = value.replace('\'', "''");
 
     if let Some(pos) = escaped_value.find('|') {
@@ -386,48 +460,48 @@ fn generate_token_condition(json_path: &str, value: &str) -> Result<String, Stri
 
         if system.is_empty() {
             Ok(format!(
-                "json_extract_string(_raw, '{}.code') = '{}' OR \
-                 EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '{}')",
+                "json_extract_string({col}, '{}.code') = '{}' OR \
+                 EXISTS (SELECT 1 FROM json_each(json_extract({col}, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '{}')",
                 json_path, code, json_path, code
             ))
         } else if code.is_empty() {
             Ok(format!(
-                "json_extract_string(_raw, '{}.system') = '{}' OR \
-                 EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '{}')",
+                "json_extract_string({col}, '{}.system') = '{}' OR \
+                 EXISTS (SELECT 1 FROM json_each(json_extract({col}, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '{}')",
                 json_path, system, json_path, system
             ))
         } else {
             Ok(format!(
-                "(json_extract_string(_raw, '{path}.system') = '{sys}' AND json_extract_string(_raw, '{path}.code') = '{code}') OR \
-                 EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '{path}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '{sys}' AND json_extract_string(c.value, '$.code') = '{code}')",
+                "(json_extract_string({col}, '{path}.system') = '{sys}' AND json_extract_string({col}, '{path}.code') = '{code}') OR \
+                 EXISTS (SELECT 1 FROM json_each(json_extract({col}, '{path}.coding')) AS c WHERE json_extract_string(c.value, '$.system') = '{sys}' AND json_extract_string(c.value, '$.code') = '{code}')",
                 path = json_path, sys = system, code = code
             ))
         }
     } else {
         Ok(format!(
-            "json_extract_string(_raw, '{}.code') = '{}' OR \
-             json_extract_string(_raw, '{}') = '{}' OR \
-             EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '{}')",
+            "json_extract_string({col}, '{}.code') = '{}' OR \
+             json_extract_string({col}, '{}') = '{}' OR \
+             EXISTS (SELECT 1 FROM json_each(json_extract({col}, '{}.coding')) AS c WHERE json_extract_string(c.value, '$.code') = '{}')",
             json_path, escaped_value, json_path, escaped_value, json_path, escaped_value
         ))
     }
 }
 
-fn generate_reference_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_reference_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let escaped_value = value.replace('\'', "''");
 
     Ok(format!(
-        "json_extract_string(_raw, '{}.reference') = '{}' OR \
-         json_extract_string(_raw, '{}.reference') LIKE '%/{}'",
+        "json_extract_string({col}, '{}.reference') = '{}' OR \
+         json_extract_string({col}, '{}.reference') LIKE '%/{}'",
         json_path, escaped_value, json_path, escaped_value
     ))
 }
 
-fn generate_date_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_date_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let (prefix, date_value) = parse_prefix(value);
     let escaped_date = date_value.replace('\'', "''");
 
-    let field = format!("json_extract_string(_raw, '{}')", json_path);
+    let field = format!("json_extract_string({col}, '{}')", json_path);
 
     match prefix {
         "eq" | "" => Ok(format!("{} = '{}'", field, escaped_date)),
@@ -440,14 +514,16 @@ fn generate_date_condition(json_path: &str, value: &str) -> Result<String, Strin
     }
 }
 
-fn generate_number_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_number_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let (prefix, num_value) = parse_prefix(value);
 
     let parsed: f64 = num_value
         .parse()
-        .map_err(|_| format!("Invalid numeric value: {}", num_value))?;
+        .ok()
+        .filter(|n: &f64| n.is_finite())
+        .ok_or_else(|| format!("Invalid numeric value: {}", num_value))?;
 
-    let field = format!("CAST(json_extract_string(_raw, '{}') AS DOUBLE)", json_path);
+    let field = format!("CAST(json_extract_string({col}, '{}') AS DOUBLE)", json_path);
 
     match prefix {
         "eq" | "" => Ok(format!("{} = {}", field, parsed)),
@@ -460,15 +536,17 @@ fn generate_number_condition(json_path: &str, value: &str) -> Result<String, Str
     }
 }
 
-fn generate_quantity_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_quantity_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let (prefix, rest) = parse_prefix(value);
     let parts: Vec<&str> = rest.splitn(3, '|').collect();
 
     let parsed: f64 = parts[0]
         .parse()
-        .map_err(|_| format!("Invalid numeric quantity value: {}", parts[0]))?;
+        .ok()
+        .filter(|n: &f64| n.is_finite())
+        .ok_or_else(|| format!("Invalid numeric quantity value: {}", parts[0]))?;
     let field = format!(
-        "CAST(json_extract_string(_raw, '{}.value') AS DOUBLE)",
+        "CAST(json_extract_string({col}, '{}.value') AS DOUBLE)",
         json_path
     );
 
@@ -486,13 +564,13 @@ fn generate_quantity_condition(json_path: &str, value: &str) -> Result<String, S
         let system = parts[1].replace('\'', "''");
         let code = parts[2].replace('\'', "''");
         Ok(format!(
-            "({} AND json_extract_string(_raw, '{}.system') = '{}' AND json_extract_string(_raw, '{}.code') = '{}')",
+            "({} AND json_extract_string({col}, '{}.system') = '{}' AND json_extract_string({col}, '{}.code') = '{}')",
             num_condition, json_path, system, json_path, code
         ))
     } else if parts.len() == 2 {
         let code = parts[1].replace('\'', "''");
         Ok(format!(
-            "({} AND (json_extract_string(_raw, '{}.code') = '{}' OR json_extract_string(_raw, '{}.unit') = '{}'))",
+            "({} AND (json_extract_string({col}, '{}.code') = '{}' OR json_extract_string({col}, '{}.unit') = '{}'))",
             num_condition, json_path, code, json_path, code
         ))
     } else {
@@ -500,10 +578,72 @@ fn generate_quantity_condition(json_path: &str, value: &str) -> Result<String, S
     }
 }
 
-fn generate_uri_condition(json_path: &str, value: &str) -> Result<String, String> {
+fn generate_last_updated_condition(value: &str) -> Result<String, String> {
+    let (prefix, date_value) = parse_prefix(value);
+    let (start, end) = parse_date_range(date_value)
+        .map(|(start, end)| (sql_timestamp(start), sql_timestamp(end)))
+        .ok_or_else(|| format!("Invalid date value: {}", date_value))?;
+    // Older rows can lack meta.lastUpdated; the column holds the write time.
+    let field =
+        "COALESCE(TRY_CAST(json_extract_string(_raw, '$.meta.lastUpdated') AS TIMESTAMP), _last_updated)";
+
+    match prefix {
+        "eq" | "" => Ok(format!("{field} >= {start} AND {field} < {end}")),
+        "ne" => Ok(format!("{field} < {start} OR {field} >= {end}")),
+        "lt" | "eb" => Ok(format!("{field} < {start}")),
+        "gt" | "sa" => Ok(format!("{field} >= {end}")),
+        "ge" => Ok(format!("{field} >= {start}")),
+        "le" => Ok(format!("{field} < {end}")),
+        _ => Err(format!("Unknown date prefix: {}", prefix)),
+    }
+}
+
+fn sql_timestamp(value: DateTime<Utc>) -> String {
+    format!("TIMESTAMP '{}'", value.format("%Y-%m-%d %H:%M:%S%.3f"))
+}
+
+/// The UTC half-open range `[start, end)` covered by a FHIR date or dateTime of any precision.
+fn parse_date_range(value: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let (date, time) = match value.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (value, None),
+    };
+    let full_date = match (date.len(), time) {
+        (4, None) => format!("{}-01-01", date),
+        (7, None) => format!("{}-01", date),
+        (10, _) => date.to_string(),
+        _ => return None,
+    };
+
+    let Some(time) = time else {
+        let day = NaiveDate::parse_from_str(&full_date, "%Y-%m-%d").ok()?;
+        let end = match date.len() {
+            4 => day.checked_add_months(Months::new(12))?,
+            7 => day.checked_add_months(Months::new(1))?,
+            _ => day.succ_opt()?,
+        };
+        let midnight = |d: NaiveDate| Some(d.and_hms_opt(0, 0, 0)?.and_utc());
+        return Some((midnight(day)?, midnight(end)?));
+    };
+
+    let zone_pos = time.find(['Z', '+', '-']).unwrap_or(time.len());
+    let (clock, zone) = time.split_at(zone_pos);
+    let (seconds, precision) = match clock.len() {
+        5 => (":00", Duration::minutes(1)),
+        8 => ("", Duration::seconds(1)),
+        _ => ("", Duration::milliseconds(1)),
+    };
+    let zone = if zone.is_empty() { "Z" } else { zone };
+    let start = DateTime::parse_from_rfc3339(&format!("{full_date}T{clock}{seconds}{zone}"))
+        .ok()?
+        .with_timezone(&Utc);
+    Some((start, start.checked_add_signed(precision)?))
+}
+
+fn generate_uri_condition(col: &str, json_path: &str, value: &str) -> Result<String, String> {
     let escaped_value = value.replace('\'', "''");
     Ok(format!(
-        "json_extract_string(_raw, '{}') = '{}'",
+        "json_extract_string({col}, '{}') = '{}'",
         json_path, escaped_value
     ))
 }
@@ -572,41 +712,41 @@ mod tests {
 
     #[test]
     fn test_string_condition() {
-        let cond = generate_string_condition("$.name.family", "Smith", None).unwrap();
+        let cond = generate_string_condition("_raw", "$.name.family", "Smith", None).unwrap();
         assert!(cond.contains("LIKE 'smith%'"));
 
-        let cond = generate_string_condition("$.name.family", "Smith", Some("exact")).unwrap();
+        let cond = generate_string_condition("_raw", "$.name.family", "Smith", Some("exact")).unwrap();
         assert!(cond.contains("= 'Smith'"));
 
-        let cond = generate_string_condition("$.name.family", "mith", Some("contains")).unwrap();
+        let cond = generate_string_condition("_raw", "$.name.family", "mith", Some("contains")).unwrap();
         assert!(cond.contains("LIKE '%mith%'"));
     }
 
     #[test]
     fn test_token_condition_system_code() {
-        let cond = generate_token_condition("$.identifier", "http://example.com|12345").unwrap();
+        let cond = generate_token_condition("_raw", "$.identifier", "http://example.com|12345").unwrap();
         assert!(cond.contains("http://example.com"));
         assert!(cond.contains("12345"));
     }
 
     #[test]
     fn test_token_condition_code_only() {
-        let cond = generate_token_condition("$.status", "active").unwrap();
+        let cond = generate_token_condition("_raw", "$.status", "active").unwrap();
         assert!(cond.contains("active"));
     }
 
     #[test]
     fn test_date_condition() {
-        let cond = generate_date_condition("$.birthDate", "ge2000-01-01").unwrap();
+        let cond = generate_date_condition("_raw", "$.birthDate", "ge2000-01-01").unwrap();
         assert!(cond.contains(">= '2000-01-01'"));
 
-        let cond = generate_date_condition("$.birthDate", "2020-06-15").unwrap();
+        let cond = generate_date_condition("_raw", "$.birthDate", "2020-06-15").unwrap();
         assert!(cond.contains("= '2020-06-15'"));
     }
 
     #[test]
     fn test_reference_condition() {
-        let cond = generate_reference_condition("$.subject", "Patient/123").unwrap();
+        let cond = generate_reference_condition("_raw", "$.subject", "Patient/123").unwrap();
         assert!(cond.contains("Patient/123"));
     }
 
@@ -692,7 +832,12 @@ mod tests {
         let result = build_array_condition(
             &segments,
             &array_indices,
-            SearchParamType::String,
+            &SearchParamDef {
+                name: "family".to_string(),
+                param_type: SearchParamType::String,
+                expression: String::new(),
+                base: Vec::new(),
+            },
             "smith",
             None,
         )
@@ -710,5 +855,121 @@ mod tests {
         let segments = vec!["name", "family"];
         let result = find_array_segments(&registry, "Patient", &segments);
         assert_eq!(result, Vec::<usize>::new());
+    }
+
+    fn patient_sql(params: &[(&str, &str)]) -> Result<String, String> {
+        type_sql("Patient", params)
+    }
+
+    fn type_sql(resource_type: &str, params: &[(&str, &str)]) -> Result<String, String> {
+        static DEFAULTS: std::sync::OnceLock<(SearchParamRegistry, ResourceRegistry)> = std::sync::OnceLock::new();
+        let (search, types) = DEFAULTS.get_or_init(|| {
+            let types = crate::fhir_server::load_default_definitions().unwrap();
+            (crate::fhir_server::load_search_parameters().unwrap(), ResourceRegistry::with_definitions(types))
+        });
+        let params: Vec<(String, String)> =
+            params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        generate_search_sql(search, types, resource_type, params.iter().map(|(k, v)| (k, v)))
+    }
+
+    #[test]
+    fn combined_conditions_are_parenthesized() {
+        let gender = patient_sql(&[("gender", "male")]).unwrap();
+        let organization = patient_sql(&[("organization", "org1")]).unwrap();
+        assert_eq!(
+            patient_sql(&[("gender", "male"), ("organization", "org1")]).unwrap(),
+            format!("({}) AND ({})", gender, organization)
+        );
+    }
+
+    #[test]
+    fn repeated_parameters_are_combined_with_and() {
+        let expected = "(json_extract_string(_raw, '$.birthDate') >= '1980-01-01') AND \
+                        (json_extract_string(_raw, '$.birthDate') < '1990-01-01')";
+        for name in ["birthdate", "birthdate[]"] {
+            assert_eq!(
+                patient_sql(&[(name, "ge1980-01-01"), (name, "lt1990-01-01")]).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn id_matches_the_id_column() {
+        assert_eq!(patient_sql(&[("_id", "p1,o'2")]).unwrap(), "_id IN ('p1', 'o''2')");
+        assert_eq!(patient_sql(&[("_id:not", "p1")]).unwrap(), "_id NOT IN ('p1')");
+    }
+
+    #[test]
+    fn last_updated_compares_against_the_period_the_value_covers() {
+        let range = |v: &str| {
+            parse_date_range(v).map(|(a, b)| (sql_timestamp(a), sql_timestamp(b)))
+        };
+        let ts = |a: &str, b: &str| Some((format!("TIMESTAMP '{a}'"), format!("TIMESTAMP '{b}'")));
+        assert_eq!(range("2024"), ts("2024-01-01 00:00:00.000", "2025-01-01 00:00:00.000"));
+        assert_eq!(range("2024-12"), ts("2024-12-01 00:00:00.000", "2025-01-01 00:00:00.000"));
+        assert_eq!(range("2024-02-29"), ts("2024-02-29 00:00:00.000", "2024-03-01 00:00:00.000"));
+        assert_eq!(
+            range("2024-01-01T01:30:00+02:00"),
+            ts("2023-12-31 23:30:00.000", "2023-12-31 23:30:01.000")
+        );
+        assert_eq!(range("2024-01-01T00:00Z"), ts("2024-01-01 00:00:00.000", "2024-01-01 00:01:00.000"));
+        assert_eq!(
+            range("2024-01-01T00:00:00.5"),
+            ts("2024-01-01 00:00:00.500", "2024-01-01 00:00:00.501")
+        );
+        for bad in ["2024-02-30", "2024-13", "yesterday", "2024-01-01T25:00:00Z", "2024'", ""] {
+            assert!(patient_sql(&[("_lastUpdated", bad)]).unwrap_err().contains("Invalid date value"));
+        }
+
+        let sql = patient_sql(&[("_lastUpdated", "gt2024")]).unwrap();
+        assert!(sql.ends_with(">= TIMESTAMP '2025-01-01 00:00:00.000'"), "{sql}");
+    }
+
+    #[test]
+    fn meta_parameters_search_the_meta_element() {
+        assert!(patient_sql(&[("_tag", "http://x|t1")]).unwrap().contains("json_extract(_raw, '$.meta.tag')"));
+        assert!(patient_sql(&[("_security", "R")]).unwrap().contains("json_extract(_raw, '$.meta.security')"));
+        assert!(patient_sql(&[("_profile", "http://x/p")]).unwrap().contains("json_extract(_raw, '$.meta.profile')"));
+    }
+
+    #[test]
+    fn result_parameters_do_not_filter_and_other_unsupported_ones_fail() {
+        let params: Vec<(&str, &str)> = RESULT_PARAMS.iter().map(|p| (*p, "x")).collect();
+        assert_eq!(patient_sql(&params).unwrap(), "");
+        for name in ["_text", "_content", "_has:Observation:patient:code", "_list", "_filter"] {
+            assert!(patient_sql(&[(name, "x")]).unwrap_err().contains("Unknown search parameter"));
+        }
+        assert!(type_sql("Observation", &[("code-value-quantity", "x")])
+            .unwrap_err()
+            .contains("Unsupported search parameter"));
+    }
+
+    #[test]
+    fn modifiers() {
+        let gender = patient_sql(&[("gender", "male")]).unwrap();
+        assert_eq!(
+            patient_sql(&[("gender:not", "male")]).unwrap(),
+            format!("NOT COALESCE(({}), false)", gender)
+        );
+        assert_eq!(
+            patient_sql(&[("organization:Organization", "o1")]).unwrap(),
+            patient_sql(&[("organization", "Organization/o1")]).unwrap()
+        );
+        for name in ["gender:text", "gender:missing", "family:not", "birthdate:exact", "organization:identifier"] {
+            assert!(patient_sql(&[(name, "x")]).unwrap_err().contains("Unsupported modifier"));
+        }
+    }
+
+    #[test]
+    fn a_value_that_contains_a_column_name_is_kept_as_is() {
+        assert!(patient_sql(&[("family", "a_raw")]).unwrap().contains("LIKE 'a_raw%'"));
+    }
+
+    #[test]
+    fn numbers_must_be_finite() {
+        for bad in ["inf", "NaN", "5abc", ""] {
+            assert!(type_sql("Observation", &[("value-quantity", bad)]).is_err());
+        }
     }
 }

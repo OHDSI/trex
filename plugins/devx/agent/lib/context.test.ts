@@ -21,6 +21,7 @@ import type { LegacyToolDef } from "./context.ts";
 import type { ToolContext } from "../../../../core/server/agents/eve-shim/types.ts";
 import { getRunWorktreePath } from "../../functions/tools/workspace.ts";
 import { loadSessionScope } from "./session_scope.ts";
+import TodoWriteTool from "../tools/TodoWrite.ts";
 
 // Redirect workspace.ts's DEFAULT_WORKSPACE_DIR to a scratch dir for the
 // duration of this test file, so tests don't write into the shared
@@ -138,6 +139,13 @@ Deno.test("toDevxCtx: sql is passed through verbatim", async () => {
   assertEquals(await devxCtx.sql("select 1"), { rows: [{ ok: true }] });
 });
 
+Deno.test("toDevxCtx: the turn's abort signal reaches the tool (background processes stop with it)", async () => {
+  const ac = new AbortController();
+  const ctx = { ...fakeToolContext({ userId: "u-5", metadata: { mode: "build" }, sql: () => Promise.resolve({ rows: [] }) }), signal: ac.signal };
+  const devxCtx = await toDevxCtx(ctx as ToolContext & { sql: NonNullable<ToolContext["sql"]> });
+  assertEquals(devxCtx.signal, ac.signal);
+});
+
 Deno.test("toDevxCtx: requireConsent always resolves true (approval is enforced upstream by needsApproval)", async () => {
   const ctx = fakeToolContext({ userId: "u-6", metadata: { mode: "build", chatId: "c-6" }, sql: () => Promise.resolve({ rows: [] }) });
   const devxCtx = await toDevxCtx(ctx as ToolContext & { sql: NonNullable<ToolContext["sql"]> });
@@ -189,6 +197,24 @@ Deno.test("toDevxCtx: foreign chat (no matching devx.chats row) blanks chatId AN
   const devxCtx = await toDevxCtx(ctx as ToolContext & { sql: NonNullable<ToolContext["sql"]> });
   assertEquals(devxCtx.chatId, "");
   assertEquals(devxCtx.appId, null);
+});
+
+Deno.test("TodoWrite in a channel session (no chatId) keeps todos per session instead of writing '' to devx.todos", async () => {
+  const params: unknown[][] = [];
+  const sql = (_query: string, p: unknown[] = []) => {
+    params.push(p);
+    return p.some((v) => v === "")
+      ? Promise.reject(new Error('invalid input syntax for type uuid: ""'))
+      : Promise.resolve({ rows: [] });
+  };
+  const ctx = fakeToolContext({ sessionId: "s-ctx-channel-todos", userId: "u-channel", metadata: {}, sql });
+  // deno-lint-ignore no-explicit-any
+  const result = await (TodoWriteTool as any).execute(
+    { mode: "replace", todos: [{ id: "1", content: "triage", status: "in_progress" }] },
+    ctx,
+  );
+  assertEquals(result, "Todos updated (0/1 completed)");
+  assertEquals(params.some((p) => p.includes("")), false);
 });
 
 Deno.test("toDevxCtx: no authenticated userId blanks chatId (anonymous sessions get no chat-scoped writes)", async () => {
@@ -317,4 +343,16 @@ Deno.test("wrap: execute adapts ToolContext to DevxAgentContext and forwards arg
 Deno.test("wrap: __trexTool brand is set (loader.ts checks this on every tools/*.ts default export)", () => {
   const tool = wrap(legacyDef()) as unknown as { __trexTool?: boolean };
   assertEquals(tool.__trexTool, true);
+});
+
+Deno.test("wrap: executeRich, when given, is what the agents loop runs, and its media result passes through", async () => {
+  const media = { type: "tool-media", text: "an image", media: [{ type: "image", data: "AAAA", mediaType: "image/png" }] };
+  const tool = wrap(
+    legacyDef({
+      execute: () => Promise.resolve("legacy text"),
+      executeRich: () => Promise.resolve(media),
+    }),
+  );
+  const result = await tool.execute!({}, fakeToolContext({ userId: "u-rich", sql: () => Promise.resolve({ rows: [] }) }));
+  assertEquals(result, media);
 });

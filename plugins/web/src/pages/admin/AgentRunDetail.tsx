@@ -388,7 +388,7 @@ export default function AgentRunDetail() {
     if (!shouldPoll || !detail) return;
     const { session } = detail;
     const scope = pluginScope(session.plugin);
-    const url = `${window.location.origin}/plugins/${scope}/${session.agent}/eve/v1/session/${session.id}/stream`;
+    const url = `${window.location.origin}/plugins/${scope}/${session.agent}/eve/v1/session/${session.id}/stream?streamVersion=26`;
     const controller = new AbortController();
     let stopped = false;
     // Set only by this effect instance's cleanup. Under React StrictMode the

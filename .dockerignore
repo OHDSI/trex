@@ -20,6 +20,7 @@ plugins/
 !plugins/claw/
 !plugins/aithon/
 !plugins/d2esupport/
+!plugins/triage/
 !plugins/concept-mapping/
 !plugins/devx-ext/build/release/devx_ext.trex
 # webapi native-lib build (Dockerfile.native-lib) needs these plugin trees +

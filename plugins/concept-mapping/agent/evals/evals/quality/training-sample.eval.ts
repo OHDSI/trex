@@ -35,12 +35,14 @@ export default defineEval({
   async test(t) {
     if (!env.EVAL_GOLD_CSV) throw new Error("set EVAL_GOLD_CSV to a gold-standard CSV in the submission format");
     const { csv, gold } = loadGold();
-    await t.send(`Map this CSV. When the run is complete, reply with only the export CSV.\n\n${csv}`);
-    for (let i = 0; i < 6 && !String(t.reply).includes(SUBMISSION_HEADER); i++) await t.send("continue");
+    // Every t.send() starts a new session, so "continue" goes through the
+    // run's own session.
+    let turn = await t.send(`Map this CSV. When the run is complete, reply with only the export CSV.\n\n${csv}`);
+    for (let i = 0; i < 6 && !String(turn.reply).includes(SUBMISSION_HEADER); i++) turn = await turn.session.send("continue");
     t.succeeded();
     t.calledTool("start_run");
     t.calledTool("export_run");
-    const result = score(String(t.reply), gold);
+    const result = score(String(turn.reply), gold);
     t.check(result.accuracy, satisfies((v) => Number(v) >= 0.6, `accuracy ${result.correct}/${result.n} >= 0.6`));
   },
 });

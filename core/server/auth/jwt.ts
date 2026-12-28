@@ -1,5 +1,6 @@
 import { BASE_PATH } from "../config.ts";
 import { deriveSubkeyBase64, LABELS } from "./keys.ts";
+import { accessTokenTtlSeconds } from "./session-timeout.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -99,9 +100,13 @@ export async function signAccessToken(
     user_metadata?: Record<string, unknown>;
   },
   sessionId: string,
+  expiresAt?: number,
 ): Promise<string> {
   const secret = await getJwtSecret();
   const now = Math.floor(Date.now() / 1000);
+  if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= now)) {
+    throw new Error("Invalid access token expiry");
+  }
   const rawUrl = Deno.env.get("BETTER_AUTH_URL") || "http://localhost:8000";
   let issOrigin: string;
   try {
@@ -115,7 +120,7 @@ export async function signAccessToken(
     role: "authenticated",
     aud: "authenticated",
     iss: `${issOrigin}${BASE_PATH}/auth/v1`,
-    exp: now + 3600, // 1 hour
+    exp: Math.min(now + accessTokenTtlSeconds(), expiresAt ?? Infinity),
     iat: now,
     email: user.email,
     app_metadata: {

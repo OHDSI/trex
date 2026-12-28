@@ -7,6 +7,7 @@ use axum::Router;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::api_key::api_key_middleware;
 use crate::handlers;
 use crate::state::AppState;
 
@@ -95,7 +96,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/{dataset_id}/{resource_type}/$export",
             get(handlers::export::type_export),
         )
+        .route(
+            "/{dataset_id}/{resource_type}/$export/{job_id}/{filename}",
+            get(handlers::export::download_export),
+        )
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100 MB
+        .layer(middleware::from_fn_with_state(state.clone(), api_key_middleware))
         .layer(middleware::from_fn(logging_middleware))
         .layer(middleware::from_fn(fhir_content_type_middleware))
         .with_state(state)

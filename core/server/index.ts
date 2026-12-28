@@ -6,6 +6,10 @@ import { grafserv } from "postgraphile/grafserv/express/v4";
 import cors from "cors";
 import { BASE_PATH } from "./config.ts";
 import { pool } from "./db.ts";
+import { mountReleases } from "./releases/routes.ts";
+import { mountTriage } from "./triage/routes.ts";
+import { discord as notifyTriage } from "./releases/discord.ts";
+import { AGENT_MOUNTS } from "./plugin/agents.ts";
 import { authRouter } from "./auth/auth-router.ts";
 import { ensureAuthKeys, invalidateAuthKeysCache } from "./auth/api-keys.ts";
 import {
@@ -16,14 +20,19 @@ import {
 } from "./auth/sb-keys.ts";
 import { verifyAccessToken } from "./auth/jwt.ts";
 import { initDek } from "./auth/dek.ts";
+import { applyAuthenticatorPassword } from "./auth/authenticator-role.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
+import { canonicalRequest, isStudioApiPath, requireAdmin } from "./middleware/canonical-url.ts";
+import { mountBrowserAuth } from "./d2e-compat/browser.ts";
 import { authContext } from "./middleware/auth-context.ts";
 import { vouchExchange } from "./middleware/vouch-exchange.ts";
 import { Plugins } from "./plugin/plugin.ts";
+import { approveApp, registerApprovedApps, resolveAppDir } from "./plugin/app-registration.ts";
 import { addPluginRoutes } from "./routes/plugin.ts";
 import { functionsRouter } from "./routes/functions.ts";
 import { cliLoginRouter } from "./routes/cli-login.ts";
+import { defaultStorageBody, readStorageBody } from "./storage-body.ts";
 import { nativeIdpEnabled } from "./auth/native-idp.ts";
 import { rolesRouter } from "./auth/roles-api.ts";
 import { federationAdminRouter } from "./auth/federation/admin-api.ts";
@@ -32,6 +41,7 @@ import { seedOAuthClientFromEnv, seedServiceClientsFromEnv } from "./auth/oidc/s
 import { registerFederationRoutes } from "./auth/federation/router.ts";
 import { fnmap } from "./plugin/function.ts";
 import { apiLimiter, vouchLimiter } from "./middleware/rate-limit.ts";
+import { functionEnv, readFunctionBody, sendFunctionResponse } from "./edge-functions.ts";
 import { workerMemoryLimitMb, workerWallClockTimeoutMs } from "./worker-limits.ts";
 import { applyD2eCompat, applyD2eCompatEarly, assertD2eProvisioned, D2E_COMPAT, runD2eAtlasDbInit, runD2eBoot, syncD2ePlugins } from "./d2e-compat/index.ts";
 import { parseReadyPort, startBootstrapReadySignal } from "./d2e-compat/bootstrap-ready.ts";
@@ -72,6 +82,8 @@ function parseTrustProxy(raw: string | undefined): boolean | number | string {
 
 const app = express();
 app.set("trust proxy", parseTrustProxy(Deno.env.get("TREX_TRUST_PROXY")));
+// First of all: every route and gate below sees the same path the proxies forward.
+app.use(canonicalRequest);
 // D2E_COMPAT: strip the /d2e base prefix before ANY route is registered.
 applyD2eCompatEarly(app);
 const server = createServer(app);
@@ -86,6 +98,7 @@ app.use(cors({
 // read `apikey` themselves: a service-key request that names a user continues
 // with that user's credentials, not the key's. See vouch-exchange.ts.
 app.use(vouchLimiter, vouchExchange);
+if (D2E_COMPAT) mountBrowserAuth(app);
 
 const _TREX_DEBUG = (Deno.env.get("TREX_DEBUG") || "").toLowerCase().split(",").map((s) => s.trim());
 const DEBUG_STUDIO = _TREX_DEBUG.includes("studio") || _TREX_DEBUG.includes("all");
@@ -128,6 +141,18 @@ app.use(["/plugins/trex/studio/api", "/plugins/trex/studio/api/*"], async (req, 
   next();
 });
 
+// The mounted Claw worker owns the current Discord allowlist and gateway
+// verification key. Release credentials never enter the worker environment.
+const stopReleases = mountReleases(app, pool, () => {
+  const live = AGENT_MOUNTS.get("@trex/claw/claw")?.live;
+  return (live?.xenv as { _shared?: Record<string, string> })?._shared ?? {};
+});
+server.once("close", stopReleases);
+server.once("close", mountTriage(app, pool, () => AGENT_MOUNTS.has("@trex/triage/triage"), async (channel, content) => {
+  const env = AGENT_MOUNTS.get("@trex/claw/claw")?.live.xenv as { _shared?: Record<string, string> } | undefined;
+  await notifyTriage(env?._shared ?? {}, channel, { content });
+}));
+
 // Public settings endpoint — no auth required, only whitelisted keys
 const PUBLIC_SETTING_KEYS = ["auth.selfRegistration", "auth.anonKey"];
 
@@ -166,7 +191,8 @@ app.get(`${BASE_PATH}/api/web-config`, apiLimiter, (_req, res) => {
     }
   }
   const navExtra = mergeNav(collectNavEntries(Plugins.activeRegistry), envExtra);
-  res.json({ navExtra });
+  // The lean image ships without the studio plugin; hide its nav link there.
+  res.json({ navExtra, studio: Boolean(fnmap["@trex/studio/functions"]) });
 });
 
 // Federation relying-party endpoints (/auth/v1/authorize, /auth/v1/callback).
@@ -364,37 +390,20 @@ app.post(`${BASE_PATH}/api/plugins/register`, apiLimiter, express.json(), async 
       res.status(400).json({ error: "path is required" });
       return;
     }
-    const allowedPrefixes = [
-      Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces",
-      "/var/devx-workspaces",
-    ];
-    let canonical: string;
-    try {
-      canonical = await Deno.realPath(dirPath);
-    } catch {
+    const resolved = await resolveAppDir(dirPath);
+    if (!resolved) {
       res.status(400).json({ error: "Invalid path" });
       return;
     }
-    const resolvedPrefixes = (
-      await Promise.all(
-        allowedPrefixes.map(async (p) => {
-          try {
-            return await Deno.realPath(p);
-          } catch {
-            return null;
-          }
-        }),
-      )
-    ).filter((p): p is string => p !== null);
-    const contained = resolvedPrefixes.some(
-      (p) => canonical === p || canonical.startsWith(p + "/"),
-    );
-    if (!contained) {
+    if (!resolved.contained) {
       res.status(403).json({ error: "Path not in allowed workspace directory" });
       return;
     }
+    const canonical = resolved.dir;
     const result = await Plugins.registerFromPath(app, canonical);
     if (result.ok) {
+      await approveApp((sql, params) => pool.query(sql, params), canonical)
+        .catch((err) => console.warn("devx app approval not recorded:", err));
       res.json(result);
     } else {
       res.status(400).json(result);
@@ -556,14 +565,9 @@ app.use(authContext);
 
 // Admin-only gate: the sidecar forwarder uses its own service key, so without
 // this any unauthenticated caller would get admin data. Static assets pass through.
-app.use("/plugins/trex/studio/api", (req, res, next) => {
-  const role = (req as any).pgSettings?.["app.user_role"];
-  if (role === "admin") return next();
-  res.status(role ? 403 : 401).json({
-    error: role ? "forbidden" : "not_authenticated",
-    error_description: "Studio API is admin-only",
-  });
-});
+const studioApiAdmin = requireAdmin("Studio API is admin-only");
+app.use("/plugins/trex/studio", (req, res, next) =>
+  isStudioApiPath(req.originalUrl.split("?")[0]) ? studioApiAdmin(req, res, next) : next());
 
 // Run every plugin-declared `trex.provision` module before plugins load —
 // plugin init functions and plugin migrations both connect using the roles these
@@ -698,21 +702,13 @@ app.all(
   addPluginRoutes(app);
   console.log("Plugin system initialized");
 
-  // Re-register devx app functions (dynamic plugins don't survive restarts)
-  const WORKSPACE_DIR = Deno.env.get("DEVX_WORKSPACE_DIR") || "/tmp/devx-workspaces";
+  // Re-register the devx apps an administrator registered (dynamic plugins
+  // don't survive restarts)
   try {
-    const appsResult = await pool.query(
-      `SELECT path FROM devx.apps WHERE path IS NOT NULL AND path != ''`,
+    const count = await registerApprovedApps(
+      (sql, params) => pool.query(sql, params),
+      (dir) => Plugins.registerFromPath(app, dir),
     );
-    let count = 0;
-    for (const row of appsResult.rows) {
-      const appPath = `${WORKSPACE_DIR}/${row.path}`;
-      try {
-        await Deno.stat(`${appPath}/package.json`);
-        await Plugins.registerFromPath(app, appPath);
-        count++;
-      } catch { /* skip apps without package.json */ }
-    }
     if (count > 0) console.log(`Re-registered ${count} devx app functions`);
   } catch { /* devx schema may not exist yet */ }
 
@@ -726,10 +722,10 @@ app.all(
 // Supabase-compatible /storage/v1/* route — calls storage worker directly.
 // Bypasses pluginAuthz because Supabase Storage handles its own JWT auth
 // (required for public bucket access without a Bearer token).
-// Use express.raw() to capture the raw body before any middleware consumes it.
+// cliLoginRouter's JSON parser skips this path, so the body can be read as it was sent.
 // The body cap follows the worker's FILE_SIZE_LIMIT so uploads up to that size reach it.
 const STORAGE_BODY_LIMIT = Number(Deno.env.get("STORAGE_FILE_SIZE_LIMIT")) || 50 * 1024 * 1024;
-app.all(`${BASE_PATH}/storage/v1/*`, express.raw({ type: "*/*", limit: STORAGE_BODY_LIMIT }), async (req, res) => {
+app.all(`${BASE_PATH}/storage/v1/*`, async (req, res) => {
   const handler = fnmap["@trex/storage/supabase-storage/functions"];
   if (!handler) {
     res.status(503).json({ error: "Storage plugin not loaded" });
@@ -754,21 +750,15 @@ app.all(`${BASE_PATH}/storage/v1/*`, express.raw({ type: "*/*", limit: STORAGE_B
     // legacy JWTs itself.
     await translateSbHeaders(headers);
 
-    let body: Blob | undefined;
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      // req.body may already be a parsed object: cliLoginRouter's express.json() short-circuits express.raw().
-      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-        body = new Blob([req.body]);
-      } else if (req.body && typeof req.body === "object" && Object.keys(req.body).length > 0) {
-        body = new Blob([JSON.stringify(req.body)], { type: "application/json" });
-        headers.set("content-type", "application/json");
-      } else if (storagePath.startsWith("/storage-api/object/list/")) {
-        // Supabase CLI sends POST to /object/list/ with empty body — inject defaults
-        body = new Blob([JSON.stringify({ prefix: "", limit: 100, offset: 0 })], { type: "application/json" });
-        headers.set("content-type", "application/json");
-      } else if (headers.get("content-type")?.includes("application/json")) {
-        body = new Blob(["{}"], { type: "application/json" });
-      }
+    const sent = await readStorageBody(req, STORAGE_BODY_LIMIT);
+    if (sent === null) {
+      const message = "The object exceeded the maximum allowed size";
+      res.status(413).json({ statusCode: "413", error: "Payload too large", message });
+      return;
+    }
+    let body: Uint8Array | string | undefined = sent.length > 0 ? sent : undefined;
+    if (!body && (body = defaultStorageBody(req.method, storagePath, headers.get("content-type")))) {
+      headers.set("content-type", "application/json");
     }
 
     const webReq = new globalThis.Request(requestUrl, { method: req.method, headers, body });
@@ -858,6 +848,8 @@ app.all(`${BASE_PATH}/pg/v1/*`, express.json({ limit: "5mb" }), async (req, res)
 try {
   await initDek(pool);
   console.log("[boot] DEK initialized");
+  // After initDek, which waits for V1, and before GraphQL and REST connect.
+  await applyAuthenticatorPassword(pool);
   // Carry trex's existing RS256 key into the jwt plugin's table before anything
   // can ask for the key set. The jwks row id IS the kid in every JWS header, so
   // reusing it keeps id_tokens already in browsers verifiable; let the plugin
@@ -882,9 +874,9 @@ try {
     await importOidcSigningKey();
   }
 } catch (err) {
-  // Covers the DEK init AND the OIDC signing-key import above, which is why it
-  // does not name either: a "DEK init failed" line for a key-import failure
-  // would send the reader to the wrong half of this block.
+  // Covers the DEK init, the authenticator password AND the OIDC signing-key
+  // import above, which is why it names none of them: a "DEK init failed" line
+  // for a key-import failure would send the reader to the wrong part.
   console.error("[boot] FATAL: startup key setup failed:", err);
   // This service runs inside the trex host's embedded edge runtime, which does
   // not implement Deno.exit — calling it threw "Deno.exit is not a function",
@@ -929,7 +921,7 @@ try {
   console.error("[bootstrap] database_credential scope-constraint migration failed:", err);
 }
 
-// One-shot bootstrap: encrypt any database_credential rows that still hold a
+// Encrypt any database_credential rows that still hold a
 // plaintext password. Runs after core migrations so password_encrypted exists.
 try {
   const tableCheck = await pool.query(
@@ -938,28 +930,10 @@ try {
        AND column_name = 'password_encrypted'`,
   );
   if (tableCheck.rows.length > 0) {
-    const stale = await pool.query(
-      `SELECT id, password FROM trexdb.database_credential
-       WHERE password_encrypted IS NULL AND password IS NOT NULL`,
-    );
-    if (stale.rows.length > 0) {
-      const { encryptSecret } = await import("./auth/crypto.ts");
-      let migrated = 0;
-      for (const row of stale.rows) {
-        try {
-          const ct = await encryptSecret(row.password);
-          await pool.query(
-            `UPDATE trexdb.database_credential
-             SET password_encrypted = $1, password = NULL, "updatedAt" = NOW()
-             WHERE id = $2`,
-            [ct, row.id],
-          );
-          migrated++;
-        } catch (rowErr) {
-          console.error(`[bootstrap] failed to encrypt credential ${row.id}:`, rowErr);
-        }
-      }
-      console.log(`[bootstrap] Encrypted ${migrated}/${stale.rows.length} legacy database_credential password(s)`);
+    const { encryptPlaintextCredentials } = await import("./lib/database-credential.ts");
+    const { found, encrypted } = await encryptPlaintextCredentials(pool);
+    if (found > 0) {
+      console.log(`[bootstrap] Encrypted ${encrypted}/${found} plaintext database_credential password(s)`);
     }
   }
 } catch (err) {
@@ -1132,27 +1106,14 @@ const EDGE_FUNCTIONS_MANAGEMENT_FOLDER = Deno.env.get("EDGE_FUNCTIONS_MANAGEMENT
 let supabaseEnvVars: [string, string][] = [];
 
 async function getSupabaseEnvVars(): Promise<[string, string][]> {
-  const envVarsObj = Deno.env.toObject();
-  const envVars: [string, string][] = Object.keys(envVarsObj).map((k) => [k, envVarsObj[k]]);
-  // Inject Supabase-compatible vars if not already in process env
-  for (const [key, value] of supabaseEnvVars) {
-    if (!envVarsObj[key]) {
-      envVars.push([key, value]);
-    }
-  }
-
   // Load user-defined secrets from DB
+  let secrets: [string, string][] = [];
   try {
     const { loadSecretsForEnv } = await import("./routes/functions.ts");
-    const secrets = await loadSecretsForEnv();
-    for (const [key, value] of secrets) {
-      if (!envVarsObj[key]) {
-        envVars.push([key, value]);
-      }
-    }
+    secrets = await loadSecretsForEnv();
   } catch { /* secrets table may not exist yet */ }
 
-  return envVars;
+  return functionEnv(Deno.env.toObject(), supabaseEnvVars, secrets);
 }
 
 async function invokeEdgeFunction(req: any, res: any) {
@@ -1330,52 +1291,21 @@ async function invokeEdgeFunction(req: any, res: any) {
   for (const [key, val] of Object.entries(req.headers)) {
     if (val) webHeaders.set(key, Array.isArray(val) ? val.join(", ") : val as string);
   }
-  let reqBody: Blob | undefined;
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    const chunks: Uint8Array[] = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
-    }
-    if (chunks.length > 0) reqBody = new Blob(chunks);
-  }
-  const webReq = new Request(webUrl, {
-    method: req.method,
-    headers: webHeaders,
-    body: reqBody,
-  });
+  const reqBody = await readFunctionBody(req);
 
   const MAX_RETRIES = 3;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
       const worker = await createWorker();
       const controller = new AbortController();
-      const workerResponse = await worker.fetch(webReq, { signal: controller.signal });
-
-      res.status(workerResponse.status);
-      workerResponse.headers.forEach((value: string, key: string) => {
-        res.setHeader(key, value);
+      // Built per attempt: a Request can only send its body once.
+      const webReq = new Request(webUrl, {
+        method: req.method,
+        headers: webHeaders,
+        body: reqBody,
       });
-
-      // Support streaming (SSE)
-      const contentType = workerResponse.headers.get("content-type") || "";
-      if (contentType.includes("text/event-stream")) {
-        const reader = workerResponse.body?.getReader();
-        if (reader) {
-          const pump = async () => {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) { res.end(); return; }
-              res.write(value);
-            }
-          };
-          pump().catch(() => res.end());
-        } else {
-          res.end();
-        }
-      } else {
-        const body = await workerResponse.text();
-        res.send(body);
-      }
+      const workerResponse = await worker.fetch(webReq, { signal: controller.signal });
+      await sendFunctionResponse(workerResponse, res);
       return;
     } catch (e) {
       if (e instanceof Deno.errors.WorkerAlreadyRetired && attempt < MAX_RETRIES - 1) {

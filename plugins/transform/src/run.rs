@@ -9,10 +9,8 @@ use duckdb::{
     core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId},
     vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab},
 };
-use siphasher::sip::SipHasher13;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -22,16 +20,6 @@ struct RunResult {
     materialized: String,
     duration_ms: i64,
     message: String,
-}
-
-fn compute_model_checksum(name: &str, sql: &str, yaml: Option<&str>) -> String {
-    let mut hasher = SipHasher13::new();
-    name.hash(&mut hasher);
-    sql.hash(&mut hasher);
-    if let Some(y) = yaml {
-        y.hash(&mut hasher);
-    }
-    hasher.finish().to_string()
 }
 
 pub struct IncrementalConfig {
@@ -895,17 +883,15 @@ fn run_project(path: &str, schema: &str, source_schema: Option<&str>) -> Result<
     }
 
     let mut directly_changed: HashSet<String> = HashSet::new();
-    let mut checksums: HashMap<String, String> = HashMap::new();
+    let checksums = crate::plan::model_checksums(&project, &edges);
     for model in &project.models {
-        let checksum =
-            compute_model_checksum(&model.name, &model.sql, model.yaml_content.as_deref());
-        checksums.insert(model.name.clone(), checksum.clone());
+        let checksum = &checksums[&model.name];
         if model.materialization == Materialization::Ephemeral {
             continue;
         }
         match existing_state.get(&model.name) {
             Some(state) => {
-                if state.checksum != checksum {
+                if &state.checksum != checksum {
                     directly_changed.insert(model.name.clone());
                 }
             }
@@ -1239,6 +1225,8 @@ impl VTab for RunVTab {
 #[cfg(test)]
 mod run_tests {
     use super::*;
+
+    use crate::plan::compute_model_checksum;
 
     // ---- compute_model_checksum -------------------------------------------------
 

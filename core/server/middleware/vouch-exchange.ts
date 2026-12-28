@@ -22,6 +22,7 @@
 // dropped: they mean nothing there and must not reach a plugin worker that
 // might think otherwise.
 import type { NextFunction, Request, Response } from "express";
+import { PLUGINS_BASE_PATH } from "../config.ts";
 import { signAccessToken, verifyAccessToken } from "../auth/jwt.ts";
 import { isSbKey, resolveSbKeyRole } from "../auth/sb-keys.ts";
 import {
@@ -75,6 +76,29 @@ export async function vouchExchange(req: Request, res: Response, next: NextFunct
   // admin.
   try {
     if (!vouched) throw new Error("malformed vouched identity");
+    // WebAPI relays its own bearer only for Pythia tool callbacks. Make sure
+    // it identifies the same account as the trusted conversation owner.
+    if (Deno.env.get("TREX_PYTHIA_VERIFY_ACTOR") === "true" &&
+        vouched.issuer === "webapi" &&
+        ["ohdsi", "trex"].some((scope) => req.path.startsWith(PLUGINS_BASE_PATH + "/" + scope + "/pythia/")) &&
+        !req.path.endsWith("/healthz") && !req.path.endsWith("/health")) {
+      const auth = headers.authorization;
+      if (typeof auth !== "string" || !/^Bearer [^\s,]+$/i.test(auth)) {
+        return res.status(401).json({ error: "WebAPI bearer required" });
+      }
+      const base = Deno.env.get("BAO_AGENT_WEBAPI_URL") || "http://localhost:8080/WebAPI";
+      const response = await fetch(base.replace(/\/$/, "") + "/user/me", {
+        headers: { Authorization: auth }, redirect: "error", signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return res.status(response.status === 403 ? 403 : 401).json({ error: "WebAPI actor unavailable" });
+      }
+      const login = (await response.json())?.user?.login;
+      if (login !== vouched.login || /^anonymous(?:user)?$/i.test(login)) {
+        return res.status(403).json({ error: "WebAPI actor mismatch" });
+      }
+    }
     const userId = await resolveVouched(vouched);
     const token = await signAccessToken(
       {

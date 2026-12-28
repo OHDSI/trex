@@ -164,3 +164,27 @@ Deno.test("filterTools: a session whose scope was never loaded fails loudly, it 
     "scope",
   );
 });
+
+Deno.test("filterTools: profile=channel withholds the channel-denied tools and the blocking question tool", () => {
+  const channel = fakeHookCtx({ profile: "channel" });
+  for (const name of ["RestartApp", "RefreshPreview", "GenerateImage", "AskUserQuestion"]) {
+    assert(!filterTools(name, READ_ONLY_DEF, channel), `${name} must not reach a channel-driven coder`);
+  }
+  assertEquals(filterTools("Read", READ_ONLY_DEF, channel), true);
+  assertEquals(filterTools("Write", WRITE_DEF, channel), true);
+  const browser = fakeHookCtx();
+  for (const name of ["RestartApp", "RefreshPreview", "GenerateImage", "AskUserQuestion"]) {
+    assertEquals(filterTools(name, READ_ONLY_DEF, browser), true);
+  }
+});
+
+Deno.test("triage never exposes interactive, deferred, or delegation tools", async () => {
+  const ctx = fakeHookCtx({ triage: true });
+  for (const tool of ["Read", "Bash", "agent", "skill", "ToolSearch", "GitPush", "CronCreate"]) {
+    assertEquals(filterTools(tool, READ_ONLY_DEF, ctx), false);
+  }
+  assertEquals(await agentConfig.resolveEngine?.(ctx), undefined);
+  const restricted = fakeHookCtx({ triage: true }, "triage-restricted");
+  restricted.sql = scopeSql({ tool_allowlist_declared: true, tool_allowlist: [] });
+  assert((await agentConfig.buildInstructions?.("do not inherit", restricted))?.includes("restricted coding agent"));
+});

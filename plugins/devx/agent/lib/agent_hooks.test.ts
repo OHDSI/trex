@@ -151,6 +151,20 @@ Deno.test("a failing PreToolUse hook emits hook.failed and the call proceeds (fa
   assert(typeof (failure!.data as { error: string }).error === "string");
 });
 
+// The opt-in counterpart: a hook marked fail "closed" is a guard, so when it
+// cannot run at all (no Trex bridge in this process) the call is blocked
+// rather than waved through.
+Deno.test("a fail-closed PreToolUse hook that cannot run denies the tool call", async () => {
+  const events: Array<{ type: string; data: unknown }> = [];
+  const ctx = ctxWithHooks([
+    { id: "h1", event: "PreToolUse", matcher: "Bash", hook_type: "command", command: "sh -c 'exit 0'", fail: "closed", enabled: true, sort_order: 0 },
+  ]);
+  ctx.emit = (type: string, data: unknown) => events.push({ type, data });
+  const decision = await onToolCall({ name: "Bash", input: { command: "ls" } }, ctx);
+  assertEquals(decision.allow, false);
+  assert(events.some((e) => e.type === "hook.failed"), "the failure is still reported");
+});
+
 Deno.test("a non-matching PreToolUse row leaves the call alone", async () => {
   const ctx = ctxWithHooks([
     { id: "h1", event: "PreToolUse", matcher: "Write", hook_type: "command", command: "exit 2", enabled: true, sort_order: 0 },
@@ -277,7 +291,11 @@ Deno.test("buildUserMessage appends materialized attachment paths, never content
       metadata: {
         chatId: "c1",
         appId: "a1",
-        attachments: [{ url: "https://example.invalid/a.png", name: "a.png" }],
+        attachments: [
+          { url: "https://example.invalid/a.png", name: "a.png" },
+          // claw names who posted a file in a multi-person thread.
+          { url: "https://example.invalid/b.png", name: "b.png", contentType: "image/png", author: "alice" },
+        ],
       },
       env: () => undefined,
       sql: () => Promise.resolve({ rows: [] }),
@@ -286,6 +304,7 @@ Deno.test("buildUserMessage appends materialized attachment paths, never content
     assert(out.startsWith("fix the header"));
     assert(out.includes("<user_attachments>"));
     assert(out.includes("a.png"));
+    assert(out.includes("attachments/1-b.png (image/png, posted by alice)"), out);
     assert(!out.includes("\x01\x02\x03"), "only the path may enter the prompt, never file bytes/content");
   } finally {
     globalThis.fetch = originalFetch;

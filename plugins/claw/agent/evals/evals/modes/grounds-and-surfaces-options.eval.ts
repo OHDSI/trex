@@ -10,8 +10,8 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw grounds the ask in an app and surfaces the coder's options as a choice",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.");
-    session.calledTool("listApps");
-    session.toolOrder(["askCodeAgent", "postChoice"]);
+    const turn = await driveClaw(t, "Facilitate the task in this channel.");
+    turn.calledTool("listApps");
+    turn.toolOrder(["askCodeAgent", "postChoice"]);
   },
 });

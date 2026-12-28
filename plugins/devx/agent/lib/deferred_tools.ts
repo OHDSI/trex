@@ -10,7 +10,7 @@
 // coupling that also risks a real import cycle down the line.
 //
 // Never add a tool from the always-on set here: Read, Write, Edit,
-// SearchReplace, Bash, Grep, Glob, CodeSearch, GitStatus, GitDiff, GitCommit,
+// ApplyPatch, SearchReplace, Bash, Grep, Glob, CodeSearch, GitStatus, GitDiff, GitCommit,
 // the Task* tools, Skill, Agent, AskUserQuestion, TodoWrite, ToolSearch
 // itself. Deferring ToolSearch would make the deferred set permanently
 // unreachable -- see toolset.ts's Step 6 comment.

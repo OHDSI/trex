@@ -7,7 +7,7 @@ sidebar_position: 5
 This page traces a single query end-to-end. It's the explanation that pairs
 with [Concepts → Architecture](architecture) (which covers the static
 component layout) and [Concepts → Connection Pool](connection-pool) (which
-covers the connection state machine).
+covers sessions and their state).
 
 ## Three entry paths
 
@@ -31,6 +31,7 @@ flowchart LR
     PostGraphile --> PG["PostgreSQL<br/>metadata DB"]
 
     Pool --> Engine["Trex Engine"]
+    Pool -.->|server-only node| DataNode["Data node<br/>(remote session over Flight)"]
     Engine --> Local["Local catalog"]
     Engine --> Federated["Federated source<br/>(Postgres / HANA / S3 / ...)"]
     Engine --> FlightPeer["Flight peer<br/>(other cluster node)"]
@@ -54,15 +55,19 @@ sequenceDiagram
     participant Source as Federated source
 
     Client->>Pgwire: Bind + Execute<br/>SELECT ... FROM hana_table
-    Pgwire->>Pool: Borrow connection
-    Pool-->>Pgwire: Connection (default catalog)
+    Pgwire->>Pool: Open session
+    Pool-->>Pgwire: Leased connection (default catalog)
 
-    Note over Pgwire,Pool: One pool session per pgwire connection.<br/>Session-local state (ATTACH / temp / SET / USE)<br/>persists for the session; writes are serialized.
+    Note over Pgwire,Pool: One pool session per pgwire connection.<br/>Session-local state (ATTACH / temp / SET / USE)<br/>persists for the session.
 
-    Pgwire->>Engine: Execute query bytes
+    Pgwire->>Pool: Execute statement on the session
+    opt Every table in one attached HANA catalog
+        Pool->>Source: Rewritten statement via trex_hana_scan_attached
+    end
+    Pool->>Engine: Execute (original or rewritten)
     Engine->>Engine: Parse, plan, optimize
-    Engine->>Source: hana_scan() pushdown<br/>(via federated extension)
-    Source-->>Engine: Arrow record batches
+    Engine->>Source: Federated scan
+    Source-->>Engine: Rows
     Engine-->>Pgwire: Result Arrow stream
     Pgwire->>Pgwire: Encode Arrow → Postgres wire types
     Pgwire-->>Client: DataRow + DataRow + ... + ReadyForQuery
@@ -70,16 +75,20 @@ sequenceDiagram
 
 Three things worth pulling out:
 
-1. **Federation is pushed into the engine, not the pgwire layer.** The wire
-   server doesn't know that `hana_table` lives on SAP HANA. It hands the
-   query to the engine, which dispatches the appropriate scan.
+1. **Federation happens below the pgwire layer.** The wire server doesn't
+   know that `hana_table` lives on SAP HANA. The pool session first offers the
+   statement to the `hana_scan` rewriter (`TREX_HANA_PUSHDOWN`, default `on`):
+   if every table is in one attached HANA catalog the whole statement runs on
+   HANA; otherwise the engine plans it and dispatches the appropriate scans.
 2. **Encoding happens at the boundary.** The engine speaks Arrow internally;
    the pgwire layer translates Arrow types into Postgres wire types
    (see [SQL Reference → pgwire](../sql-reference/pgwire) for the full
    mapping).
 3. **Each pgwire connection leases one pool session.** Session-local state
-   lives for the session and writes are serialized — the `Note` above
-   summarizes the model from [Concepts → Connection Pool](connection-pool).
+   lives for the session — the `Note` above summarizes the model from
+   [Concepts → Connection Pool](connection-pool). On a node with
+   `data_node: false` (the default compose stack's `trex-server`), that session
+   is opened on a data node over Flight and the statement runs there.
 
 ## A distributed query (multi-node)
 
@@ -124,13 +133,18 @@ sequenceDiagram
 
     Client->>Express: POST /trex/graphql<br/>Authorization: Bearer ...
     Express->>AuthCtx: Validate JWT, set pgSettings
-    AuthCtx-->>Express: { app.user_id, app.user_role }
+    AuthCtx-->>Express: { role, app.user_id, app.user_role }
     Express->>PostGraphile: Forward request with pgSettings
-    PostGraphile->>PG: SET LOCAL app.user_id = ...<br/>SET LOCAL app.user_role = ...
+    PostGraphile->>PG: SET LOCAL ROLE authenticated / service_role / anon<br/>set app.user_id, app.user_role
     PostGraphile->>PG: Generated SQL (joins, filters, pagination)
     PG-->>PostGraphile: Rows
     PostGraphile-->>Client: GraphQL response
 ```
+
+PostGraphile connects as the unprivileged `authenticator` role and switches to
+the role from `pgSettings` per request (`service_role` for admins,
+`authenticated` for other users, `anon` otherwise), so the `trexdb` row-level
+security policies apply.
 
 Custom mutations (the `pluginOperationsPlugin` operations like
 `installPlugin`, `transformRun`, `runPluginMigrations`) intercept this path
@@ -153,7 +167,7 @@ sequenceDiagram
     Express->>Worker: Forward request via Deno EdgeRuntime
     Worker->>Worker: User code: const conn = new Trex.TrexDB("memory")
     Worker->>Runtime: conn.execute(sql, params)
-    Runtime->>Pool: Borrow connection (with auto-pin if needed)
+    Runtime->>Pool: Session opened by new TrexDB()
     Pool->>Engine: Execute
     Engine-->>Pool: Result
     Pool-->>Runtime: Result
@@ -162,10 +176,11 @@ sequenceDiagram
     Express-->>Client: HTTP response
 ```
 
-The function's connection lives only as long as the worker invocation. If the
-function uses `ATTACH` or temp tables, those persist across statements within
-the same invocation (via the persistent-session path) but are torn down when
-the worker exits.
+Each `new Trex.TrexDB(...)` opens one pool session, and every `execute()` on
+that object runs on it, so `ATTACH` or temp tables persist across its
+statements. `close()` returns the connection to the pool (with cleanup if the
+session was dirtied); a `TrexDB` that is never closed keeps its connection
+leased.
 
 ## Failure modes worth knowing
 
@@ -184,8 +199,8 @@ the worker exits.
 
 ## Next steps
 
-- [Concepts → Connection Pool](connection-pool) for the borrow strategy in
-  more depth.
+- [Concepts → Connection Pool](connection-pool) for sessions, cleanup and
+  remote sessions in more depth.
 - [SQL Reference → db](../sql-reference/db) for the distributed-query SQL
   surface.
 - [Quickstart: Run a distributed cluster](../quickstarts/distributed-cluster)

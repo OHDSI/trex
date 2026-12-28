@@ -24,8 +24,8 @@ export function buildSwarmConfig(port: number, tlsPort: number): string {
             config: {
               host: "0.0.0.0",
               port,
-              main_service_path: "/usr/src/core/server",
-              event_worker_path: "/usr/src/core/event",
+              main_service_path: "/usr/src/core/server/index.eszip",
+              event_worker_path: "/usr/src/core/event/index.eszip",
               tls_port: tlsPort,
               tls_cert_path: "/usr/src/server.crt",
               tls_key_path: "/usr/src/server.key",
@@ -69,6 +69,8 @@ export function buildTrexEnvVars(opts: {
     PLUGINS_DEV_PATH: "/usr/src/plugins-dev",
     SWARM_CONFIG: buildSwarmConfig(8001, TREX_PORT),
     SWARM_NODE: "cloud",
+    TREX_DERIVE_ON_START: "true",
+    TREX_REALTIME_MULTI_REPLICA: "true",
   };
   if (opts.pluginsInformationUrl) env.PLUGINS_INFORMATION_URL = opts.pluginsInformationUrl;
   if (opts.tpmRegistryUrl) env.TPM_REGISTRY_URL = opts.tpmRegistryUrl;

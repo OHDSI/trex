@@ -28,9 +28,12 @@ Start an edge runtime server. Alias: `trex_start_server`.
 | host | VARCHAR | Bind address. |
 | port | INTEGER | Listen port. |
 | main_service_path | VARCHAR | Path to the main service bundle (`.eszip`). |
-| event_worker_path | VARCHAR | Path to the event worker bundle (`.eszip`). |
+| event_worker_path | VARCHAR | Path to the event worker bundle (`.eszip`). Pass `''` to run without an event worker. |
 
-**Returns:** VARCHAR — status message (includes the assigned server id).
+If `host:port` does not parse as a socket address the server falls back to
+`127.0.0.1:8000`.
+
+**Returns:** VARCHAR — `Trex server started: <server_id>`, or `Error: ...`.
 
 ```sql
 SELECT trex_runtime_start(
@@ -49,7 +52,33 @@ positional arguments). Alias: `trex_start_server_with_config`.
 |-----------|------|-------------|
 | config_json | VARCHAR | JSON server configuration. |
 
-**Returns:** VARCHAR — status message.
+Commonly used keys (all optional):
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `host` | `0.0.0.0` | Bind address. |
+| `port` | `8080` | Listen port. |
+| `main_service_path` | `main.ts` | Main service entrypoint or bundle. |
+| `event_worker_path` | none | Event worker entrypoint or bundle. |
+| `tls_cert_path` / `tls_key_path` / `tls_port` | none | Serve TLS on an extra port. |
+| `static_patterns` | `[]` | Glob patterns of static files to embed. |
+| `user_worker_policy` | default | Worker pool policy. |
+| `max_parallelism` / `global_max_parallelism` | none | Worker parallelism limits. |
+| `worker_memory_limit_mb` | none | Memory cap per user worker. |
+| `graceful_exit_deadline_sec` | `30` | Shutdown grace period. |
+| `event_worker_exit_deadline_sec` | `30` | Event worker shutdown grace period. |
+| `request_wait_timeout_ms` / `request_idle_timeout_ms` / `request_read_timeout_ms` | none | Request timeouts. |
+| `import_map_path` | none | Import map for the workers. |
+| `inspector` / `allow_main_inspector` | none / `false` | V8 inspector address and whether it may attach to the main worker. |
+| `no_module_cache` | `false` | Disable the module cache. |
+| `restrict_host_fs` | `false` | Restrict worker access to the host filesystem. |
+| `enable_otel` | none | OpenTelemetry for `main`, `event` or `both` workers. |
+| `otel_console` | none | Console log capture for OpenTelemetry: `ignore`, `capture` or `replace`. |
+
+The full list lives in `TrexServerConfig` in
+`plugins/runtime/src/trex_server.rs`.
+
+**Returns:** VARCHAR — `Trex server started: <server_id>`, or an error message.
 
 ```sql
 SELECT trex_runtime_start_with_config('{"host":"0.0.0.0","port":8001,"main_service_path":"/usr/src/core/server/index.eszip"}');
@@ -88,9 +117,9 @@ runtime can serve. Alias: `trex_create_bundle`.
 |-----------|------|-------------|
 | entrypoint | VARCHAR | Path to the entry `.ts` / `.js` file. |
 | output_path | VARCHAR | Path to write the `.eszip` bundle. |
-| options | VARCHAR | Optional. JSON build options. |
+| options | VARCHAR | Optional. JSON build options: `checksum` (`none`, `sha256` or `xxhash3`), `static_patterns` (array of globs), `no_module_cache` (boolean), `timeout_sec` (integer). |
 
-**Returns:** VARCHAR — status message.
+**Returns:** VARCHAR — status message, or `Error: ...`.
 
 ```sql
 SELECT trex_runtime_create_bundle('./functions/hello/index.ts', './functions/hello/index.eszip');
@@ -102,16 +131,18 @@ List running runtime servers on this node. Alias: `trex_list_servers`.
 
 **Returns:** TABLE
 
+All columns are VARCHAR.
+
 | Column | Description |
 |--------|-------------|
 | server_id | Server identifier. |
 | ip | Bind address. |
 | port | Listen port. |
 | main_service_path | Main service bundle path. |
-| event_worker_path | Event worker bundle path. |
-| started_at | Start timestamp. |
-| policy | Worker policy. |
-| status | Server status. |
+| event_worker_path | Event worker bundle path, or `none`. |
+| started_at | Start timestamp (`YYYY-MM-DD HH:MM:SS UTC`). |
+| policy | `default` or `user-defined`. |
+| status | Always `running` (stopped servers are not listed). |
 
 ```sql
 SELECT * FROM trex_runtime_list();
@@ -121,7 +152,7 @@ SELECT * FROM trex_runtime_list();
 
 Return the runtime extension version. Alias: `trex_version`.
 
-**Returns:** VARCHAR
+**Returns:** VARCHAR — `trex extension v<version>`.
 
 ```sql
 SELECT trex_runtime_version();
@@ -135,6 +166,9 @@ SELECT trex_runtime_version();
 - **Bundles are `.eszip`.** Edge functions and the core server ship as
   precompiled `.eszip` bundles; use `trex_runtime_create_bundle` (or the
   `trex`/`tbuild` CLI) to build them.
+- **`TREX_CONNECTION_POOL_SIZE`.** When set to a positive integer at load
+  time, the extension creates a query executor and streaming pool of that
+  size on the shared connection. Unset or `0` disables them.
 
 ## Next steps
 

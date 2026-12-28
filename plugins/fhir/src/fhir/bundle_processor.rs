@@ -10,14 +10,18 @@ pub struct ProcessedEntry {
     pub request_url: Option<String>,
 }
 
-/// Parse a FHIR request URL like "Patient/123" into (ResourceType, id).
+/// Parse a FHIR request URL like "Patient/123", or an absolute one, into (ResourceType, id).
+/// Returns `None` if there is no id; the query of a conditional URL is ignored.
 fn parse_request_url(url: &str) -> Option<(&str, &str)> {
-    let parts: Vec<&str> = url.splitn(2, '/').collect();
-    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-        Some((parts[0], parts[1]))
-    } else {
-        None
-    }
+    let path = url.split('?').next().unwrap_or(url);
+    let (resource_type, id) = match path.split_once("://") {
+        Some((_, rest)) => {
+            let (rest, id) = rest.split_once('/')?.1.rsplit_once('/')?;
+            (rest.rsplit('/').next().unwrap_or(rest), id)
+        }
+        None => path.split_once('/')?,
+    };
+    (!resource_type.is_empty() && !id.is_empty()).then_some((resource_type, id))
 }
 
 pub fn process_bundle_entries(
@@ -461,5 +465,12 @@ mod tests {
         let result = process_bundle_entries(&bundle, 2);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn absolute_and_conditional_request_urls() {
+        assert_eq!(parse_request_url("http://host/fhir/ds1/Patient/p1"), Some(("Patient", "p1")));
+        assert_eq!(parse_request_url("Patient?identifier=http://a/b"), None);
+        assert_eq!(parse_request_url("Patient/"), None);
     }
 }

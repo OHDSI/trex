@@ -96,6 +96,18 @@ Deno.test("formatAttachmentsBlock: metadata block for the agent; empty for none"
   assertEquals(formatAttachmentsBlock(undefined), "");
 });
 
+// Several people share a task thread: the coder needs to know whose
+// screenshot/mockup a file is.
+Deno.test("formatAttachmentsBlock: carries the poster's username as `author` when given", () => {
+  const block = formatAttachmentsBlock([{ name: "mock.png", url: "https://cdn.example/m.png", contentType: "image/png" }], "alice");
+  assertEquals(
+    JSON.parse(block.slice("<attachments>\n".length, -"\n</attachments>".length)),
+    [{ name: "mock.png", url: "https://cdn.example/m.png", contentType: "image/png", author: "alice" }],
+  );
+  // Without an author the entry is unchanged (backwards compatible).
+  assert(!formatAttachmentsBlock([{ name: "a.png", url: "https://x/a.png" }]).includes("author"));
+});
+
 Deno.test("parseDiscordMessageEvent: empty content tolerated (no MESSAGE_CONTENT intent yields '')", () => {
   const e = parseDiscordMessageEvent({ ...RAW_MESSAGE, content: undefined });
   assert(e !== null);
@@ -351,6 +363,8 @@ Deno.test("formatMessagesBlock: attachment metadata rides after the content, url
   assert(line.startsWith("[alice] here is the header mock [attachment: "));
   assert(line.includes('"url":"https://cdn.example/a/navbar.png?sig=x"'));
   assert(line.includes('"name":"navbar.png"'));
+  // Who posted it rides along, so a later relay still knows.
+  assert(line.includes('"author":"alice"'), line);
 });
 
 Deno.test("formatDiscordMessageContextBlock carries message identity, no interaction fields", () => {
@@ -404,6 +418,27 @@ Deno.test("fetchMessagesBefore reverses to oldest-first and maps authors", async
   assert(calls[0].includes("/channels/thread-1/messages?limit=50&before=msg-4"));
   assertEquals(out.map((m) => m.content), ["oldest", "reply", "newest"]);
   assertEquals(out[1], { author: "trex", bot: true, content: "reply" });
+});
+
+Deno.test("fetchMessagesBefore renders a thread's empty starter stub (type 21) as the message it references", async () => {
+  const { fn } = fakeApiFetch(() =>
+    Response.json([
+      { id: "3", type: 0, content: "on it", author: { username: "trex", bot: true } },
+      {
+        id: "2",
+        type: 21,
+        content: "",
+        author: { username: "trex", bot: true },
+        referenced_message: { id: "p1", type: 0, content: "@trex add a last sign-in column", author: { username: "alice" } },
+      },
+      { id: "1", type: 21, content: "", author: { username: "trex", bot: true } }, // no reference → dropped
+    ])
+  );
+  const out = await fetchMessagesBefore({ credentials: { botToken: "tok" }, fetch: fn }, "thread-1", { limit: 50 });
+  assertEquals(out, [
+    { author: "alice", bot: false, content: "@trex add a last sign-in column" },
+    { author: "trex", bot: true, content: "on it" },
+  ]);
 });
 
 Deno.test("fetchMessagesBefore without `before` omits the before param", async () => {

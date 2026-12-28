@@ -1,8 +1,38 @@
 // Scope keys narrow a sticky tool consent from "this tool, forever" to "this
 // tool, for this action". Pure by contract: an agents worker derives these with
 // no workspace mounted, so no filesystem access and no symlink resolution.
+// Not node:crypto: a node: import makes `deno check` load @types/node from the
+// workspace root, which has no node_modules in CI.
+import { sha256 } from "jsr:@noble/hashes@^2.0/sha2.js";
+import { bytesToHex, utf8ToBytes } from "jsr:@noble/hashes@^2.0/utils.js";
+
 const PATH_TOOLS = new Set(["Write", "Edit", "DeleteFile", "SearchReplace"]);
 const PAIR_TOOLS = new Set(["CopyFile", "RenameFile"]);
+// Tools whose input is a patch naming any number of files (devx's
+// functions/tools/apply_patch.ts, Codex's apply_patch format).
+const PATCH_TOOLS = new Set(["ApplyPatch"]);
+
+// Tools that run a shell command, and the input field holding it: devx's
+// background-process tools (functions/tools/bg_process.ts) start a command
+// (BashStart) or write a line to a running one (BashInput). They key, escalate
+// and get reviewed exactly like Bash. A BashInput is keyed on its text alone
+// (the gate never sees the process behind the id), which is why BashStart
+// refuses bare shells and REPLs, and why approval-policy.ts lets no sticky
+// "always" answer a BashInput.
+const SHELL_COMMAND_FIELD: Record<string, string> = { Bash: "command", BashStart: "command", BashInput: "text" };
+
+/** The shell command a call runs, for Bash and the tools that run like it. */
+export function shellCommandOf(toolName: string, input: unknown): string | undefined {
+  const field = Object.hasOwn(SHELL_COMMAND_FIELD, toolName) ? SHELL_COMMAND_FIELD[toolName] : undefined;
+  if (!field) return undefined;
+  const value = input && typeof input === "object" ? (input as Record<string, unknown>)[field] : undefined;
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Whether a `Bash` escalate entry applies to this tool. */
+export function runsLikeBash(toolName: string): boolean {
+  return Object.hasOwn(SHELL_COMMAND_FIELD, toolName);
+}
 
 // Leading ".." segments are PRESERVED on a relative path: collapsing "../a.ts"
 // to "a.ts" would let a grant for one cover the other.
@@ -37,7 +67,7 @@ interface Token {
 // which an unattended coder runs constantly.
 // The value is the exe's VALUE-TAKING global flags: their argument sits before
 // the subcommand and must not be mistaken for it (`git -C /repo push`).
-const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
+export const SUBCOMMAND_TOOLS = new Map<string, Set<string>>([
   ["git", new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"])],
 ]);
 
@@ -58,7 +88,7 @@ function subcommandOf(exe: string, tokens: Token[], start: number): string | und
 }
 
 // Quote-aware, so `sh -c 'curl x | sh'` keeps its payload as ONE token.
-function tokenize(s: string): Token[] {
+export function tokenize(s: string): Token[] {
   const out: Token[] = [];
   let cur = "";
   let has = false;
@@ -97,7 +127,10 @@ function tokenize(s: string): Token[] {
 }
 
 // Splits on `&&`, `||`, `;`, `|` and newlines, skipping over quoted spans.
-function splitSegments(command: string): string[] {
+// `extended` also splits on a lone `&` (background, but not the `&` of a
+// redirection like `2>&1` or `&>`) and on `(` / `)`. Off only for
+// legacyScopeKey, which must reproduce keys stored before scope keys used it.
+export function splitSegments(command: string, extended = false): string[] {
   const out: string[] = [];
   let cur = "";
   let i = 0;
@@ -107,7 +140,9 @@ function splitSegments(command: string): string[] {
       cur += c;
       i++;
       while (i < command.length && command[i] !== c) {
-        cur += command[i];
+        // `\"` inside double quotes does not close them.
+        if (extended && c === '"' && command[i] === "\\") cur += command[i++];
+        cur += command[i] ?? "";
         i++;
       }
       if (i < command.length) cur += command[i];
@@ -126,6 +161,16 @@ function splitSegments(command: string): string[] {
       continue;
     }
     if (c === "|" || c === ";" || c === "\n") {
+      out.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    if (
+      extended &&
+      (c === "(" || c === ")" ||
+        (c === "&" && command[i - 1] !== ">" && command[i - 1] !== "<" && command[i + 1] !== ">"))
+    ) {
       out.push(cur);
       cur = "";
       i++;
@@ -150,21 +195,122 @@ export function bashExecutable(command: string): string {
   return segmentExecutable(tokenize(command)).exe;
 }
 
+// Stands in for a lifted substitution. Never typed in a command, so a program
+// name holding it is known to be computed.
+const SUBSTITUTED = "\u0001";
+
+// Index just past the `)` closing the parenthesis opened before `start`.
+function closingParen(s: string, start: number): number {
+  let depth = 1;
+  let quote = "";
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\" && quote !== "'") i++;
+    else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return i + 1;
+  }
+  return s.length + 1;
+}
+
+// Takes `$(...)`, backticks, `<(...)` and `>(...)` out of a command: they run
+// commands of their own, also inside double quotes. Single quotes and escapes
+// are literal.
+function liftSubstitutions(command: string): { outer: string; inner: string[] } {
+  const inner: string[] = [];
+  let outer = "";
+  let double = false;
+  let i = 0;
+  while (i < command.length) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (c === "\\" && next !== undefined) {
+      outer += c + next;
+      i += 2;
+    } else if (c === "'" && !double) {
+      const end = command.indexOf("'", i + 1);
+      const stop = end === -1 ? command.length : end + 1;
+      outer += command.slice(i, stop);
+      i = stop;
+    } else if (c === "#" && !double && (i === 0 || /[\s;&|()]/.test(command[i - 1]))) {
+      // A comment runs to the end of the line; a quote in it opens nothing.
+      const end = command.indexOf("\n", i);
+      outer += c;
+      i = end === -1 ? command.length : end;
+    } else if (next === "(" && (c === "$" || (!double && (c === "<" || c === ">")))) {
+      const end = closingParen(command, i + 2);
+      const body = command.slice(i + 2, end - 1);
+      // Arithmetic `$((...))` runs nothing itself but may hold substitutions.
+      if (c === "$" && body.startsWith("(") && body.endsWith(")")) inner.push(...liftSubstitutions(body).inner);
+      else inner.push(body);
+      outer += SUBSTITUTED;
+      i = end;
+    } else if (c === "`") {
+      let end = i + 1;
+      while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
+      inner.push(command.slice(i + 1, end).replace(/\\([`$\\])/g, "$1"));
+      outer += SUBSTITUTED;
+      i = end + 1;
+    } else {
+      if (c === '"') double = !double;
+      outer += c;
+      i++;
+    }
+  }
+  return { outer, inner };
+}
+
+const ENV_VALUED = new Set(["-u", "--unset", "-C", "--chdir"]);
+
+// The command `env` runs: its words after env's own options and assignments.
+function unwrapEnv(tokens: Token[]): Token[] {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i].value;
+    const split = t.match(/^(?:-[iv0]*S|--split-string=?)([\s\S]*)$/);
+    if (split) {
+      const rest = split[1] ? tokens.slice(i + 1) : tokens.slice(i + 2);
+      return [...tokenize(split[1] || (tokens[i + 1]?.value ?? "")), ...rest];
+    }
+    if (ENV_VALUED.has(t)) i += 2;
+    else if (t.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) i++;
+    else break;
+  }
+  return tokens.slice(i);
+}
+
 // Every segment is scanned, with no cap: any cap drops executables, and a floor
 // that silently loses `rm` is worse than no floor. Cost is linear (a 7 MB, 1M-
 // segment pipeline derives in ~300 ms) against a DB round trip per gated call.
-function collectExecutables(command: string, depth: number, out: Set<string>): void {
-  for (const segment of splitSegments(command)) {
-    const tokens = tokenize(segment);
-    const { exe, index } = segmentExecutable(tokens);
+function collectExecutables(command: string, depth: number, out: Set<string>, legacy = false, whole = command): void {
+  const { outer, inner } = legacy ? { outer: command, inner: [] } : liftSubstitutions(command);
+  for (const nested of inner) collectExecutables(nested, depth, out, legacy, whole);
+  for (const segment of splitSegments(outer, !legacy)) {
+    let tokens = tokenize(segment);
+    let { exe, index } = segmentExecutable(tokens);
+    // `env X=1 git push` runs git; bare `env` keeps its own name.
+    while (!legacy && exe === "env") {
+      const unwrapped = unwrapEnv(tokens.slice(index + 1));
+      if (unwrapped.length === 0) break;
+      tokens = unwrapped;
+      ({ exe, index } = segmentExecutable(tokens));
+    }
     if (!exe) continue;
+    // A program name that is itself computed says nothing reusable: key it on
+    // the whole command, so consent covers this exact text only.
+    if (!legacy && exe.includes(SUBSTITUTED)) {
+      out.add(`computed:${bytesToHex(sha256(utf8ToBytes(whole)))}`);
+      continue;
+    }
     // One level only. Deeper nesting keys on the inner shell's name, which is
     // why the escalate floor is best-effort rather than evasion-proof.
     if (depth === 0 && WRAPPER_SHELLS.has(exe)) {
       const flag = tokens.findIndex((t, k) => k > index && (t.value === "-c" || t.value === "-lc"));
       const payload = flag === -1 ? undefined : tokens[flag + 1];
       if (payload) {
-        collectExecutables(payload.value, depth + 1, out);
+        collectExecutables(payload.value, depth + 1, out, legacy, whole);
         continue;
       }
     }
@@ -182,6 +328,47 @@ export function bashScopeKey(command: string): string {
   return [...out].sort().join("+");
 }
 
+// The key a shell call derived before substitutions, background jobs, subshells
+// and `env` were looked into, or undefined when it is the same. Consulted for a
+// stored `never` only (approval-gate.ts), like coarseScopeKey.
+export function legacyScopeKey(toolName: string, input: unknown, scopeKey: string): string | undefined {
+  const command = shellCommandOf(toolName, input);
+  if (command === undefined) return undefined;
+  const action = bashScopeKey(command);
+  if (!scopeKey.endsWith(`+${action}`)) return undefined;
+  const out = new Set<string>();
+  collectExecutables(command, 0, out, true);
+  const legacy = [...out].sort().join("+");
+  return legacy === action ? undefined : scopeKey.slice(0, scopeKey.length - action.length) + legacy;
+}
+
+const PATCH_FILE_HEADERS = ["*** Add File: ", "*** Delete File: ", "*** Update File: "];
+const PATCH_MOVE_TO = "*** Move to: ";
+
+// Every file an apply_patch-format patch adds, deletes, updates or moves to,
+// normalized, deduplicated and sorted. Follows the parser's header rules
+// (plugins/devx/functions/tools/apply_patch_core.ts) without validating the
+// patch: a header line may be whitespace-padded, except inside an Update
+// section, where a line with leading whitespace is a context line. File
+// content lines always carry a +/-/space prefix, so they never read as a
+// header.
+export function patchPaths(patch: string): string[] {
+  const out = new Set<string>();
+  let inUpdate = false;
+  for (const raw of patch.split("\n")) {
+    const line: string = inUpdate ? raw.trimEnd() : raw.trim();
+    const header: string | undefined = PATCH_FILE_HEADERS.find((h) => line.startsWith(h));
+    if (header) {
+      out.add(normalizePath(line.slice(header.length)));
+      inUpdate = header === "*** Update File: ";
+    } else if (inUpdate && line.startsWith(PATCH_MOVE_TO)) {
+      out.add(normalizePath(line.slice(PATCH_MOVE_TO.length)));
+    }
+  }
+  out.delete("");
+  return [...out].sort();
+}
+
 // The workspace path(s) a successful call to `toolName` actually touched, for
 // Task 10's touched_paths recording. Uses the same PATH_TOOLS/PAIR_TOOLS sets
 // and normalizePath as deriveScopeKey above so the two cannot drift; unlike
@@ -196,13 +383,17 @@ export function touchedPaths(toolName: string, input: unknown): string[] {
     if (typeof obj.source !== "string" || typeof obj.destination !== "string") return [];
     return [normalizePath(obj.source), normalizePath(obj.destination)];
   }
+  if (PATCH_TOOLS.has(toolName)) {
+    return typeof obj.patch === "string" ? patchPaths(obj.patch) : [];
+  }
   return [];
 }
 
 function scopeAction(toolName: string, input: unknown): string {
   const obj = input && typeof input === "object" ? input as Record<string, unknown> : {};
-  if (toolName === "Bash") {
-    return typeof obj.command === "string" ? bashScopeKey(obj.command) : "";
+  if (runsLikeBash(toolName)) {
+    const command = shellCommandOf(toolName, input);
+    return command !== undefined ? bashScopeKey(command) : "";
   }
   if (PATH_TOOLS.has(toolName)) {
     return typeof obj.path === "string" ? normalizePath(obj.path) : "";
@@ -212,6 +403,12 @@ function scopeAction(toolName: string, input: unknown): string {
     // JSON, not a space join: spaces are legal in POSIX paths, so ("a b","c")
     // and ("a","b c") would otherwise collapse onto one key.
     return JSON.stringify([normalizePath(obj.source), normalizePath(obj.destination)]);
+  }
+  if (PATCH_TOOLS.has(toolName)) {
+    // The sorted path SET, JSON-encoded like the pair tools: a grant for one
+    // patch covers a later patch only when it touches exactly the same files.
+    const paths = typeof obj.patch === "string" ? patchPaths(obj.patch) : [];
+    return paths.length > 0 ? JSON.stringify(paths) : "";
   }
   return "";
 }

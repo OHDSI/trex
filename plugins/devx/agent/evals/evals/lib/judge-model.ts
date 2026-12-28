@@ -1,7 +1,7 @@
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
-import type { LanguageModel } from "ai";
+import { Experimental_DecisionLanguageModel } from "@ai-sdk/provider-utils/experimental-decision";
 
-// Runner-side judge model for `t.judge.autoevals.*` assertions (quality/).
+// Runner-side judge model for `t.judge(...)` assertions (quality/, errors/).
 // This runs in the Node process executing `npm run eval` — NOT inside the
 // trex container — so it needs its own credentials in this process's env,
 // separate from (but sourced from the same secret as) the container-side
@@ -25,7 +25,10 @@ const JUDGE_MODEL_ID = process.env.EVE_JUDGE_MODEL_ID || "us.anthropic.claude-so
 // surfaces as an auth failure on the actual judge call (quality/* evals),
 // which the assertion collector already turns into a clear failed-assertion
 // message (see judge.js's settleEntry catch).
-export function buildBedrockJudgeModel(): LanguageModel {
+// eve's judge takes a decision model; Bedrock's provider has no decisionModel
+// factory, so the language model is wrapped in the AI SDK's adapter, which
+// answers the judge's questions through structured output.
+export function buildBedrockJudgeModel(): Experimental_DecisionLanguageModel {
   const region = process.env.AWS_REGION || "us-east-1";
   const bedrock = createAmazonBedrock({
     region,
@@ -47,5 +50,5 @@ export function buildBedrockJudgeModel(): LanguageModel {
       return fetch(url, { ...init, headers });
     },
   });
-  return bedrock(JUDGE_MODEL_ID);
+  return new Experimental_DecisionLanguageModel({ model: bedrock(JUDGE_MODEL_ID), provider: "amazon-bedrock" });
 }

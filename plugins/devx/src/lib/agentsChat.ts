@@ -245,7 +245,7 @@ export function extractUsage(message: DevxUIMessage): { promptTokens?: number; c
  * legacy and agents hooks can share one definition without either importing
  * from the other. */
 export const FILE_MUTATING_TOOLS = new Set([
-  "Write", "Edit", "MultiEdit", "SearchReplace",
+  "Write", "Edit", "MultiEdit", "SearchReplace", "ApplyPatch",
   "DeleteFile", "CopyFile", "RenameFile", "NotebookEdit",
   "Bash",
 ]);

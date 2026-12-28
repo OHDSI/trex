@@ -23,30 +23,35 @@
         (log/warn (format "Failed to parse hades response: %s" (.getMessage e)))
         nil))))
 
+(defn- split-hades-list
+  "trex_hades_status returns its lists as delimited text."
+  [^String s delimiter]
+  (if (str/blank? s) [] (str/split s delimiter)))
+
 (defn- escape-sql-string
   "Escape single quotes for SQL string literals."
   [^String s]
   (str/replace (str s) "'" "''"))
 
 (defn- query-hades-status
-  "Call SELECT * FROM hades_status('job-id') and return parsed map, or nil."
+  "Call SELECT * FROM trex_hades_status('job-id') and return parsed map, or nil."
   [trexsql-db hades-job-id]
   (try
-    (let [sql (format "SELECT * FROM hades_status('%s')"
+    (let [sql (format "SELECT * FROM trex_hades_status('%s')"
                       (escape-sql-string hades-job-id))
           results (db/query trexsql-db sql)]
       (when (seq results)
         (let [^HashMap row (first results)]
           {:status (.get row "status")
            :current-module (.get row "current_module")
-           :modules-completed (parse-hades-json (.get row "modules_completed"))
+           :modules-completed (split-hades-list (.get row "modules_completed") #",")
            :elapsed-ms (.get row "elapsed_ms")
            :error-message (.get row "error_message")
            :env-name (.get row "env_name")
            :database-name (.get row "database_name")
-           :log-tail (parse-hades-json (.get row "log_tail"))})))
+           :log-tail (split-hades-list (.get row "log_tail") #"\n")})))
     (catch Exception e
-      (log/warn (format "Failed to query hades_status for %s: %s"
+      (log/warn (format "Failed to query trex_hades_status for %s: %s"
                         hades-job-id (.getMessage e)))
       nil)))
 
@@ -61,7 +66,7 @@
     "STARTED"))
 
 (defn- poll-study-progress
-  "Background polling loop. Reads hades_status and syncs to local DB + Spring Batch.
+  "Background polling loop. Reads trex_hades_status and syncs to local DB + Spring Batch.
    Runs until the hades job reaches a terminal status."
   [trexsql-db study-id hades-job-id spring-batch-exec-id]
   (loop []
@@ -69,7 +74,7 @@
     (let [hades (query-hades-status trexsql-db hades-job-id)]
       (if (nil? hades)
         (do
-          (log/warn (format "hades_status returned nil for study %s (hades job %s)"
+          (log/warn (format "trex_hades_status returned nil for study %s (hades job %s)"
                             study-id hades-job-id))
           (recur))
         (let [terminal? (contains? hades-terminal-statuses (:status hades))]
@@ -95,14 +100,14 @@
 
 (defn execute-study!
   "Execute a Strategus study via hades.trex.
-   1. Calls hades_execute SQL function (async — spawns R process)
+   1. Calls trex_hades_execute SQL function (async — spawns R process)
    2. Writes job records to local DB + Spring Batch
    3. Starts background polling thread
    Returns {:study-id, :hades-job-id, :status} or throws."
   [trexsql-db {:keys [source-key analysis-spec-path cdm-database-schema
                        work-database-schema output-path database-name
                        env-name env-base-dir]}]
-  (let [sql (format "SELECT hades_execute('%s', '%s', '%s', '%s', '%s', '%s', '%s')"
+  (let [sql (format "SELECT trex_hades_execute('%s', '%s', '%s', '%s', '%s', '%s', '%s') AS result"
                     (escape-sql-string analysis-spec-path)
                     (escape-sql-string cdm-database-schema)
                     (escape-sql-string work-database-schema)
@@ -112,12 +117,14 @@
                     (escape-sql-string env-base-dir))
         results (db/query trexsql-db sql)
         _ (when (empty? results)
-            (throw (ex-info "hades_execute returned no result" {})))
-        response-json (.get ^HashMap (first results) "hades_execute")
+            (throw (ex-info "trex_hades_execute returned no result" {})))
+        response-json (.get ^HashMap (first results) "result")
         response (parse-hades-json (str response-json))
         _ (when (= "error" (:status response))
-            (throw (ex-info (str "hades_execute failed: " (:error response))
+            (throw (ex-info (str "trex_hades_execute failed: " (:error response))
                             {:error (:error response)})))
+        _ (when (str/blank? (:job_id response))
+            (throw (ex-info "trex_hades_execute returned no job id" {})))
         hades-job-id (:job_id response)
         study-id hades-job-id
         spring-batch-exec-id (jobs/write-spring-batch-job!
@@ -149,12 +156,12 @@
      :status "RUNNING"}))
 
 (defn cancel-study!
-  "Cancel a running study via hades_cancel + local status update."
+  "Cancel a running study via trex_hades_cancel + local status update."
   [trexsql-db study-id]
-  (let [sql (format "SELECT hades_cancel('%s')" (escape-sql-string study-id))
+  (let [sql (format "SELECT trex_hades_cancel('%s') AS result" (escape-sql-string study-id))
         results (db/query trexsql-db sql)
         response-json (when (seq results)
-                        (.get ^HashMap (first results) "hades_cancel"))
+                        (.get ^HashMap (first results) "result"))
         response (parse-hades-json (str response-json))]
     (jobs/update-study-progress! trexsql-db study-id
       {:status "CANCELLED"})
@@ -164,12 +171,12 @@
     response))
 
 (defn setup-environment!
-  "Setup an R environment via hades_setup_env. Synchronous — blocks until complete."
+  "Setup an R environment via trex_hades_setup_env. Synchronous — blocks until complete."
   [trexsql-db lockfile-path env-name env-base-dir]
-  (let [sql (format "SELECT hades_setup_env('%s', '%s', '%s')"
+  (let [sql (format "SELECT trex_hades_setup_env('%s', '%s', '%s') AS result"
                     (escape-sql-string lockfile-path)
                     (escape-sql-string env-name)
                     (escape-sql-string env-base-dir))
         results (db/query trexsql-db sql)]
     (when (seq results)
-      (parse-hades-json (str (.get ^HashMap (first results) "hades_setup_env"))))))
+      (parse-hades-json (str (.get ^HashMap (first results) "result"))))))

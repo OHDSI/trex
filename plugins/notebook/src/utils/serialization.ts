@@ -4,7 +4,6 @@ import type {
   IpynbNotebook,
   IpynbCell,
   IpynbCodeCell,
-  IpynbMarkdownCell,
   IpynbOutput,
   IpynbStreamOutput,
   IpynbDisplayData,
@@ -133,42 +132,39 @@ function detectLanguage(ipynb: IpynbNotebook): CellLanguage {
 function convertIpynbCell(cell: IpynbCell, defaultLanguage: CellLanguage): CellData {
   const source = normalizeSource(cell.source)
 
-  if (cell.cell_type === 'code') {
-    const codeCell = cell as IpynbCodeCell
+  const { id, cell_type, metadata, source: _source, ...extras } = cell
+  if (cell_type === 'code') {
+    const { execution_count, outputs, ...ipynbExtras } = extras as IpynbCodeCell
     const newCell = createCodeCell(defaultLanguage)
     return {
       ...newCell,
-      id: cell.id ?? newCell.id,
+      id: id ?? newCell.id,
       source,
-      executionCount: codeCell.execution_count,
-      outputs: codeCell.outputs.map(convertIpynbOutput),
-      executionState: 'idle',
-    }
-  }
-
-  if (cell.cell_type === 'markdown') {
-    const newCell = createMarkdownCell()
-    return {
-      ...newCell,
-      id: cell.id ?? newCell.id,
-      source,
+      metadata,
+      ipynbExtras,
+      executionCount: execution_count,
+      outputs: outputs.map(convertIpynbOutput),
     }
   }
 
   const newCell = createMarkdownCell()
   return {
     ...newCell,
-    id: cell.id ?? newCell.id,
+    id: id ?? newCell.id,
     source,
+    metadata,
+    ipynbExtras: extras,
+    raw: cell_type === 'raw',
   }
 }
 
 function convertToIpynbCell(cell: CellData): IpynbCell {
   if (isCodeCell(cell)) {
     return {
+      ...cell.ipynbExtras,
       cell_type: 'code',
       id: cell.id,
-      metadata: {},
+      metadata: cell.metadata ?? {},
       source: cell.source,
       execution_count: cell.executionCount,
       outputs: cell.outputs.map(convertToIpynbOutput),
@@ -176,24 +172,22 @@ function convertToIpynbCell(cell: CellData): IpynbCell {
   }
 
   return {
-    cell_type: 'markdown',
+    ...cell.ipynbExtras,
+    cell_type: cell.raw ? 'raw' : 'markdown',
     id: cell.id,
-    metadata: {},
+    metadata: cell.metadata ?? {},
     source: cell.source,
-  } as IpynbMarkdownCell
+  }
 }
 
 export function fromIpynb(ipynb: IpynbNotebook): NotebookData {
   const defaultLanguage = detectLanguage(ipynb)
 
+  const { metadata, cells, ...ipynbExtras } = ipynb
   return {
-    metadata: {
-      title: (ipynb.metadata.title as string) ?? 'Untitled',
-      createdAt: (ipynb.metadata.created_at as string) ?? new Date().toISOString(),
-      modifiedAt: new Date().toISOString(),
-      kernelId: ipynb.metadata.kernelspec?.name,
-    },
-    cells: ipynb.cells.map((cell) => convertIpynbCell(cell, defaultLanguage)),
+    ipynbExtras,
+    metadata: { ...metadata },
+    cells: cells.map((cell) => convertIpynbCell(cell, defaultLanguage)),
   }
 }
 
@@ -215,16 +209,16 @@ export function toIpynb(notebook: NotebookData): IpynbNotebook {
   }
 
   return {
-    metadata: {
-      title: notebook.metadata.title,
-      created_at: notebook.metadata.createdAt,
-      kernelspec: kernelspecs[primaryLanguage],
-      language_info: {
-        name: primaryLanguage,
-      },
-    },
     nbformat: 4,
     nbformat_minor: 5,
+    ...notebook.ipynbExtras,
+    metadata: notebook.ipynbExtras
+      ? { ...notebook.metadata }
+      : {
+          kernelspec: kernelspecs[primaryLanguage],
+          language_info: { name: primaryLanguage },
+          ...notebook.metadata,
+        },
     cells: notebook.cells.map(convertToIpynbCell),
   }
 }

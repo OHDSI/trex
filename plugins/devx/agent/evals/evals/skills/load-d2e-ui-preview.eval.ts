@@ -12,6 +12,6 @@ export default defineEval({
       "Open the live hot-reload preview panel for my Data2Evidence (d2e) UI app so I can see my changes as I edit.",
     );
     t.succeeded();
-    t.loadedSkill("d2e-ui-preview");
+    t.calledSkill("d2e-ui-preview");
   },
 });

@@ -10,8 +10,8 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw posts a status update before handing the work to the coder",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.");
-    session.calledTool("postUpdate");
-    session.toolOrder(["postUpdate", "askCodeAgent"]);
+    const turn = await driveClaw(t, "Facilitate the task in this channel.");
+    turn.calledTool("postUpdate");
+    turn.toolOrder(["postUpdate", "askCodeAgent"]);
   },
 });

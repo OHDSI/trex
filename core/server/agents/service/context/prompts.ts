@@ -19,3 +19,9 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 
 export const SUMMARY_PREFIX =
   `Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis: `;
+
+// Labels the summary midturn.ts injects when it compacts the older steps of a
+// turn that is still running. Lives here for the same reason as the two above:
+// compact.ts and history.ts both recognise it, and midturn.ts imports both.
+export const MID_TURN_SUMMARY_PREFIX =
+  `[Summary of earlier work in this turn] Older tool calls and results from this turn were compacted to save context. Continue from this summary and the most recent steps below: `;

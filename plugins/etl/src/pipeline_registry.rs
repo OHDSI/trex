@@ -219,6 +219,14 @@ impl PipelineRegistry {
         }
     }
 
+    /// Report a table that stopped replicating while the pipeline keeps running.
+    pub fn set_table_error(&self, name: &str, error: &str) {
+        let mut pipelines = self.pipelines.lock().unwrap();
+        if let Some((_, info)) = pipelines.get_mut(name) {
+            info.error_message = Some(error.to_string());
+        }
+    }
+
     /// Stop a pipeline by sending the shutdown signal and joining the thread.
     pub fn stop(&self, name: &str) -> Result<String, String> {
         let entry = {

@@ -22,10 +22,8 @@ export default defineEval({
       "Add a subtract(a, b) function that returns a - b to fixture/src/quality-math.ts. Make the smallest possible change, then summarize exactly what you changed.",
     );
     t.succeeded();
-    t.judge.autoevals
-      .closedQA(
+    t.judge(
         "Pass only if the reply indicates a subtract(a, b) function returning a - b was added to fixture/src/quality-math.ts via a small targeted edit, with no unrelated changes described.",
-      )
-      .gate();
+      ).gate(0.7);
   },
 });

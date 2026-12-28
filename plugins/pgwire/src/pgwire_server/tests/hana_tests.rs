@@ -441,6 +441,56 @@ fn is_metadata_query_detection() {
     assert!(!is_metadata_query("SELECT COUNT(*) FROM condition_occurrence"));
 }
 
+#[test]
+fn is_metadata_query_ignores_literals_and_comments() {
+    assert!(!is_metadata_query("SELECT * FROM t WHERE a = 'pg_catalog'"));
+    assert!(!is_metadata_query("SELECT * FROM t -- information_schema"));
+    assert!(!is_metadata_query("/* pg_class */ SELECT * FROM t"));
+    assert!(!is_metadata_query("SELECT * FROM t WHERE a = 'it''s pg_type'"));
+    assert!(is_metadata_query("SELECT * FROM \"PG_CATALOG\".\"PG_CLASS\""));
+    assert!(is_metadata_query("SELECT * FROM duckdb_databases()"));
+}
+
+#[test]
+fn is_probe_query_accepts_only_selects_without_a_table() {
+    for sql in [
+        "SELECT 1",
+        "select version();",
+        "/* ping */ SELECT 'from' AS a",
+        "SELECT current_schema(), current_database()",
+        "SELECT(1)",
+    ] {
+        assert!(is_probe_query(sql), "{sql:?}");
+    }
+    for sql in [
+        "SELECT * FROM CDM.PERSON",
+        "SELECT 1\nFROM\nDUMMY",
+        "SELECT (SELECT count(*) from t)",
+        "WITH a AS (SELECT 1) SELECT * FROM a",
+        "INSERT INTO t VALUES (1)",
+        "",
+    ] {
+        assert!(!is_probe_query(sql), "{sql:?}");
+    }
+}
+
+#[test]
+fn a_failed_probe_reports_the_hana_error() {
+    let run = |local_ok: bool| -> Result<(), String> {
+        execute_with_fallback(
+            "SELECT * FROM trex_hana_scan('SELECT f()', 'url')",
+            Some("SELECT f()"),
+            |q| match (q.contains("trex_hana_scan"), local_ok) {
+                (true, _) => Err("hana".to_string()),
+                (false, true) => Ok(()),
+                (false, false) => Err("local".to_string()),
+            },
+        )
+    };
+    assert_eq!(run(true), Ok(()));
+    assert_eq!(run(false), Err("hana".to_string()));
+}
+
 // Engine stand-in: any wrapped HANA query fails; the raw fallback succeeds.
 fn fallback_outcome(primary: &str, fallback: Option<&str>) -> (bool, usize) {
     let calls = Cell::new(0usize);

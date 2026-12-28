@@ -51,7 +51,18 @@ export interface HookCtx {
 // a per-tenant API key). `apiKey` for the bedrock provider is used as the
 // bearer token (see model.ts's resolveModelSpec).
 export interface ModelSpec {
-  provider: "anthropic" | "openai" | "google" | "bedrock";
+  // Every provider model.ts's buildModel can construct.
+  provider:
+    | "anthropic"
+    | "openai"
+    | "google"
+    | "bedrock"
+    | "bedrock-openai"
+    | "azure"
+    | "azure-anthropic"
+    | "vertex"
+    | "vertex-anthropic"
+    | "vertex-maas";
   modelId: string;
   apiKey?: string;
   baseURL?: string;
@@ -85,6 +96,8 @@ export interface AgentEngine {
 }
 
 export interface AgentConfig {
+  /** Require a trusted user on creation and bind every session route to its owner. */
+  requireSessionOwner?: boolean;
   model?: string; // eve/AI-Gateway format: "provider/model-id"
   maxSteps?: number;
   // Cap on output tokens per model call. A model that degenerates into
@@ -134,6 +147,10 @@ export interface AgentConfig {
   // own credentials.
   resolveEngine?: (ctx: HookCtx) => Promise<AgentEngine | undefined>;
   buildInstructions?: (base: string, ctx: HookCtx) => Promise<string>;
+  // Per-turn step budget. A number replaces `maxSteps` for this turn;
+  // undefined keeps it. Lets one agent serve callers that need different
+  // budgets (e.g. a headless channel caller vs an interactive one).
+  resolveMaxSteps?: (ctx: HookCtx) => Promise<number | undefined> | number | undefined;
   // Applied to the MERGED tool set (authored + dynamic-tools.ts provider
   // output + built-in `skill`/`agent`) by toolset.ts's buildSdkTools —
   // returning false drops the tool. Synchronous by design (a per-tool
@@ -223,6 +240,14 @@ export interface AgentConfig {
     userId?: string;
     metadata?: unknown;
   }) => Promise<string | undefined>;
+  // A scratch directory for the agent's temporary files, logs and virtual
+  // environments, relative to the workspace resolveWorkspace returns (e.g.
+  // ".devx-tmp"). Declares a contract the agent's own shell tool keeps:
+  // TMPDIR, TMP and TEMP point there. The auto-mode reviewer is told the
+  // resolved path, so a write there reads as the project's own rather than
+  // as one to the shared server. Ignored when it is absolute or leaves the
+  // workspace.
+  scratchDir?: string;
 }
 
 // Resolved agent config: guaranteed to have all fields fully populated.
@@ -275,6 +300,11 @@ export interface ToolContext {
   // wired (e.g. /chat's stateless buildSdkTools call, or a test that never
   // sets ToolBuildCtx.store).
   activateTools?: (names: string[]) => Promise<void>;
+  // The turn's abort signal (ai's per-call abortSignal): aborted when the
+  // turn is cancelled (the cancel route) or stopped (agent_stop). A tool that
+  // runs for long can listen to it and stop. Optional, same posture as
+  // emit/sql: absent when the caller wired no signal.
+  signal?: AbortSignal;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -284,7 +314,12 @@ export interface ToolDef {
   description: string;
   inputSchema: unknown; // zod schema or JSON Schema object
   execute?: (input: unknown, ctx?: ToolContext) => Promise<unknown>;
-  needsApproval?: boolean;
+  // true: gated per the approval policy (escalate list, unattended, sticky
+  // consent, auto-mode reviewer). "human": the call IS a question for a person
+  // — e.g. claw's awaitApproval, whose return means "the team approved" — so it
+  // always gates, never takes a sticky grant or the auto-mode reviewer's
+  // answer, and is denied when no human can be asked rather than allowed.
+  needsApproval?: boolean | "human";
   clientOnly?: boolean;
   idempotent?: boolean;
   // This tool speaks to the channel directly (its own REST call, outside the
@@ -295,6 +330,29 @@ export interface ToolDef {
   // "nothing happened" after a turn that already told the channel something,
   // and to avoid claiming "nothing was changed" when it can't know that.
   postsToChannel?: boolean;
+  // This tool changes state (files, the database, ...). toolset.ts runs such
+  // tools one at a time within a turn, and never alongside a read-only tool,
+  // since the AI SDK otherwise runs all of a step's calls at once.
+  modifiesState?: boolean;
+}
+
+// An image a tool hands the model (base64, no data: prefix).
+export interface ToolMediaImage {
+  type: "image";
+  data: string;
+  mediaType: string;
+  // Shown in the text note that replaces the image in stored/replayed results.
+  label?: string;
+}
+
+// What a tool's execute() may return to show the model images alongside its
+// text. Resolved by toolset.ts (service/tool-media.ts): the model gets the
+// images within the turn when it accepts image input; the stored result, the
+// event stream and later turns get `text` plus a short note, never the base64.
+export interface ToolMediaResult {
+  type: "tool-media";
+  text: string;
+  media: ToolMediaImage[];
 }
 
 // zod v3/v4 schemas expose safeParse; JSON Schema objects don't.

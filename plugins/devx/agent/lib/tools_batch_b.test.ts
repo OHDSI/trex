@@ -1,6 +1,6 @@
 // Batch B tests (task-v2-brief.md / task-v2b): imports every batch-B
 // wrapper tools/<Name>.ts (db/web/planning/tasks/app-control/kb/playwright/
-// cron/messaging/tool-search families, 41 registry entries — see
+// cron/tool-search families, 40 registry entries since the SendMessage stub was removed — see
 // task-v2b-report.md for the full list) and verifies, against each
 // wrapper's OWN legacy source-of-truth def (the same functions/tools/*.ts
 // object the wrapper imports and wraps — not a re-typed copy):
@@ -75,7 +75,6 @@ import BrowserEvaluateTool from "../tools/BrowserEvaluate.ts";
 import CronCreateTool from "../tools/CronCreate.ts";
 import CronDeleteTool from "../tools/CronDelete.ts";
 import CronListTool from "../tools/CronList.ts";
-import SendMessageTool from "../tools/SendMessage.ts";
 import ToolSearchTool from "../tools/ToolSearch.ts";
 
 // Legacy defs — the exact same objects each wrapper above imports and wraps.
@@ -120,7 +119,6 @@ import {
   browserScreenshotTool,
 } from "../../functions/tools/playwright.ts";
 import { cronCreateTool, cronDeleteTool, cronListTool } from "../../functions/tools/cron.ts";
-import { sendMessageTool } from "../../functions/tools/send_message.ts";
 
 // Redirect workspace.ts's DEFAULT_WORKSPACE_DIR to a scratch dir, same as
 // lib/context.test.ts and tools_batch_a.test.ts, so this file never touches
@@ -193,12 +191,11 @@ const ENTRIES: Array<{ name: string; wrapped: unknown; legacy: LegacyLike }> = [
   { name: "CronCreate", wrapped: CronCreateTool, legacy: cronCreateTool },
   { name: "CronDelete", wrapped: CronDeleteTool, legacy: cronDeleteTool },
   { name: "CronList", wrapped: CronListTool, legacy: cronListTool },
-  { name: "SendMessage", wrapped: SendMessageTool, legacy: sendMessageTool },
   // ToolSearch deliberately excluded — see this file's header comment.
 ];
 
-Deno.test("batch B: exactly 40 registry entries in generic legacy-parity comparison (41 wrapper files exist; ToolSearch opts out — see header comment)", () => {
-  assertEquals(ENTRIES.length, 40);
+Deno.test("batch B: exactly 39 registry entries in generic legacy-parity comparison (40 wrapper files exist; ToolSearch opts out — see header comment; SendMessage was removed)", () => {
+  assertEquals(ENTRIES.length, 39);
 });
 
 for (const { name, wrapped, legacy } of ENTRIES) {
@@ -233,12 +230,34 @@ for (const { name, wrapped, legacy } of ENTRIES) {
 // without a live Trex worker / real network egress.
 // ---------------------------------------------------------------------------
 
+// A sql fn that verifies chat ownership (the SELECT toDevxCtx issues against
+// devx.chats) and records every other query, so a smoke exercises the tool's
+// own chat-scoped call with a verified chat.
+function ownedChatSql(calls: unknown[]) {
+  return (q: string, params?: unknown[]) => {
+    if (/^SELECT 1 FROM devx\.chats/.test(q)) return Promise.resolve({ rows: [{ ok: true }] });
+    calls.push([q, params]);
+    return Promise.resolve({ rows: [] });
+  };
+}
+
 Deno.test("smoke [chat-meta family]: SetChatSummary.execute reaches ctx.sql and returns the summary", async () => {
   const calls: unknown[] = [];
   const ctx = fakeToolContext({
-    // No chatId: this smoke is about SetChatSummary's own ctx.sql call, not
-    // toDevxCtx's chat-ownership verification (context.test.ts covers that
-    // directly) — a chatId here would add a second, unrelated sql call.
+    userId: "u-summary",
+    metadata: { mode: "build", chatId: "c-summary" },
+    sql: ownedChatSql(calls),
+  });
+  const result = await (SetChatSummaryTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
+    .execute({ summary: "batch b smoke" }, ctx);
+  assertEquals(result, 'Chat summary set to: "batch b smoke"');
+  assertEquals(calls.length, 1);
+  assertEquals((calls[0] as [string, unknown[]])[1], ["batch b smoke", "c-summary", "u-summary"]);
+});
+
+Deno.test("smoke [chat-meta family]: SetChatSummary without a chat stores nothing and does not fail", async () => {
+  const calls: unknown[] = [];
+  const ctx = fakeToolContext({
     metadata: { mode: "build", chatId: "" },
     sql: (q: string, params?: unknown[]) => {
       calls.push([q, params]);
@@ -246,9 +265,9 @@ Deno.test("smoke [chat-meta family]: SetChatSummary.execute reaches ctx.sql and 
     },
   });
   const result = await (SetChatSummaryTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
-    .execute({ summary: "batch b smoke" }, ctx);
-  assertEquals(result, 'Chat summary set to: "batch b smoke"');
-  assertEquals(calls.length, 1);
+    .execute({ summary: "channel run" }, ctx);
+  assertEquals(result, "No devx chat in this session; summary not stored.");
+  assertEquals(calls, []);
 });
 
 Deno.test("smoke [system family]: ReadLogs.execute finds no log file in a fresh real workspace and says so", async () => {
@@ -259,12 +278,29 @@ Deno.test("smoke [system family]: ReadLogs.execute finds no log file in a fresh 
 });
 
 Deno.test("smoke [db family]: ExecuteSQL.execute rejects when no app database is registered (ctx.sql boundary, no duckdb needed)", async () => {
-  const ctx = fakeToolContext();
+  const ctx = fakeToolContext({ userId: "u-sql", metadata: { mode: "build", chatId: "c-sql" }, sql: ownedChatSql([]) });
   await assertRejects(
     () => (ExecuteSQLTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> }).execute({ sql: "select 1" }, ctx),
     Error,
     "No database found for this app",
   );
+});
+
+Deno.test("smoke [db family]: ExecuteSQL without a chat rejects before any query", async () => {
+  const calls: unknown[] = [];
+  const ctx = fakeToolContext({
+    metadata: { mode: "build" },
+    sql: (q: string) => {
+      calls.push(q);
+      return Promise.resolve({ rows: [] });
+    },
+  });
+  await assertRejects(
+    () => (ExecuteSQLTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> }).execute({ sql: "select 1" }, ctx),
+    Error,
+    "not available in channel sessions",
+  );
+  assertEquals(calls, []);
 });
 
 Deno.test("smoke [plan-mode family]: EnterPlanMode.execute sends mode_change and returns the fixed message", async () => {
@@ -330,13 +366,6 @@ Deno.test("smoke [cron family]: CronList.execute reaches ctx.sql and reports no 
   const result = await (CronListTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
     .execute({}, ctx);
   assertEquals(result, "No scheduled tasks found.");
-});
-
-Deno.test("smoke [messaging family]: SendMessage.execute is a deterministic no-op stub", async () => {
-  const ctx = fakeToolContext();
-  const result = await (SendMessageTool as { execute: (i: unknown, c: FakeCtx) => Promise<unknown> })
-    .execute({ to: "teammate", message: "hi" }, ctx);
-  assertEquals(result, "Message sent to teammate: hi");
 });
 
 Deno.test("smoke [tool-search family]: ToolSearch.execute matches only DEFERRED_TOOLS, not the full registry", async () => {

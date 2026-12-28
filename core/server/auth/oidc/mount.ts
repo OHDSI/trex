@@ -30,6 +30,7 @@ import { compactVerify, createLocalJWKSet } from "npm:jose";
 // exactly the address its rate limiter would have keyed on — including the
 // trusted-proxy walk and the single-token rule.
 import { getIP } from "better-auth/api";
+import { isPastIdleTimeout, isPastMaxLifetime } from "../session-timeout.ts";
 
 const MOUNT_PATH = `${BASE_PATH}/oidc`;
 
@@ -427,6 +428,7 @@ export async function installSoftDeleteGuard(): Promise<void> {
   };
   adapter.findSession = async (...args: Parameters<typeof findSession>) => {
     const found = await findSession(...args);
+    if (found && (isPastMaxLifetime(found.session.createdAt) || isPastIdleTimeout(found.session.updatedAt))) return null;
     return found && isRetired(found.user) ? null : found;
   };
   adapter[GUARD_INSTALLED] = true;

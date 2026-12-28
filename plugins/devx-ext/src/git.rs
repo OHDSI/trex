@@ -154,16 +154,43 @@ pub fn git_revert(path: &str, hash: &str) -> Result<String, Box<dyn Error>> {
     Ok(json!({"ok": true, "message": msg}).to_string())
 }
 
+/// Argument list for `git push`. Without a branch, push the current branch
+/// by name (`HEAD` → remote ref of the same name); a bare `git push <url>`
+/// fails with "no upstream branch" because a URL remote can't be an upstream.
+/// With a branch, push that local branch to the same name on the remote —
+/// fully qualified so a same-named tag can't be picked instead.
+fn push_args(remote_url: &str, branch: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
+    let refspec = match branch {
+        None => "HEAD".to_string(),
+        Some(b) => {
+            validate_branch_name(b)?;
+            format!("refs/heads/{b}:refs/heads/{b}")
+        }
+    };
+    Ok(vec!["push".into(), remote_url.into(), refspec])
+}
+
+fn push_to(path: &str, remote_url: &str, branch: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let args = push_args(remote_url, branch)?;
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Propagate errors — do NOT report success on failure, or the UI
+    // silently claims a push that never happened.
+    let out = run_git(&argv, path)?;
+    let msg = if out.is_empty() { "Pushed".to_string() } else { out };
+    Ok(json!({"ok": true, "message": msg}).to_string())
+}
+
 pub fn git_push(path: &str, remote_url: &str) -> Result<String, Box<dyn Error>> {
     validate_workspace_path(path)?;
     validate_remote_url(remote_url)?;
-    // Push the current branch by name (`HEAD` → remote ref of the same name).
-    // A bare `git push <url>` fails with "no upstream branch" because a URL
-    // remote can't be an upstream. Propagate errors — do NOT report success on
-    // failure, or the UI silently claims a push that never happened.
-    let out = run_git(&["push", remote_url, "HEAD"], path)?;
-    let msg = if out.is_empty() { "Pushed".to_string() } else { out };
-    Ok(json!({"ok": true, "message": msg}).to_string())
+    push_to(path, remote_url, None)
+}
+
+/// `git_push` for a named local branch. An empty branch means the current one.
+pub fn git_push_branch(path: &str, remote_url: &str, branch: &str) -> Result<String, Box<dyn Error>> {
+    validate_workspace_path(path)?;
+    validate_remote_url(remote_url)?;
+    push_to(path, remote_url, if branch.is_empty() { None } else { Some(branch) })
 }
 
 pub fn git_pull(path: &str, remote_url: &str) -> Result<String, Box<dyn Error>> {
@@ -231,5 +258,57 @@ mod tests {
         let author = run_git(&["log", "-1", "--format=%an <%ae>"], &path).unwrap();
         assert_eq!(author, "Jane Doe <jane@example.com>");
         let _ = fs::remove_dir_all(&path);
+    }
+
+    fn bare_remote(name: &str) -> String {
+        let dir = temp_repo(name);
+        run_git(&["init", "--bare", "-q"], &dir).unwrap();
+        dir
+    }
+
+    fn remote_has(remote: &str, branch: &str) -> bool {
+        run_git(&["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")], remote).is_ok()
+    }
+
+    #[test]
+    fn push_without_branch_pushes_head() {
+        let path = temp_repo("push-head");
+        let remote = bare_remote("push-head-remote");
+        git_init(&path).unwrap();
+        let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"], &path).unwrap();
+        push_to(&path, &remote, None).expect("push failed");
+        assert!(remote_has(&remote, &head));
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn push_with_branch_pushes_that_branch_not_head() {
+        let path = temp_repo("push-branch");
+        let remote = bare_remote("push-branch-remote");
+        git_init(&path).unwrap();
+        let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"], &path).unwrap();
+        run_git(&["branch", "feature/x"], &path).unwrap();
+        push_to(&path, &remote, Some("feature/x")).expect("push failed");
+        assert!(remote_has(&remote, "feature/x"), "named branch was not pushed");
+        assert!(!remote_has(&remote, &head), "HEAD's branch was pushed instead");
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn push_branch_rejects_bad_names_before_running_git() {
+        for bad in ["-f", "--force", "a..b", "a b", "x:y", "a//b", ".hidden", "a/.b", "a/", "a.", "a@{1}", "@", "x.lock", "HEAD", ""] {
+            assert!(push_args("https://example.com/r.git", Some(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn push_args_shape() {
+        assert_eq!(push_args("https://e/r.git", None).unwrap(), vec!["push", "https://e/r.git", "HEAD"]);
+        assert_eq!(
+            push_args("https://e/r.git", Some("feat/y")).unwrap(),
+            vec!["push", "https://e/r.git", "refs/heads/feat/y:refs/heads/feat/y"],
+        );
     }
 }

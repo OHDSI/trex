@@ -6,9 +6,9 @@ import {
   upsertTransformDeployment,
 } from "../../plugin/transform.ts";
 
-declare const Trex: any;
 
 import { escapeSql } from "../../lib/sql.ts";
+import { withTrexDb } from "../../lib/trex-db.ts";
 
 // Transform plugins are dbt-style ELT projects bundled with a plugin. The
 // engine functions (trex_transform_*) take the on-disk project path plus a
@@ -47,9 +47,8 @@ export function registerTransformTools(server: McpServer) {
     async ({ pluginName }) => {
       try {
         const projectPath = resolveProjectPath(pluginName);
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_compile('${escapeSql(projectPath)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const models = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -77,9 +76,8 @@ export function registerTransformTools(server: McpServer) {
       try {
         const projectPath = resolveProjectPath(pluginName);
         const dest = `${destDb}.${destSchema}`;
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_plan('${escapeSql(projectPath)}', '${escapeSql(dest)}', source_schema := '${escapeSql(sourceSchema)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const plan = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -107,9 +105,8 @@ export function registerTransformTools(server: McpServer) {
       try {
         const projectPath = resolveProjectPath(pluginName);
         const dest = `${destDb}.${destSchema}`;
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_run('${escapeSql(projectPath)}', '${escapeSql(dest)}', source_schema := '${escapeSql(sourceSchema)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const runResults = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -147,9 +144,8 @@ export function registerTransformTools(server: McpServer) {
       try {
         const projectPath = resolveProjectPath(pluginName);
         const dest = `${destDb}.${destSchema}`;
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_seed('${escapeSql(projectPath)}', '${escapeSql(dest)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const seeds = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -177,9 +173,8 @@ export function registerTransformTools(server: McpServer) {
       try {
         const projectPath = resolveProjectPath(pluginName);
         const dest = `${destDb}.${destSchema}`;
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_test('${escapeSql(projectPath)}', '${escapeSql(dest)}', source_schema := '${escapeSql(sourceSchema)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const tests = rows.map((r: any) => ({
           name: r.name || r[0] || "",
@@ -205,9 +200,8 @@ export function registerTransformTools(server: McpServer) {
       try {
         const projectPath = resolveProjectPath(pluginName);
         const dest = `${destDb}.${destSchema}`;
-        const conn = new Trex.TrexDB("memory");
         const sql = `SELECT * FROM trex_transform_freshness('${escapeSql(projectPath)}', '${escapeSql(dest)}')`;
-        const result = await conn.execute(sql, []);
+        const result = await withTrexDb("memory", (conn) => conn.execute(sql, []));
         const rows = result?.rows || result || [];
         const freshness = rows.map((r: any) => ({
           name: r.name || r[0] || "",

@@ -4,9 +4,11 @@ use std::time::SystemTime;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::api_key::{api_key_from_env, API_KEY_ENV};
 use crate::fhir::resource_registry::ResourceRegistry;
 use crate::fhir::search_parameter::SearchParamRegistry;
 use crate::fhir::structure_definition::DefinitionRegistry;
+use crate::handlers::dataset::rebuild_outdated_history;
 use crate::query_executor::RequestConn;
 use crate::router::build_router;
 use crate::server_registry::{ServerHandle, ServerRegistry};
@@ -28,6 +30,11 @@ pub fn load_search_parameters() -> Result<SearchParamRegistry, String> {
 pub fn start_fhir_server(host: String, port: u16, db_name: String, _db_path: String) -> Result<String, String> {
     if ServerRegistry::instance().is_server_running(&host, port) {
         return Err(format!("FHIR server already running on {}:{}", host, port));
+    }
+
+    let api_key = api_key_from_env()?;
+    if api_key.is_none() {
+        eprintln!("[fhir] WARNING: {API_KEY_ENV} is not set; the server accepts requests without a key");
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -76,6 +83,7 @@ pub fn start_fhir_server(host: String, port: u16, db_name: String, _db_path: Str
                         std::io::Error::new(std::io::ErrorKind::Other, e)
                     })?;
                     init_fhir_meta(&init_conn, &db_name).await;
+                    rebuild_outdated_history(&init_conn, &db_name).await;
                 }
 
                 eprintln!("[fhir] Loading FHIR R4 StructureDefinitions...");
@@ -106,7 +114,7 @@ pub fn start_fhir_server(host: String, port: u16, db_name: String, _db_path: Str
                 let search_params = Arc::new(search_params);
                 eprintln!("[fhir] Search parameters loaded");
 
-                let state = Arc::new(AppState::new(registry, search_params, db_name));
+                let state = Arc::new(AppState::new(registry, search_params, db_name).with_api_key(api_key));
                 let app = build_router(state);
 
                 let addr = format!("{}:{}", server_host, server_port);

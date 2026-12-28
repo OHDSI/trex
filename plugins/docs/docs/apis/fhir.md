@@ -22,19 +22,28 @@ Aithon UI talks to.
 ## Endpoint
 
 ```
-${BASE_PATH}/fhir/*
+${PLUGINS_BASE_PATH}/trex/fhir/*
 ```
 
-With the default configuration that resolves to `/trex/fhir/*` (and
-`/plugins/trex/fhir/*`, which the Aithon UI uses by default). FHIR
+The plugin declares the function source `/fhir`; as a `@trex/*` plugin it is
+mounted under `PLUGINS_BASE_PATH` plus its scope, so with the default
+configuration (`PLUGINS_BASE_PATH=/plugins`) it resolves to
+`/plugins/trex/fhir/*`, which is also what the Aithon UI uses. FHIR
 responses carry `application/fhir+json`, and relative `Location` headers and
 Bundle `fullUrl`s are rewritten to absolute URLs.
 
 ## Authentication
 
-The gateway does **not** enforce authentication itself. Put it behind the
-platform auth layer or a private network if you expose it. `$export` status
+Requests go through the core server's plugin auth (the same session/API-key
+check as other `@trex/*` function plugins). Send a session token or an API key
+in the `apikey` header; unauthenticated requests get `401`. The FHIR handlers
+themselves do no further per-resource authorization, and `$export` status
 responses report `requiresAccessToken: false`.
+
+```bash
+curl -H "apikey: $SERVICE_ROLE_KEY" \
+  http://localhost:8001/plugins/trex/fhir/datasets
+```
 
 ## Endpoints
 
@@ -92,6 +101,39 @@ implemented`. For CQL and measure evaluation, use the
 [`fhir` SQL extension](../sql-reference/fhir), which implements them.
 :::
 
+## Search
+
+Both FHIR servers handle search parameters the same way:
+
+- Different parameters, and repeats of the same one, are combined with AND:
+  `?birthdate=ge1980-01-01&birthdate=lt1990-01-01`.
+- Besides the parameters listed in the CapabilityStatement, every type supports
+  `_id` (a comma-separated list matches any of the ids), `_lastUpdated` (with
+  the date prefixes), `_tag`, `_security`, `_profile` and `_source`.
+- Supported modifiers are `:exact` and `:contains` on string parameters, `:not`
+  on token parameters and `_id`, and a resource type on reference parameters
+  (`subject:Patient=p1`).
+- `_count` and `_offset` page through the results. `_sort`, `_summary`,
+  `_elements`, `_format`, `_pretty`, `_total`, `_include`, `_revinclude`,
+  `_contained` and `_containedType` are accepted but have no effect.
+- Any other parameter or modifier, including composite and special parameters,
+  returns `400`.
+
+## Datasets and schemas
+
+A dataset is stored in the schema named after its id with `-` replaced by `_`,
+and DuckDB compares schema names without case. An id that equals a
+registered one apart from case or `-`/`_` is therefore refused with `400`, and
+an id whose schema exists without a registered dataset is refused with `409`. If
+a dataset cannot be created, only the schema made for it is removed. If the
+server stops during a create, drop the leftover schema before reusing the id.
+
+## Resource metadata
+
+The server sets `meta.versionId` and `meta.lastUpdated`; other submitted `meta`
+elements are stored. An update that omits `meta.security`, `meta.tag` or
+`meta.profile` keeps the stored value; send an empty array to clear it.
+
 ## Permanent deletion (`$expunge`)
 
 `DELETE` is a soft delete: the row is flagged `_is_deleted` and every earlier
@@ -118,15 +160,17 @@ The gateway leases an in-process DuckDB connection per request (no proxying to
 an upstream FHIR server). Each dataset is a DuckDB schema with one lowercase
 table per resource type plus `_history` and `_valueset_expansion` tables; rows
 carry `_id`, `_resource_type`, `_version_id`, `_last_updated`, `_raw`, and
-`_is_deleted`. Updates push the prior version into `_history`. The database
-name comes from `FHIR_DB_NAME` (default `memory`).
+`_is_deleted`. Updates push the prior version into `_history`, which is keyed by
+resource type, id and version. A `_history` table created by an earlier version
+without the type in its key is rebuilt, with all its rows, before the first
+write to the dataset. The database name comes from `FHIR_DB_NAME` (default `memory`).
 
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FHIR_DB_NAME` | `memory` | DuckDB catalog the FHIR schemas live in. |
-| `FHIR_BASE_PATH` | `/trex/fhir` | External mount prefix. |
+| `FHIR_BASE_PATH` | `/trex/fhir` | Mount prefix to strip from incoming paths. If the request path does not start with it, the prefix is derived from the path (everything up to the first `/fhir` segment). |
 | `FHIR__ALLOW_EXPUNGE` | `false` | Enables `$expunge` (mapped to the worker's `FHIR_ALLOW_EXPUNGE`). |
 
 ## Next steps

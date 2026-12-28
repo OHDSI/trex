@@ -33,6 +33,13 @@ export const LABELS = {
   // for the wrong purpose. Sessions this engine signs are new sessions — there
   // is nothing signed under the old label for anything to verify.
   betterAuthEngine: "trex.better-auth.engine.v1",
+  // Password for the pgwire (Postgres wire protocol) server. pgwire refuses to
+  // start without one, and SWARM_CONFIG is no place for a secret, so trex-init
+  // derives it into derived.env as TREX_PGWIRE_PASSWORD (scripts/derive-secrets.ts).
+  pgwirePassword: "trex.pgwire.password.v1",
+  // Password for the Postgres role GraphQL and REST connect as. trex-init derives
+  // it into derived.env as TREX_AUTHENTICATOR_PASSWORD when asked to.
+  authenticatorPassword: "trex.postgres.authenticator.password.v1",
 } as const;
 
 export type SubkeyLabel = typeof LABELS[keyof typeof LABELS];

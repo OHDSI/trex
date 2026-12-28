@@ -11,7 +11,7 @@
 // publications — exactly what d2e relied on.
 
 import { pool } from "../db.ts";
-import { decryptSecret } from "../auth/crypto.ts";
+import { recoverPassword } from "../lib/database-credential.ts";
 import {
   bigqueryCredentialsFromRow,
   bigquerySecretSql,
@@ -40,26 +40,6 @@ function getTrexDbm(): any {
   } catch {
     return null;
   }
-}
-
-/**
- * Recover a plaintext credential password using trex's native secret scheme —
- * the same path boot.ts uses for source attach: `decryptSecret(password_encrypted)`.
- * Falls back to the plaintext `password` column when there's no encrypted value
- * (scripts/tests may store plaintext), so registration works either way.
- */
-async function recoverPassword(
-  password: string | null | undefined,
-  passwordEncrypted: string | null | undefined,
-): Promise<string> {
-  if (passwordEncrypted) {
-    try {
-      return await decryptSecret(passwordEncrypted);
-    } catch {
-      /* fall through to plaintext column */
-    }
-  }
-  return password ?? "";
 }
 
 /** Map a trexdb dialect token to what the native engine's #updatePublications expects. */
@@ -230,18 +210,18 @@ export async function applyBigQueryPlan(
 /** Push the trexdb registry into the trex-native DatabaseManager so source DBs
  *  get attached/published. No-op (with a warning) if the native manager is absent
  *  — e.g. a trex build without the ambient global — so the API still functions. */
-export async function syncTrexDatabaseManager(): Promise<void> {
+export async function syncTrexDatabaseManager(): Promise<"written" | "failed" | "skipped"> {
   const dbm = getTrexDbm();
   if (!dbm) {
     console.warn("[d2e-compat] Trex.DatabaseManager unavailable — skipping native db sync");
-    return;
+    return "skipped";
   }
   let creds: any[] = [];
   try {
     creds = await readRegistryDecrypted();
-  } catch (e) {
-    console.error(`[d2e-compat] dbm sync: failed to read trexdb registry: ${e}`);
-    return;
+  } catch {
+    console.error(`[d2e-compat] dbm sync: failed to read trexdb registry`);
+    return "failed";
   }
   // A BigQuery key problem must not keep the other sources from syncing.
   const plan = planBigQueryCredentials(creds);
@@ -258,8 +238,10 @@ export async function syncTrexDatabaseManager(): Promise<void> {
     dbm.setCredentials(creds);
     // Signal function workers that the registry changed so they refresh on next call.
     _registrationEpoch++;
-  } catch (e) {
-    console.error(`[d2e-compat] dbm sync: setCredentials failed: ${e}`);
+    return "written";
+  } catch {
+    console.error("[d2e-compat] dbm sync: setCredentials failed");
+    return "failed";
   }
 }
 

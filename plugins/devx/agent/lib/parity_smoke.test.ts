@@ -304,22 +304,24 @@ Deno.test("parity smoke (c): userId comes ONLY from ToolContext.userId, never fr
 // its [[AI_RULES]] slot — which happens to ALSO be the last section) is
 // documented here and NOT re-asserted as an error.
 
-// The 10 static <tag> blocks instructions.md was extracted from
-// (prompts.ts's LOCAL_AGENT_SYSTEM_PROMPT minus its trailing [[AI_RULES]]
-// placeholder — see instructions.md's block tags vs. prompts.ts:470-573,
-// 605 for the *_BLOCK constants each corresponds to), in the order both
-// files declare them.
+// The static <tag> blocks instructions.md mirrors (prompts.ts's
+// LOCAL_AGENT_SYSTEM_PROMPT minus its trailing [[AI_RULES]] placeholder), in
+// the order both files declare them.
 const BLOCK_TAGS = [
   "role",
   "app_commands",
   "general_guidelines",
+  "autonomy",
   "tool_calling",
-  "tool_calling_best_practices",
   "file_editing_tool_selection",
   "development_workflow",
+  "asking_the_user",
+  "approval_review",
   "image_generation_guidelines",
   "web_research",
   "knowledge_base",
+  "d2e_testing",
+  "final_answer",
 ];
 
 function blockOrder(text: string): string[] {
@@ -388,18 +390,22 @@ Deno.test("parity smoke (d): rules winner matches legacy — user ai_rules win w
   assertEquals(extractRulesMarker(legacy), expected);
 });
 
-Deno.test("parity smoke (d): rules winner matches legacy — project rules override user ai_rules when appId is set and TREX.md exists", async () => {
+// Deliberate divergence: legacy picks ONE winner (the project file replaces
+// the user's rules); this loop keeps the user's rules and appends the layered
+// project files after them, still inside one wrapped section.
+Deno.test("parity smoke (d): with a TREX.md, legacy replaces user ai_rules while this loop layers the project file after them", async () => {
   const userId = "u-parity-instr-project";
   const appId = "app-parity-instr-1";
   const wsPath = await ensureAppWorkspace(userId, appId);
   await Deno.writeTextFile(`${wsPath}/TREX.md`, "Use 2-space indentation.");
 
   const ctx = fakeInstructionsCtx({ userId, metadata: { chatId: "c-1", appId }, aiRules: "Always use TypeScript." });
-  const ported = await buildInstructions(agent.instructions, ctx);
+  const ported = extractRulesMarker(await buildInstructions(agent.instructions, ctx));
   const legacy = await legacyResolvedPrompt({ userAiRules: "Always use TypeScript.", appId, workspacePath: wsPath });
-  const expected: RulesMarker = { kind: "wrapped", text: "Use 2-space indentation." };
-  assertEquals(extractRulesMarker(ported), expected);
-  assertEquals(extractRulesMarker(legacy), expected);
+  assertEquals(extractRulesMarker(legacy), { kind: "wrapped", text: "Use 2-space indentation." });
+  assert(ported.kind === "wrapped");
+  assert(ported.text.startsWith("Always use TypeScript.\n\n"), ported.text);
+  assert(ported.text.endsWith("## TREX.md\nUse 2-space indentation."), ported.text);
 });
 
 Deno.test("parity smoke (d): rules winner matches legacy — user ai_rules win when appId is set but no project rules file exists", async () => {

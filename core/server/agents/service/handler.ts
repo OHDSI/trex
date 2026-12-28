@@ -2,7 +2,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { convertToModelMessages, generateText, streamText, stepCountIs, createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import type { LoadedAgent } from "../loader.ts";
-import { packOfSkillName } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
 import { runTurn } from "./runner.ts";
 import { resolveEngineForTurn, runDelegatedTurn } from "./engine/delegate.ts";
@@ -15,17 +14,20 @@ import {
   withModelRetry,
 } from "./retry.ts";
 import { publish, subscribe, ndjsonEncode } from "./stream.ts";
+import { streamV27, toolResultData, wantsV26 } from "./stream-v27.ts";
+import { agentInfo } from "./agent-info.ts";
 
 // One newline, sent as a stream's first chunk so the response headers reach
 // the consumer immediately (see the stream route for why that matters).
 const PRIMING_CHUNK = new TextEncoder().encode("\n");
-import { buildSdkTools, buildSystemPrompt, resolveInstructions, restrictChildSkills, restrictChildTools } from "./toolset.ts";
+import { buildSdkTools, buildSystemPrompt, inheritChildModel, resolveInstructions, restrictChildSkills, restrictChildTools } from "./toolset.ts";
 import { cacheProviderOptions, mergeProviderOptions, parseModelString, reasoningEffortProviderOptions, resolveModelForTurn, withSystemCachePoint } from "./model.ts";
 import type { AgentEvent } from "./events.ts";
 import type { HookCtx, QueryFn } from "../eve-shim/types.ts";
 import { createChannelHandler, type ChannelSessionStarted } from "../channels/layer.ts";
 import type { ChannelStore } from "../channels/store.ts";
 import { resolveApprovalDecision } from "./approvals.ts";
+import { stampTurnOrigin } from "./auto-review.ts";
 import { parseEscalateList, resolveEscalateFor, type EscalateList } from "./approval-policy.ts";
 import { handleOAuthCallback, handleOAuthStart } from "../connections/oauth/routes.ts";
 import type { OAuthProviderDeps } from "../connections/provider.ts";
@@ -35,7 +37,7 @@ import { estimatePrefixTokens, estimateTokens, type ContextConfig } from "./cont
 import { maybeCompact } from "./context/compact.ts";
 import { partitionTools } from "./context/toolsplit.ts";
 import { SUMMARY_PREFIX } from "./context/prompts.ts";
-import { createSpawnCapabilities, type SpawnCapabilities } from "./spawn.ts";
+import { createSpawnCapabilities, type SpawnCapabilities, stopChildSession } from "./spawn.ts";
 import { MAX_CONSECUTIVE_WAKES } from "./orchestration.ts";
 // Shared with service/sweep.ts's periodic reap path so a parent sees ONE
 // consistent message for "your child's worker stopped responding" whichever
@@ -291,11 +293,17 @@ export function stepToEvent(row: { turn_id: string; kind: string; name: string |
     case "client-tool-call":
       return { type: "actions.requested", data: { turnId, actions: [{ kind: "tool-call", callId: p.toolCallId, toolName: row.name, input: p.input, clientOnly: true }] } };
     case "tool-result":
-      return { type: "action.result", data: { turnId, result: { kind: "tool-result", callId: p.toolCallId, toolName: row.name, output: p.output }, status: "completed" } };
+      return { type: "action.result", data: { turnId, ...toolResultData(row.name, p) } };
     case "finish":
       return { type: "turn.completed", data: { turnId, finishReason: p.finishReason, usage: row.usage ?? {} } };
     case "error":
-      return { type: "turn.failed", data: { turnId, message: p.message } };
+      // `cancelled` (runner.ts's errorPayload) replays a user cancel the way
+      // it was published live — see startTurn's catch.
+      return { type: "turn.failed", data: { turnId, message: p.message, ...(p.cancelled === true ? { cancelled: true } : {}) } };
+    case "user-message":
+      // A message steered into the running turn (steer.ts) — same shape as
+      // the live event it was published as.
+      return { type: "message.steered", data: { turnId, text: p.text } };
     case "text":
       return { type: "message.completed", data: { turnId, message: p.text, finishReason: p.finishReason ?? "stop" } };
     case "custom":
@@ -330,20 +338,32 @@ export const CROSS_WORKER_GRACE_MS = 30_000;
 // waits forever. Until a live event shows this worker runs the turn, poll the
 // DB and send the awaited turn's persisted events plus the boundary that live
 // delivery would have sent.
+//
+// `turnId` (the stream route's ?turnId=, the id a session route returned for
+// the message just sent) names the awaited turn outright. Without it the
+// awaited turn is whichever is latest at attach time — and a client that
+// attaches before its own turn's row exists would be handed the PREVIOUS
+// turn's boundary. With it, the poll waits for that turn's row to appear. The
+// boundary events carry the awaited turn's id so a client can check they are
+// about its turn (live session.waiting/session.failed carry none — see
+// channels/delivery.ts for why).
 async function startCrossWorkerFallback(opts: {
   store: Pick<AgentStore, "listEvents" | "getLatestTurn">;
   sessionId: string;
   startIndex: number;
   allRows: PersistedStep[];
   controller: ReadableStreamDefaultController<Uint8Array>;
+  turnId?: string;
 }): Promise<(() => void) | undefined> {
   const { store, sessionId, startIndex, allRows, controller } = opts;
   const latest = await store.getLatestTurn(sessionId).catch(() => null);
-  if (!latest) return undefined;
-  const recent = latest.finishedAt !== null && Date.now() - latest.finishedAt.getTime() < CROSS_WORKER_GRACE_MS;
-  if (latest.status !== "running" && !recent) return undefined;
+  if (!opts.turnId || latest?.id === opts.turnId) {
+    if (!latest) return undefined;
+    const recent = latest.finishedAt !== null && Date.now() - latest.finishedAt.getTime() < CROSS_WORKER_GRACE_MS;
+    if (latest.status !== "running" && !recent) return undefined;
+  }
 
-  const awaited = latest.id;
+  const awaited = opts.turnId ?? latest!.id;
   const sent = new Set<number>();
   allRows.forEach((_, i) => { if (i >= startIndex) sent.add(i); });
   let stopped = false;
@@ -365,10 +385,15 @@ async function startCrossWorkerFallback(opts: {
           sent.add(i);
         }
       });
-      const failure = rows.find((r) => r.turn_id === awaited && r.kind === "error");
+      // A cancelled turn leaves the session waiting, not failed (startTurn's
+      // catch publishes the same live).
+      const failure = rows.find((r) =>
+        r.turn_id === awaited && r.kind === "error" &&
+        (r.payload as { cancelled?: unknown } | null)?.cancelled !== true
+      );
       controller.enqueue(ndjsonEncode(failure
-        ? { type: "session.failed", data: { sessionId, message: String((failure.payload as { message?: unknown } | null)?.message ?? "turn failed") } }
-        : { type: "session.waiting", data: { wait: "next-user-message" } }));
+        ? { type: "session.failed", data: { sessionId, turnId: awaited, message: String((failure.payload as { message?: unknown } | null)?.message ?? "turn failed") } }
+        : { type: "session.waiting", data: { wait: "next-user-message", turnId: awaited } }));
       stop();
     } catch {
       // A closed stream or a transient DB error; the next tick retries.
@@ -418,7 +443,7 @@ function connectionOptsFor(deps: Deps) {
 export { HEARTBEAT_STALE_MS, STALE_TURN_MS } from "./turn-lifetime.ts";
 import { HEARTBEAT_STALE_MS, STALE_TURN_MS } from "./turn-lifetime.ts";
 import { startTurnHeartbeat } from "./heartbeat.ts";
-import { clearChildTurnAbort, registerChildTurnAbort } from "./aborts.ts";
+import { abortTurn, clearTurnAbort, isUserCancel, registerTurnAbort, TURN_CANCEL_REASON, TURN_CANCELLED_ERROR } from "./aborts.ts";
 import { notifyReaped } from "./reap-notify.ts";
 
 // A turn's `message` column (and the follow-up queue) both want a plain
@@ -465,15 +490,43 @@ export interface StartTurnOpts {
   // every current AND future ingress point to remember to do it; this
   // doesn't.
   wokenByChildId?: string;
+  // The id the turn row gets if this message starts one — reserved by the
+  // session routes so they can hand it back before the row exists (see
+  // TurnStart). Unset, the database picks the id.
+  turnId?: string;
 }
+
+// What happened to the message startTurn was given, as soon as that is
+// decided — which is long before the turn ends, and before the turn row even
+// exists (a pre-turn compaction can take a whole model call). The session
+// routes return it so a client can tell ITS turn's events from an earlier
+// turn's: a stream attached from a cursor that lags the server's event index
+// replays the previous turn's message.completed/turn.completed, and a client
+// that takes the first terminal event it sees returns the previous turn's
+// reply while the new turn is still running.
+//
+//   started     — the message drives a new turn whose id is `turnId` (the id
+//                 reserved via StartTurnOpts.turnId when one was given).
+//   queued      — a turn was already running; the message waits in the
+//                 follow-up queue, which that turn's next step may steer in
+//                 or a turn chained after it will run.
+//   not-started — neither: the queue write failed or the turn was refused.
+export type TurnStart =
+  | { status: "started"; turnId?: string }
+  | { status: "queued"; runningTurnId: string }
+  | { status: "not-started" };
 
 function startTurn(
   deps: Deps,
   sessionId: string,
   message: unknown,
   opts: StartTurnOpts = {},
-) {
-  const { metadata, bearerToken, userId, onTurnCreated, seedHistory, wokenByChildId } = opts;
+): Promise<TurnStart> {
+  const { metadata, bearerToken, userId, onTurnCreated, seedHistory, wokenByChildId, turnId: reservedTurnId } = opts;
+  // First call wins; every exit of the IIFE below settles it at the latest
+  // when the IIFE ends (the .finally), so the promise never hangs.
+  let settle!: (start: TurnStart) => void;
+  const decided = new Promise<TurnStart>((resolve) => { settle = resolve; });
   // Fire and forget: the turn streams via publish(); errors land as error
   // events + failed turn status, never as unhandled rejections.
   (async () => {
@@ -567,11 +620,15 @@ function startTurn(
       // neither side able to move — the human is waiting on the queued reply to
       // be seen, and the running turn is waiting on a click that will never
       // come because the human already replied in words. Deny the pending gate
-      // so the parked awaitApproval returns immediately and the coder revises;
-      // the reply queued just below rides the very next turn as that revision's
-      // driving instruction, matching the skill's existing "Deny -> relay the
-      // team's changes, have the coder revise, gate again" semantics
-      // (facilitate-coding-task.md).
+      // so the parked awaitApproval returns immediately and the coder revises.
+      // The reply is queued FIRST, before the denial: the denied gate lets the
+      // running turn go on to its next step at once, and that step's steering
+      // drain (steer.ts) takes the reply straight into the same turn — the
+      // reply reaches the coder's revision at its next step rather than
+      // waiting for the turn to end. Denying first would race that drain and
+      // could let the step run without it. This matches the skill's existing
+      // "Deny -> relay the team's changes, have the coder revise, gate again"
+      // semantics (facilitate-coding-task.md).
       //
       // Deliberately narrow: only a gate the incoming text does NOT already
       // match is denied here. A caller that never pre-checks the gate (only
@@ -592,6 +649,24 @@ function startTurn(
       // they're answering the gate at all? Only deny when BOTH hold: the
       // composed text isn't a clean resolution (matchGateText -> null) AND
       // the underlying words plausibly are about the gate.
+      try {
+        // A wake that lost to a running turn puts its text back WITH its
+        // origin, so the turn that eventually drains it knows this particular
+        // row is a child's result and not somebody asking for something. The
+        // origin travels on the row itself (V10), so "if you can see the
+        // result, you can see why it is here" is true by construction rather
+        // than by getting two writes in the right order.
+        await deps.store.queueFollowUp(sessionId, asText(message), wokenByChildId);
+      } catch (e) {
+        // Distinct from the "turn crashed" catch below: no turn was ever
+        // created on this path, so that wording would misdescribe a queue
+        // write failure as a turn failure. The gate is left pending: denying
+        // it for a reply that was lost would leave the turn revising with no
+        // instruction, where a pending gate can still be answered.
+        console.error(`agents: follow-up queue write failed for session ${sessionId} (message dropped):`, e);
+        settle({ status: "not-started" });
+        return;
+      }
       let deniedPendingGate = false;
       try {
         const pending = await deps.store.getSinglePendingApproval(sessionId);
@@ -609,39 +684,28 @@ function startTurn(
         }
       } catch (e) {
         // Never let a pending-gate check failure escape to the outer "turn
-        // crashed" catch (no turn was created/touched on this path) or block
-        // the queue write below — degrade to "queue without resolving",
-        // same posture as the reap-failure branch above.
-        console.error(`agents: pending-gate check failed for session ${sessionId} (queueing without resolving):`, e);
+        // crashed" catch (no turn was created/touched on this path) — degrade
+        // to "queued without resolving", same posture as the reap-failure
+        // branch above.
+        console.error(`agents: pending-gate check failed for session ${sessionId} (queued without resolving):`, e);
       }
-      try {
-        // A wake that lost to a running turn puts its text back WITH its
-        // origin, so the turn that eventually drains it knows this particular
-        // row is a child's result and not somebody asking for something. The
-        // origin travels on the row itself (V10), so "if you can see the
-        // result, you can see why it is here" is true by construction rather
-        // than by getting two writes in the right order.
-        await deps.store.queueFollowUp(sessionId, asText(message), wokenByChildId);
-        // Queued messages previously vanished with no acknowledgement until
-        // the next turn happened to fold them in. message.queued is a
-        // turn-agnostic trex extension to the event
-        // vocabulary (same pattern as session.waiting/session.failed in
-        // events.ts — live-only, not persisted/replayed) so it reaches
-        // whichever channel delivery subscription is already live for this
-        // session's running turn (delivery.ts passes through any event with
-        // no turnId to every active subscriber). The Discord adapter turns
-        // it into a one-line reply (see discord.ts's builtinEvents) rather
-        // than a message reaction, since the original Discord message id
-        // isn't threaded through session state to react to. `deniedPendingGate`
-        // lets that ack say what actually happened instead of always
-        // implying the ball is still in the running turn's court.
-        publish(sessionId, { type: "message.queued", data: { text: asText(message), deniedPendingGate } });
-      } catch (e) {
-        // Distinct from the "turn crashed" catch below: no turn was ever
-        // created on this path, so that wording would misdescribe a queue
-        // write failure as a turn failure.
-        console.error(`agents: follow-up queue write failed for session ${sessionId} (message dropped):`, e);
-      }
+      // Queued messages previously vanished with no acknowledgement until
+      // the next turn happened to fold them in. message.queued is a
+      // turn-agnostic trex extension to the event
+      // vocabulary (same pattern as session.waiting/session.failed in
+      // events.ts — live-only, not persisted/replayed) so it reaches
+      // whichever channel delivery subscription is already live for this
+      // session's running turn (delivery.ts passes through any event with
+      // no turnId to every active subscriber). The Discord adapter turns
+      // it into a one-line reply (see discord.ts's builtinEvents) rather
+      // than a message reaction, since the original Discord message id
+      // isn't threaded through session state to react to. `deniedPendingGate`
+      // lets that ack say what actually happened instead of always
+      // implying the ball is still in the running turn's court.
+      publish(sessionId, { type: "message.queued", data: { text: asText(message), deniedPendingGate } });
+      // Settled last, so a caller that gets the answer sees the gate already
+      // decided as well.
+      settle({ status: "queued", runningTurnId: running.id });
       return;
     }
 
@@ -712,6 +776,12 @@ function startTurn(
     // fresh per REQUEST, not per model resolution within it. Synchronous, and
     // deliberately OUTSIDE the requeue guard below: it touches no queue.
     const hookCtx = buildHookCtx(deps, sessionId, metadata, bearerToken, userId);
+    // Decided: this message starts a turn. Settled here rather than at addTurn
+    // so a caller is not held up by the pre-turn work below (a compaction is a
+    // whole model call). If that work fails, the message is requeued and no
+    // row with this id is ever written — the turn a later message chains runs
+    // it instead, under its own id.
+    settle({ status: "started", ...(reservedTurnId ? { turnId: reservedTurnId } : {}) });
 
     // THE REQUEUE GUARD, and everything it has to cover.
     //
@@ -775,9 +845,9 @@ function startTurn(
       requeueOrigin = wokenByChildId ?? queued.find((q) => q.originChildSessionId)?.originChildSessionId ?? undefined;
 
       // Pre-turn compaction (task 12; see compact.ts's maybeCompact for the
-      // full rationale). Deliberately PRE-turn only — never mid-stream, since a
-      // mid-turn summary would have to be injected above the last user message
-      // or the model misreads it. Cheap no-op on the common case: an empty or
+      // full rationale). Compaction inside a running turn is separate — see
+      // context/midturn.ts, wired into runner.ts's prepareStep — and leaves a
+      // mid-turn checkpoint that history.ts replays from. Cheap no-op on the common case: an empty or
       // comfortably-under-budget session short-circuits inside maybeCompact
       // without ever calling a model.
       // Resolved BEFORE the compaction block, not at the run call below,
@@ -977,7 +1047,22 @@ function startTurn(
       // for exactly that case is "the unique index serializes; the loser
       // queues its followup" — which the catch below delivers, along with
       // every other way this block can fail.
-      turn = await deps.store.addTurn(sessionId, turnMessage, metadata);
+      // A turn carrying a child's result is marked so (auto-review.ts): auto
+      // mode's reviewer must never read a child's output as the user's words.
+      // The human messages folded into it are kept apart so they still count;
+      // a wake's own `message` is the child's result.
+      turn = await deps.store.addTurn(
+        sessionId,
+        turnMessage,
+        stampTurnOrigin(metadata, {
+          childAgentId: requeueOrigin,
+          userParts: [
+            ...queued.filter((q) => !q.originChildSessionId).map((q) => q.message),
+            ...(wokenByChildId ? [] : [asText(message)]),
+          ],
+        }),
+        reservedTurnId,
+      );
     } catch (e) {
       console.error(
         `agents: could not create a turn for session ${sessionId} (requeueing the message rather than dropping it):`,
@@ -1005,6 +1090,19 @@ function startTurn(
       }
       return;
     }
+    // What makes agent_stop (a child) and POST .../cancel (any session) an
+    // interrupt rather than only an abandonment, for a turn running on THIS
+    // worker: the controller is registered under the session id and its
+    // signal goes to streamText. Cleared in the `finally` below, which is
+    // also what keeps the registry from leaking. See aborts.ts for the
+    // per-worker limitation this deliberately does not paper over.
+    //
+    // Registered the moment the turn row exists — before turn.started and the
+    // several reads below. A cancel in that window used to find no controller,
+    // mark the row failed in the database and leave the turn running here
+    // anyway. Now it aborts this signal, and the turn ends as cancelled as
+    // soon as it reaches the model call.
+    const abort = registerTurnAbort(sessionId);
     // Surface the freshly-created turn id to the caller (the channel layer uses
     // it to scope its background delivery to THIS turn) BEFORE publishing any
     // event, so a subscriber registered here can't miss the turn's events.
@@ -1031,50 +1129,81 @@ function startTurn(
     // can be woken later — see buildSpawnCapabilities' own comment for why
     // /chat passes false here instead.
     const spawn = buildSpawnCapabilities(deps, sessionId, turn.id, true, { metadata, bearerToken, userId });
-    // Depth, from DURABLE STATE (store.isChildSession), not a value threaded
-    // down from spawn time — see toolset.ts's ToolBuildCtx.depth and
-    // store.ts's isChildSession for why: a passed parameter would be
-    // forgotten by a future spawn call site and lost entirely once a reaped
-    // child turn is restarted by a different worker, while parent_session_id
-    // cannot drift from the truth. This is what keeps a child structurally
-    // unable to spawn its own children (the spec's wake-loop safety
-    // argument depends on exactly this). Checked fresh on EVERY turn, not
-    // cached: nothing here distinguishes a session's first turn from any
-    // later one. A read failure is left to fail the turn (the catch below)
-    // rather than guessed in either direction — this table was just written
-    // to (addTurn, above) moments ago, and guessing 0 on a blip could let a
-    // child spawn a grandchild for the one turn it guessed wrong.
-    const depth = (await deps.store.isChildSession(sessionId)) ? 1 : 0;
-    // Once per turn, not per tool call: buildSdkTools spreads this ctx into
-    // every authored tool, and a per-call query would issue one round trip per
-    // gated call. Channel binding forces unattended — a channel session has no
-    // browser consent UI to answer a gate.
-    const channelBound = await deps.store.isChannelBound(sessionId);
-    const unattended = channelBound || await deps.store.isUnattended(sessionId);
-    // Separate from both: whether anyone can be shown a gate and click it.
-    // A relayed session (claw's coder) is neither channel-bound nor
-    // unattended, yet has an approver — see approval-policy.ts.
-    const approverReachable = await deps.store.isApproverReachable(sessionId);
     // Built once, reused by both the success and failure delivery calls
     // below — see buildDeliverDeps' own comment.
     const deliverDeps = buildDeliverDeps(deps);
-    // What makes agent_stop an interrupt rather than only an abandonment, for
-    // a child running on THIS worker: the controller is registered under the
-    // child's session id (the id agent_stop is handed) and its signal goes to
-    // streamText. Children only — nothing else is stoppable from outside
-    // today, and registering every turn would grow the map by one entry per
-    // turn for a capability no caller has. Cleared in the `finally` below,
-    // which is also what keeps the registry from leaking. See aborts.ts for
-    // the per-worker limitation this deliberately does not paper over.
-    const abort = depth === 1 ? registerChildTurnAbort(sessionId) : undefined;
+    // Runs whatever was queued while this turn ran as the next turn. True when
+    // there was something.
+    const chainFollowUps = async (): Promise<boolean> => {
+      const followUps = await deps.store.takeFollowUps(sessionId);
+      if (followUps.length === 0) return false;
+      // Was this chain CAUSED by a child completing during this turn?
+      // Answered from the rows THIS drain actually took, nothing else.
+      // deliverChildResult records the originating child on the row it
+      // queues when the parent already has a turn running (it cannot
+      // wake one), so a chain that drained any child-caused row is
+      // itself child-caused; a chain that drained only human/channel
+      // messages is not. Threading it into the chained turn's
+      // wokenByChildId is what stops that turn from zeroing
+      // consecutive_wakes — without it the runaway guard could never
+      // fire at all for the loop it exists to bound: parent wakes,
+      // spawns, the child finishes fast, its result is queued rather
+      // than woken, the chain resets the counter, forever.
+      //
+      // This replaces a session-level stamp (V9's
+      // pending_wake_child_id) that could only be retired by an
+      // external turn STARTING a turn of its own. Under sustained
+      // mid-turn traffic that turn never came: every message folded
+      // into a chain instead, each chain saw the standing stamp, and a
+      // legitimate reset was deferred for an unbounded number of turns.
+      // Reading the origin off the drained rows removes the deferral
+      // outright — no read, no failure mode, no bookkeeping round trip.
+      const wokenBy = followUps.find((f) => f.originChildSessionId)?.originChildSessionId ?? null;
+      startTurn(deps, sessionId, followUps.map((f) => f.message).join("\n\n"), {
+        metadata: withoutDeliveryId(metadata),
+        bearerToken,
+        userId,
+        onTurnCreated,
+        ...(wokenBy ? { wokenByChildId: wokenBy } : {}),
+      });
+      return true;
+    };
+    // Read inside the try: a failed read must end the turn like any other
+    // failure, not leave it running with its heartbeat still ticking.
+    let depth: number | undefined;
     try {
+      // Depth, from DURABLE STATE (store.isChildSession), not a value threaded
+      // down from spawn time — see toolset.ts's ToolBuildCtx.depth and
+      // store.ts's isChildSession for why: a passed parameter would be
+      // forgotten by a future spawn call site and lost entirely once a reaped
+      // child turn is restarted by a different worker, while parent_session_id
+      // cannot drift from the truth. This is what keeps a child structurally
+      // unable to spawn its own children (the spec's wake-loop safety
+      // argument depends on exactly this). Checked fresh on EVERY turn, not
+      // cached: nothing here distinguishes a session's first turn from any
+      // later one. A read failure is left to fail the turn (the catch below)
+      // rather than guessed in either direction — this table was just written
+      // to (addTurn, above) moments ago, and guessing 0 on a blip could let a
+      // child spawn a grandchild for the one turn it guessed wrong.
+      depth = (await deps.store.isChildSession(sessionId)) ? 1 : 0;
+      // Once per turn, not per tool call: buildSdkTools spreads this ctx into
+      // every authored tool, and a per-call query would issue one round trip per
+      // gated call. Channel binding forces unattended — a channel session has no
+      // browser consent UI to answer a gate.
+      const channelBound = await deps.store.isChannelBound(sessionId);
+      const unattended = channelBound || await deps.store.isUnattended(sessionId);
+      // Separate from both: whether anyone can be shown a gate and click it.
+      // A relayed session (claw's coder) is neither channel-bound nor
+      // unattended, yet has an approver — see approval-policy.ts.
+      const approverReachable = await deps.store.isApproverReachable(sessionId);
+      const approvalMode = await deps.store.getApprovalMode(sessionId);
       // The cut-over: an engine executes the whole turn on its own loop, so
       // none of runTurn's model/tool wiring applies to it (see delegate.ts).
       if (engine) {
         await runDelegatedTurn({
           agent: deps.agent, engine, sessionId, turnId: turn.id, message: turnMessage, metadata,
           store: deps.store, emit: (e) => publish(sessionId, e), hookCtx,
-          ...(abort ? { abortSignal: abort.signal } : {}),
+          abortSignal: abort.signal,
         });
       } else {
         // Task 15: whatever ToolSearch has activated on earlier turns of THIS
@@ -1111,9 +1240,11 @@ function startTurn(
           unattended,
           channelBound,
           approverReachable,
+          approvalMode,
           escalate: resolveEscalate(deps),
           retrySleep: deps.retrySleep,
-          ...(abort ? { abortSignal: abort.signal } : {}),
+          abortSignal: abort.signal,
+          abortTurn: (reason) => abort.abort(reason),
         });
       }
       // Fix round 1 (2026-08-27-agent-orchestration, tasks 12-13 review):
@@ -1152,41 +1283,7 @@ function startTurn(
         // child is running, `{delivered:false}` otherwise. Any follow-up
         // still queued for a child at this point is simply never read
         // (documented consequence — see makePrepareStep's own comment).
-        if (depth === 0) {
-          const followUps = await deps.store.takeFollowUps(sessionId);
-          if (followUps.length > 0) {
-            // Was this chain CAUSED by a child completing during this turn?
-            // Answered from the rows THIS drain actually took, nothing else.
-            // deliverChildResult records the originating child on the row it
-            // queues when the parent already has a turn running (it cannot
-            // wake one), so a chain that drained any child-caused row is
-            // itself child-caused; a chain that drained only human/channel
-            // messages is not. Threading it into the chained turn's
-            // wokenByChildId is what stops that turn from zeroing
-            // consecutive_wakes — without it the runaway guard could never
-            // fire at all for the loop it exists to bound: parent wakes,
-            // spawns, the child finishes fast, its result is queued rather
-            // than woken, the chain resets the counter, forever.
-            //
-            // This replaces a session-level stamp (V9's
-            // pending_wake_child_id) that could only be retired by an
-            // external turn STARTING a turn of its own. Under sustained
-            // mid-turn traffic that turn never came: every message folded
-            // into a chain instead, each chain saw the standing stamp, and a
-            // legitimate reset was deferred for an unbounded number of turns.
-            // Reading the origin off the drained rows removes the deferral
-            // outright — no read, no failure mode, no bookkeeping round trip.
-            const wokenBy = followUps.find((f) => f.originChildSessionId)?.originChildSessionId ?? null;
-            startTurn(deps, sessionId, followUps.map((f) => f.message).join("\n\n"), {
-              metadata,
-              bearerToken,
-              userId,
-              onTurnCreated,
-              ...(wokenBy ? { wokenByChildId: wokenBy } : {}),
-            });
-            return;
-          }
-        }
+        if (depth === 0 && await chainFollowUps()) return;
         // This session IS a child (depth===1) and its own work has genuinely
         // ended (no follow-up chain above) — tell its parent. Only meaningful
         // for a DETACHED child; deliverChildResult itself no-ops for a
@@ -1215,17 +1312,42 @@ function startTurn(
         );
       }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      publish(sessionId, { type: "turn.failed", data: { turnId: turn.id, message: msg } });
+      // A user cancel (POST .../cancel) ends here too, however the abort
+      // surfaced. It is recorded as `failed` with TURN_CANCELLED_ERROR (what
+      // history.ts's <turn_aborted> note keys on), flagged `cancelled` on the
+      // wire, and leaves the session waiting rather than failed: nothing went
+      // wrong, and the next message starts a fresh turn. Queued followups are
+      // deliberately NOT chained here (Codex: an interrupt ends the turn; the
+      // next user input starts the next one, draining the queue as it does).
+      const cancelled = isUserCancel(abort.signal);
+      const msg = cancelled ? TURN_CANCELLED_ERROR : e instanceof Error ? e.message : String(e);
+      publish(sessionId, {
+        type: "turn.failed",
+        data: { turnId: turn.id, message: msg, ...(cancelled ? { cancelled: true } : {}) },
+      });
       // See the success path's own comment above — `finished` distinguishes
       // "this call owns the turn's outcome" from "a reap already does".
       const finished = await deps.store.finishTurn(turn.id, "failed", msg);
       if (finished) {
-        publish(sessionId, { type: "session.failed", data: { sessionId, message: msg } });
+        // Messages queued behind a failed turn run next, as they do after one
+        // that completed; nobody would otherwise pick them up.
+        const chained = !cancelled && depth === 0 &&
+          await chainFollowUps().catch((e2) => {
+            console.error(`agents: chaining queued messages failed for session ${sessionId}:`, e2);
+            return false;
+          });
+        if (chained) return;
+        publish(
+          sessionId,
+          cancelled
+            ? { type: "session.waiting", data: { wait: "next-user-message" } }
+            : { type: "session.failed", data: { sessionId, message: msg } },
+        );
         // A thrown turn is still a terminal state for a child — the parent
         // must hear about it too (invariant: a failure must reach the parent,
-        // never vanish silently into a queue nobody drains).
-        if (depth === 1) {
+        // never vanish silently into a queue nobody drains). Also when the depth
+        // could not be read: delivery is a no-op for a session with no parent.
+        if (depth !== 0) {
           deliverChildResult(deliverDeps, sessionId, { error: msg }).catch((e2) =>
             console.error(`agents: deliverChildResult failed for child ${sessionId}:`, e2)
           );
@@ -1241,13 +1363,51 @@ function startTurn(
       // `status = 'running'` guard makes that harmless, but leaving the timer
       // running would leak one per turn for the worker's whole lifetime.)
       heartbeat.stop();
-      // Same reason, same place: a child that finished on its own is no longer
-      // stoppable, and a worker that ran thousands of children must not still
+      // Same reason, same place: a turn that finished on its own is no longer
+      // stoppable, and a worker that ran thousands of turns must not still
       // be holding thousands of controllers. Passing the controller (not just
       // the id) means a turn ending LATE cannot unregister a newer turn's.
-      if (abort) clearChildTurnAbort(sessionId, abort);
+      clearTurnAbort(sessionId, abort);
     }
-  })().catch((e) => console.error("agents: turn crashed:", e));
+  })().catch((e) => console.error("agents: turn crashed:", e))
+    .finally(() => settle({ status: "not-started" }));
+  return decided;
+}
+
+// The fields a session route adds to its response for a TurnStart. Additive
+// only: older clients ignore them.
+function turnStartFields(start: TurnStart | undefined): Record<string, unknown> {
+  if (start?.status === "started" && start.turnId) return { turnId: start.turnId };
+  if (start?.status === "queued") return { queued: true, runningTurnId: start.runningTurnId };
+  return {};
+}
+
+// The cancel route's half of stopping a session: every child still running
+// is stopped the way agent_stop stops one, and whatever gate its turn is
+// parked on is denied. Returns how many were stopped. Never throws — a child
+// that cannot be stopped is logged and the cancel of the session itself
+// still stands.
+async function stopLiveChildren(store: AgentStore, sessionId: string): Promise<number> {
+  let children;
+  try {
+    children = await store.listChildren(sessionId, { liveOnly: true });
+  } catch (e) {
+    console.error(`agents: cancel could not list session ${sessionId}'s children:`, e);
+    return 0;
+  }
+  let stopped = 0;
+  for (const child of children) {
+    if (child.status !== "running") continue;
+    try {
+      const turn = await store.getRunningTurn(child.agentId);
+      await stopChildSession(store, child.agentId);
+      if (turn) await store.denyTurnApprovals([turn.id]);
+      stopped++;
+    } catch (e) {
+      console.error(`agents: cancel could not stop child ${child.agentId} of session ${sessionId}:`, e);
+    }
+  }
+  return stopped;
 }
 
 // Reads back a just-finished turn's result the same way spawn.ts's
@@ -1506,10 +1666,10 @@ function buildSpawnCapabilities(
     createdBy: parent.userId,
     startChildTurn: (o) => {
       // A named subagent's child turn must run under ITS OWN
-      // instructions/tools/model, not the parent's — mirrors the
-      // Object.hasOwn guard resolveTarget applies before a subagent name
-      // ever reaches here (toolset.ts), repeated defensively so a bogus
-      // value can never resolve through the prototype chain.
+      // instructions/tools/model (when it declares one), not the parent's —
+      // mirrors the Object.hasOwn guard resolveTarget applies before a
+      // subagent name ever reaches here (toolset.ts), repeated defensively so
+      // a bogus value can never resolve through the prototype chain.
       const rawChildAgent = o.subagent && Object.hasOwn(deps.agent.subagents, o.subagent)
         ? deps.agent.subagents[o.subagent]
         : deps.agent;
@@ -1527,7 +1687,14 @@ function buildSpawnCapabilities(
       // filterTools would run the child under a different mode than its
       // parent), a subagent still cannot be handed a tool its parent's own
       // agent definition does not carry.
-      const childAgent = restrictChildTools(deps.agent, restrictChildSkills(deps.agent, rawChildAgent));
+      //
+      // A subagent that declares no model runs on the parent's model
+      // resolution (its resolveModel hook / model), not the runtime default
+      // — see toolset.ts's inheritChildModel.
+      const childAgent = inheritChildModel(
+        deps.agent,
+        restrictChildTools(deps.agent, restrictChildSkills(deps.agent, rawChildAgent)),
+      );
       startTurn(
         { ...deps, agent: childAgent },
         o.sessionId,
@@ -1535,7 +1702,7 @@ function buildSpawnCapabilities(
         {
           // The parent's request identity, in full — see this function's
           // own `parent` comment for why each of the three matters.
-          metadata: parent.metadata,
+          metadata: withoutDeliveryId(parent.metadata),
           bearerToken: parent.bearerToken,
           userId: parent.userId,
           seedHistory: o.history,
@@ -1560,6 +1727,35 @@ async function notifyReapedForSession(
     channelForSession: (id) => channelStore.channelForSession(id),
   });
 }
+
+// eve 1.x clients wait on the stream for the delivery a POST returns, so the
+// id is recorded on the turn (metadata.eveDeliveryId) and stream-v27.ts
+// reports that turn's delivery under the same id.
+function newDeliveryId(): string {
+  return `delivery_${crypto.randomUUID()}`;
+}
+
+// A delivery id belongs to the one turn its POST started; turns that carry
+// metadata forward (drained follow-ups, delegated children) must not reuse it.
+function withoutDeliveryId(metadata: unknown): unknown {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata) || !("eveDeliveryId" in metadata)) return metadata;
+  const { eveDeliveryId: _dropped, ...rest } = metadata as Record<string, unknown>;
+  return rest;
+}
+
+function withDeliveryId(metadata: unknown, deliveryId: string | undefined): unknown {
+  if (deliveryId === undefined) return metadata;
+  const base = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {};
+  return { ...base, eveDeliveryId: deliveryId };
+}
+
+// On an agent with platform channels, `metadata.channelId` is where tools post.
+// Only the channel layer sets it; a session route caller may not choose it.
+function setsDeliveryChannel(agent: LoadedAgent, metadata: unknown): boolean {
+  return Object.keys(agent.channels ?? {}).some((id) => id !== "eve") &&
+    !!metadata && typeof metadata === "object" && "channelId" in metadata;
+}
+const DELIVERY_CHANNEL_ERROR = "metadata.channelId is set by the agent's channels";
 
 export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
   const { agent, store, basePath } = deps;
@@ -1601,6 +1797,20 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     // as NULL.
     const createdBy = req.headers.get("x-user-id") || undefined;
 
+    // All routes into a session must agree on its host, including when a
+    // caller presents a private session to another (less restrictive) agent.
+    const owned = agent.config.requireSessionOwner === true;
+    if (owned && !createdBy) return json({ error: "agent requires an authenticated user" }, 401);
+    const target = path.match(/^\/eve\/v1\/session\/([^/]+)/);
+    if (target) {
+      const row = await store.getSession(target[1]);
+      if ((row?.plugin != null && row.plugin !== deps.plugin) ||
+        (row?.agent != null && row.agent !== deps.agentName) ||
+        (owned && (!row?.created_by || row.created_by !== createdBy))) {
+        return json({ error: "session not found" }, 404);
+      }
+    }
+
     // Pre-eve alias, kept for back-compat with existing callers/tests —
     // /eve/v1/health below is the eve-documented route (Targets: "the
     // runner polls /eve/v1/health, verifies /eve/v1/info").
@@ -1609,93 +1819,17 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     }
 
     if (req.method === "GET" && path === "/eve/v1/health") {
-      return json({ status: "ok" });
+      // eve 1.x clients validate this exact shape (HealthResultSchema, strict).
+      return json({ ok: true, status: "ready", workflowId: deps.agentName });
     }
 
     if (req.method === "GET" && path === "/eve/v1/info") {
-      // Matches eve's real `AgentInfoResultSchema` (extracted from
-      // node_modules/eve/dist/src/client/agent-info-schema.js — the prose in
-      // docs/concepts/sessions-runs-and-streaming.md undersells how strict
-      // and deep this shape is; `eve eval`'s client validates the response
-      // against this schema with zod and refuses to proceed on a mismatch).
-      // Fields for slots we don't implement (channels/connections/hooks/
-      // sandbox/schedules/workflow) are present but empty — see COMPAT.md.
-      const toolInfo = (name: string, def: unknown) => {
-        const d = def as { description?: string; clientOnly?: boolean; needsApproval?: boolean; execute?: unknown; inputSchema?: unknown };
-        return {
-          name, logicalPath: `tools/${name}.ts`, sourceKind: "module",
-          description: d.description ?? "",
-          // z.unknown() in eve's schema is still a required (non-optional)
-          // key — a JSON-serialized `undefined` (an absent key) fails
-          // validation, so this must always be present, even if the
-          // underlying tool's inputSchema is a zod object we can't
-          // JSON-serialize faithfully (fall back to `{}`).
-          inputSchema: (d.inputSchema && typeof d.inputSchema === "object" && !("safeParse" in (d.inputSchema as object)))
-            ? d.inputSchema
-            : {},
-          hasAuth: false, hasExecute: !!d.execute, hasModelOutputProjection: false,
-          hasOutputSchema: false, origin: "authored" as const,
-          replacesFrameworkTool: false, requiresApproval: !!d.needsApproval,
-          // trex extension (additive, not in eve's AgentInfoResultSchema):
-          // lets a frontend tell a client-rendered tool from a
-          // server-executed one via /info, matching the clientOnly flag
-          // carried on actions.requested (COMPAT.md divergence 8).
-          clientOnly: !!d.clientOnly,
-        };
-      };
-      const tools = Object.entries(agent.tools).map(([name, def]) => toolInfo(name, def));
-      return json({
-        kind: "eve-agent-info",
-        version: 1,
-        mode: "development",
-        agent: {
-          agentRoot: agent.dir,
-          appRoot: agent.dir,
-          name: deps.agentName,
-          model: { id: agent.config.model ?? "unknown" },
-        },
-        capabilities: { devRoutes: false },
-        channels: { authored: [], available: [], disabledFramework: [], framework: [] },
-        connections: [],
-        diagnostics: { discoveryErrors: 0, discoveryWarnings: 0 },
-        hooks: [],
-        instructions: {
-          dynamic: [],
-          static: { name: "instructions", logicalPath: "instructions.md", sourceKind: "static-file", markdown: agent.instructions },
-        },
-        sandbox: null,
-        schedules: [],
-        skills: {
-          dynamic: [],
-          static: agent.skills.map((s) => ({
-            name: s.name, logicalPath: s.path, sourceKind: "module",
-            description: s.description, markdown: s.content ?? "",
-            // Provenance: which skills-plugin pack injected this skill
-            // (null = hand-authored in the agent dir).
-            pack: packOfSkillName(s.name),
-          })),
-        },
-        subagents: {
-          local: Object.entries(agent.subagents).map(([name, sub]) => ({
-            name, logicalPath: sub.dir, sourceKind: "module",
-            description: sub.instructions.slice(0, 200),
-            entryPath: sub.dir, nodeId: name, rootPath: sub.dir,
-            summary: {
-              channels: 0, connections: 0, hooks: 0,
-              instructions: true, schedules: 0,
-              skills: sub.skills.length, tools: Object.keys(sub.tools).length,
-            },
-          })),
-          total: Object.keys(agent.subagents).length,
-        },
-        tools: { authored: tools, available: tools, disabledFramework: [], dynamic: [], framework: [], reserved: [] },
-        workflow: { enabled: false, toolName: "" },
-        workspace: { resourceRoot: null, rootEntries: [] },
-      });
+      return json(agentInfo(agent, deps.agentName));
     }
 
     if (req.method === "POST" && path === "/eve/v1/session") {
       const body = await req.json().catch(() => ({}));
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
       // Strict === true: a truthy string from a request body must never widen
       // an approval gate (functions/autonomy.ts states the same rule).
       const sessionId = await store.createSession(
@@ -1704,14 +1838,26 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         createdBy,
         body.unattended === true,
         body.approverReachable === true,
+        body.approvalMode === "auto" ? "auto" : "ask",
       );
-      if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: body.metadata, bearerToken, userId: createdBy });
-      }
+      const deliveryId = body.message != null ? newDeliveryId() : undefined;
+      // Awaits only the queue decision (see TurnStart), never the turn.
+      const start = body.message != null
+        ? await startTurn(deps, sessionId, body.message, {
+          metadata: withDeliveryId(body.metadata, deliveryId),
+          bearerToken,
+          userId: createdBy,
+          turnId: crypto.randomUUID(),
+        })
+        : undefined;
       // eve returns separate sessionId/continuationToken handles (one owned by
       // the channel, one by the runtime — see COMPAT.md). We have no channel
       // layer, so continuationToken is the sessionId.
-      return json({ sessionId, continuationToken: sessionId }, 200, { "x-eve-session-id": sessionId });
+      return json(
+        { sessionId, continuationToken: sessionId, ...(deliveryId && { deliveryId }), ...turnStartFields(start) },
+        200,
+        { "x-eve-session-id": sessionId },
+      );
     }
 
     // Follow-up: POST /eve/v1/session/:id (eve's bare-id route, not our old
@@ -1725,6 +1871,25 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
       const body = await req.json().catch(() => ({}));
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
+      // In auto mode a message carries authorization (the reviewer trusts the
+      // session's `user` messages), so only the owner may send one.
+      if (
+        body.message != null && session.created_by != null && session.created_by !== createdBy &&
+        await store.getApprovalMode(sessionId) === "auto"
+      ) {
+        return json({ error: "only the session owner can message a session in auto mode" }, 403);
+      }
+      // Auto mode is switched by the session owner only: it decides who
+      // answers this session's gates. Applied before a message in the same
+      // body starts its turn, so that turn already runs in the new mode.
+      const approvalMode = body.approvalMode === "auto" || body.approvalMode === "ask" ? body.approvalMode : undefined;
+      if (approvalMode) {
+        if (session.created_by != null && session.created_by !== createdBy) {
+          return json({ error: "approval mode can only be changed by the session owner" }, 403);
+        }
+        await store.setApprovalMode(sessionId, approvalMode);
+      }
       if (Array.isArray(body.inputResponses)) {
         // Session-ownership check: a session with a known owner (created_by set
         // from x-user-id at creation) only lets that same owner resolve its
@@ -1760,11 +1925,67 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
           if (resolved.refused && resolved.error) return json({ error: resolved.error }, 400);
         }
       }
+      const deliveryId = body.message != null ? newDeliveryId() : undefined;
+      let start: TurnStart | undefined;
       if (body.message != null) {
-        startTurn(deps, sessionId, body.message, { metadata: body.metadata, bearerToken, userId: createdBy });
+        // Awaits only the queue decision (see TurnStart), never the turn.
+        start = await startTurn(deps, sessionId, body.message, {
+          metadata: withDeliveryId(body.metadata, deliveryId),
+          bearerToken,
+          userId: createdBy,
+          turnId: crypto.randomUUID(),
+        });
       }
-      else if (!Array.isArray(body.inputResponses)) return json({ error: "message or inputResponses required" }, 400);
-      return json({ accepted: true }, 202);
+      else if (!Array.isArray(body.inputResponses) && !approvalMode) {
+        return json({ error: "message, inputResponses or approvalMode required" }, 400);
+      }
+      return json({ accepted: true, sessionId, ...(deliveryId && { deliveryId }), ...turnStartFields(start) }, 202);
+    }
+
+    // Additive (not part of eve's documented HTTP surface — see COMPAT.md):
+    // interrupt the session's running turn (Codex "interrupt"). Owner-only,
+    // like the approval routes. `{cancelled:false}` means nothing was running.
+    //
+    // A turn on THIS worker is aborted through its controller (aborts.ts):
+    // its model call and every later step stop, and startTurn's catch records
+    // it as cancelled. A turn running on another worker cannot be reached
+    // from here, so it is marked cancelled in the database instead — the same
+    // fallback agent_stop uses; that worker's own completion is then
+    // discarded (finishTurn only wins a `running` row). Either way any gate
+    // the turn is parked on is denied, so a late click cannot answer it.
+    // Queued messages stay queued: the next message drains them.
+    //
+    // The session's live children are stopped too, exactly as agent_stop
+    // stops one (spawn.ts's stopChildSession) plus their gates denied:
+    // otherwise they keep running, and their results wake the session the
+    // user just stopped.
+    const cancelRoute = path.match(/^\/eve\/v1\/session\/([^/]+)\/cancel$/);
+    if (cancelRoute && req.method === "POST") {
+      const [, sessionId] = cancelRoute;
+      const session = await store.getSession(sessionId);
+      if (!session) return json({ error: "session not found" }, 404);
+      if (session.created_by != null && session.created_by !== createdBy) {
+        return json({ error: "a turn can only be cancelled by the session owner" }, 403);
+      }
+      const running = await store.getRunningTurn(sessionId);
+      const local = abortTurn(sessionId, TURN_CANCEL_REASON);
+      if (running) {
+        await store.denyTurnApprovals([running.id]).catch((e) =>
+          console.error(`agents: cancel could not deny turn ${running.id}'s approvals:`, e)
+        );
+      }
+      const stoppedChildren = await stopLiveChildren(store, sessionId);
+      if (local) return json({ cancelled: true });
+      if (!running) return json({ cancelled: stoppedChildren > 0 });
+      const marked = await store.failTurnsForSession(sessionId, TURN_CANCELLED_ERROR);
+      if (marked > 0) {
+        publish(sessionId, {
+          type: "turn.failed",
+          data: { turnId: running.id, message: TURN_CANCELLED_ERROR, cancelled: true },
+        });
+        publish(sessionId, { type: "session.waiting", data: { wait: "next-user-message" } });
+      }
+      return json({ cancelled: marked > 0 });
     }
 
     // Additive convenience route (not part of eve's documented HTTP surface
@@ -1819,7 +2040,34 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         return json({ error: "pending approval can only be read by the session owner" }, 403);
       }
       const pending = await store.getSinglePendingApproval(sessionId);
-      return json({ pending });
+      return json({ pending: pending && { ...pending, input: await store.getApprovalInput(pending.requestId) } });
+    }
+
+    // Additive (not part of eve's surface): what auto mode's reviewer decided
+    // without asking anyone, so a relay can report it (auto-review.ts).
+    const autoReviews = path.match(/^\/eve\/v1\/session\/([^/]+)\/auto-reviews$/);
+    if (autoReviews && req.method === "GET") {
+      const [, sessionId] = autoReviews;
+      const session = await store.getSession(sessionId);
+      if (!session) return json({ error: "session not found" }, 404);
+      if (session.created_by != null && session.created_by !== createdBy) {
+        return json({ error: "reviews can only be read by the session owner" }, 403);
+      }
+      const since = url.searchParams.get("since");
+      if (since !== null && Number.isNaN(Date.parse(since))) return json({ error: "since must be a timestamp" }, 400);
+      const rows = await store.listAutoReviews(sessionId, since ? { since } : {});
+      return json({
+        reviews: rows.map((r) => ({
+          requestId: r.request_id,
+          tool: r.tool,
+          input: r.input,
+          decision: r.decision,
+          risk: r.review?.risk ?? null,
+          authorization: r.review?.authorization ?? null,
+          rationale: r.review?.rationale ?? null,
+          createdAt: new Date(r.created_at).toISOString(),
+        })),
+      });
     }
 
     const stream = path.match(/^\/eve\/v1\/session\/([^/]+)\/stream$/);
@@ -1827,11 +2075,18 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       const [, sessionId] = stream;
       const session = await store.getSession(sessionId);
       if (!session) return json({ error: "session not found" }, 404);
+      // Stream version 27 unless the caller asks for the v26 vocabulary this
+      // route served before (see stream-v27.ts).
+      if (!wantsV26(req)) return streamV27(req, sessionId, store);
       // eve reconnects with ?startIndex=<count> (event-count cursor); we also
       // keep our own ?replayOnly=1 (skip the live tail — useful for tests and
       // the eval-runner fallback) as an additive extension. See COMPAT.md.
       const startIndex = Number(url.searchParams.get("startIndex") ?? "0") || 0;
       const replayOnly = url.searchParams.get("replayOnly") === "1";
+      // Additive: the turn the caller is waiting for (a session route's
+      // `turnId`), so the cross-worker fallback awaits that turn and not
+      // whichever happened to be latest at attach time.
+      const awaitTurnId = url.searchParams.get("turnId") || undefined;
       // Hoisted so the abort listener and the stream's cancel() (consumer
       // detached without an abort event) share the same unsubscribe.
       let unsub: (() => void) | undefined;
@@ -1900,7 +2155,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
             try { controller.enqueue(ndjsonEncode(e)); } catch { unsub?.(); break; }
           }
           if (buffer.length === 0 && !detached) {
-            stopFallback = await startCrossWorkerFallback({ store, sessionId, startIndex, allRows, controller });
+            stopFallback = await startCrossWorkerFallback({ store, sessionId, startIndex, allRows, controller, turnId: awaitTurnId });
             // The consumer can detach while the fallback's first lookup is in flight.
             if (detached) stopFallback?.();
           }
@@ -1953,6 +2208,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       // session per request for observability, but history comes from the client.
       const body = await req.json().catch(() => ({}));
       if (!Array.isArray(body.messages) || body.messages.length === 0) return json({ error: "messages[] required" }, 400);
+      if (setsDeliveryChannel(agent, body.metadata)) return json({ error: DELIVERY_CHANNEL_ERROR }, 400);
       // Same strict === true as the session route: /chat is the SECOND live
       // session-creation route, and a flag wired on only one of them leaves
       // the other silently attended.

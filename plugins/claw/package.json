@@ -5,6 +5,8 @@
     "agents": [
       {
         "name": "claw",
+        "requiredRole": "devx",
+        "serviceUser": "${CLAW_CODE_USER_ID:-}",
         "dir": "agent",
         "env": {
           "CLAW_MODEL_PROVIDER": "${CLAW_MODEL_PROVIDER:-anthropic}",
@@ -21,7 +23,8 @@
           "CLAW_CODE_USER_ID": "${CLAW_CODE_USER_ID:-}",
           "CLAW_CODER_PROVIDER": "${CLAW_CODER_PROVIDER:-}",
           "CLAW_CODER_MODEL": "${CLAW_CODER_MODEL:-}",
-          "CLAW_DEV_CHANNEL_ID": "${CLAW_DEV_CHANNEL_ID:-}"
+          "CLAW_DEV_CHANNEL_ID": "${CLAW_DEV_CHANNEL_ID:-}",
+          "CLAW_REVIEW_MIN_CONFIDENCE": "${CLAW_REVIEW_MIN_CONFIDENCE:-}"
         }
       }
     ],

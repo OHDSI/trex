@@ -29,7 +29,7 @@ the agent worker at registration time via `${VAR:-default}` substitution
 | `DISCORD_ALLOWED_CHANNELS` | — (optional) | Comma-separated channel-id allow-list |
 | `DISCORD_GATEWAY` | — (optional) | Set to `1` to receive interactions over the gateway WebSocket instead of the webhook (below) |
 | `DISCORD_MESSAGES` | — (optional) | Set to `1` to also receive @trex mentions and task-thread messages (gateway mode only; requires the privileged **Message Content** intent in the developer portal) |
-| `CLAW_CODE_USER_ID` | — (recommended) | devx user id (uuid) the Code sessions run as — Discord sessions carry no trex user, and apps/workspaces are user-scoped, so set this to YOUR devx user id so `listApps` and the coder's workspace match the devx UI |
+| `CLAW_CODE_USER_ID` | — (recommended) | devx user id (uuid) the Code sessions run as — Discord sessions carry no trex user, and apps/workspaces are user-scoped, so set this to YOUR devx user id so `listApps` and the coder's workspace match the devx UI. Granted the `devx` role at boot |
 
 See `plugins/claw/agent/ACCEPTANCE.md` for the live-acceptance checklist that
 exercises this contract end-to-end against a real Discord app and Code agent.
@@ -57,7 +57,8 @@ provider changes gating behaviour with no other configuration change:**
   `postApprovalGates`). A human's decision reaches the coder via the
   `resolveCoderApproval` tool, which calls `code-session.ts`'s
   `resolveCodeApproval` (`POST .../approval`) and then re-attaches the stream
-  to collect the rest of the turn — nothing is auto-approved.
+  to collect the rest of the turn — nothing is auto-approved. An approval is
+  relayed only when the thread's own messages show that a teammate gave it.
   `lib/code-route.ts:routeCodeTurn` even asks the pending-approval endpoint
   directly on reconnect, so a gate published while claw wasn't attached is
   never silently missed.
@@ -181,3 +182,16 @@ enforces this automatically today. `agent/tools/askCodeAgent.test.ts` adds a
 plain `deno test` guard on the prompt TEXT only (catches a description edited
 back toward "relay the participants") — it cannot verify claw's actual
 behaviour, only that the words asking for it are still there.
+
+## Releases
+
+See [Discord releases](../docs/docs/agents/claw.md#discord-releases) for GitHub App
+setup, repository rules, DevX permissions and command examples. Release commands
+run in the host before the agent receives the message. The agent has no publishing
+tool or access to the release App key.
+
+From `core/server`, run `deno test --no-check --allow-all releases/` with
+`DATABASE_URL` set for the server. To include the HTTP and database integration
+test, set `CLAW_TEST_DATABASE_URL` to a fresh, disposable PostgreSQL database.
+The test creates the Claw schema and test authentication tables and stubs
+outbound Discord and GitHub requests. Use a new database for each run.

@@ -1,0 +1,48 @@
+name: docs
+
+on:
+  workflow_call:
+  push:
+    branches: [main, develop]
+    paths:
+      - "plugins/docs/**"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "plugins/docs/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/docs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: pages show their last update time from git.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: plugins/docs/package-lock.json
+      - run: npm ci
+      - run: npm run build
+        env:
+          DOCS_URL: https://ohdsi.github.io
+          DOCS_BASE_URL: /trex/
+      - if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: plugins/docs/build

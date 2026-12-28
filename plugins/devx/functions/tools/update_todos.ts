@@ -1,5 +1,49 @@
 // @ts-nocheck - Deno edge function
 import type { ToolDefinition, AgentTodo } from "./types.ts";
+import { createSessionStore, hasChat } from "./chat_scope.ts";
+
+type TodoInput = { id: string; content?: string; status?: string };
+
+// devx.todos.chat_id is a NOT NULL uuid referencing devx.chats, so a run
+// without a chat has no row to key its todos by. Those runs keep their list
+// in a session store instead (see chat_scope.ts).
+const sessionTodos = createSessionStore<AgentTodo[]>();
+
+// Applies a merge/replace update to an in-memory list with the same
+// semantics as the SQL path below: replace keeps only complete entries,
+// merge upserts complete entries and patches status/content on existing ones.
+function applyTodos(current: AgentTodo[], mode: "merge" | "replace", inputTodos: TodoInput[]): AgentTodo[] {
+  if (mode === "replace") {
+    return inputTodos
+      .filter((t) => t.content && t.status)
+      .map((t) => ({ id: t.id, content: t.content, status: t.status }) as AgentTodo);
+  }
+  const next = current.map((t) => ({ ...t }));
+  for (const todo of inputTodos) {
+    const existing = next.find((t) => t.id === todo.id);
+    if (todo.content && todo.status) {
+      if (existing) {
+        existing.content = todo.content;
+        existing.status = todo.status as AgentTodo["status"];
+      } else {
+        next.push({ id: todo.id, content: todo.content, status: todo.status } as AgentTodo);
+      }
+    } else if (existing && todo.status) {
+      existing.status = todo.status as AgentTodo["status"];
+    } else if (existing && todo.content) {
+      existing.content = todo.content;
+    }
+  }
+  return next;
+}
+
+function updateSessionTodos(sessionId: string | undefined, mode: "merge" | "replace", inputTodos: TodoInput[]): AgentTodo[] {
+  // Without a session id the update applies to an empty list and is
+  // reported back as-is (the store keeps nothing).
+  const next = applyTodos(sessionTodos.get(sessionId) ?? [], mode, inputTodos);
+  sessionTodos.set(sessionId, next);
+  return next;
+}
 
 export const updateTodosTool: ToolDefinition<{
   mode: "merge" | "replace";
@@ -41,6 +85,13 @@ export const updateTodosTool: ToolDefinition<{
 
   async execute(args, ctx) {
     const { mode, todos: inputTodos } = args;
+
+    if (!hasChat(ctx)) {
+      const currentTodos = updateSessionTodos(ctx.sessionId, mode, inputTodos);
+      ctx.send({ type: "todos", todos: currentTodos });
+      const completed = currentTodos.filter((t) => t.status === "completed").length;
+      return `Todos updated (${completed}/${currentTodos.length} completed)`;
+    }
 
     if (mode === "replace") {
       // Atomic replace: delete + insert in a single transaction block

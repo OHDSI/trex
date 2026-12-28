@@ -10,6 +10,7 @@ import { kbMcpServer } from "./kb_mcp.js";
 import { seedResponse, authKey, getCached, setCached } from "./models_cache.js";
 import { applyPermissionPolicy, disableCoderAttribution } from "./permission_policy.js";
 import { toolsOption } from "./tool_options.js";
+import { turnEnv } from "./turn_env.js";
 
 const modelsCache = new Map(); // authKey -> { models, expires }
 
@@ -25,9 +26,12 @@ const PERMISSION_WAIT_MS = 31 * 60 * 1000;
 
 // Make the devx skills (brainstorming, writing-plans, etc.) invocable by the
 // agent. The claude-agent-sdk only discovers skills from disk via
-// `settingSources`, so we copy the plugin's SKILL.md files into the user-level
+// `settingSources`, so we copy the plugin's skill directories into the user-level
 // skills dir (~/.claude/skills) and pass `settingSources: ['user']` per request.
-// Idempotent; runs once at startup. (The DB sync + skillContext path is separate
+// The whole directory is copied because skills run their own scripts and read
+// their reference files by path. ~/.claude is a persistent volume, so each skill's
+// copy is replaced rather than merged, or files a skill dropped would linger.
+// Runs once at startup. (The DB sync + skillContext path is separate
 // — that's for explicitly-activated skills; this enables autonomous invocation.)
 function materializeSkills() {
   const src = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../skills");
@@ -35,10 +39,9 @@ function materializeSkills() {
   try {
     let n = 0;
     for (const name of fs.readdirSync(src)) {
-      const skillMd = path.join(src, name, "SKILL.md");
-      if (!fs.existsSync(skillMd)) continue;
-      fs.mkdirSync(path.join(dst, name), { recursive: true });
-      fs.copyFileSync(skillMd, path.join(dst, name, "SKILL.md"));
+      if (!fs.existsSync(path.join(src, name, "SKILL.md"))) continue;
+      fs.rmSync(path.join(dst, name), { recursive: true, force: true });
+      fs.cpSync(path.join(src, name), path.join(dst, name), { recursive: true, dereference: true });
       n++;
     }
     console.log(`[claude-code-server] materialized ${n} skill(s) to ${dst}`);
@@ -109,12 +112,6 @@ const server = http.createServer(async (req, res) => {
       JSON.parse(body);
     const sessionKey = chatId || "__default__";
 
-    if (oauthToken) process.env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
-    // Figma PAT for the pulling-figma-mockups skill's curl fallback. Cleared
-    // when absent so a disconnect upstream doesn't leave a stale token behind.
-    if (figmaToken) process.env.FIGMA_TOKEN = figmaToken;
-    else delete process.env.FIGMA_TOKEN;
-
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -183,6 +180,9 @@ const server = http.createServer(async (req, res) => {
         maxTurns: maxTurns || 100,
         model: model || "sonnet",
         cwd: cwd || undefined,
+        // figmaToken is for the pulling-figma-mockups skill's curl fallback.
+        // The retry below reuses these options, so it keeps this turn's tokens.
+        env: turnEnv({ oauthToken, figmaToken }),
         mcpServers: {
           kb: kbMcpServer,
           ask: askServer,
@@ -446,12 +446,16 @@ const server = http.createServer(async (req, res) => {
       if (cached) return respond({ models: cached, source: "sdk" });
     }
 
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
     let q;
     try {
       q = query({
         prompt: "noop",
-        options: { maxTurns: 1, permissionMode: "bypassPermissions", settingSources: ["user"] },
+        options: {
+          maxTurns: 1,
+          permissionMode: "bypassPermissions",
+          settingSources: ["user"],
+          env: turnEnv({ oauthToken }),
+        },
       });
       const models = await q.supportedModels();
       if (!Array.isArray(models) || models.length === 0) return respond(seedResponse());
@@ -501,7 +505,8 @@ function setupGitCredentials() {
   }
 }
 
-server.listen(PORT, () => {
+// Loopback only: every caller is a function worker in this container.
+server.listen(PORT, "127.0.0.1", () => {
   materializeSkills();
   disableCoderAttribution();
   setupGitCredentials();

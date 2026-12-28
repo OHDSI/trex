@@ -66,7 +66,7 @@ export async function sendApprovedReply(args: {
   // since only claw drives this session's follow-ups.
   const pastCount = await countReplayedEvents(
     f,
-    `${supportBase()}/eve/v1/session/${args.supportSessionId}/stream?startIndex=0&replayOnly=1`,
+    `${supportBase()}/eve/v1/session/${args.supportSessionId}/stream?startIndex=0&replayOnly=1&streamVersion=26`,
     headers,
   );
 
@@ -78,7 +78,7 @@ export async function sendApprovedReply(args: {
   if (!res.ok) throw new Error(`support reply post failed: ${res.status}`);
   await res.body?.cancel();
   // Drain the turn so failures surface here rather than silently in the log.
-  const stream = await f(`${supportBase()}/eve/v1/session/${args.supportSessionId}/stream?startIndex=${pastCount}`, { headers });
+  const stream = await f(`${supportBase()}/eve/v1/session/${args.supportSessionId}/stream?startIndex=${pastCount}&streamVersion=26`, { headers });
   if (!stream.ok || !stream.body) throw new Error(`support reply stream failed: ${stream.status}`);
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";

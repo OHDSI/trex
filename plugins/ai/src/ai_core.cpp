@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <unordered_set>
+#include <stdexcept>
 
 namespace llama_capi {
 
@@ -270,6 +271,7 @@ SimpleModelManager::SimpleModelManager(size_t memory_limit_mb, size_t max_contex
 }
 
 SimpleModelManager::~SimpleModelManager() {
+    StopBatchProcessor();
     background_cleanup_enabled_ = false;
     
     {
@@ -481,7 +483,11 @@ void SimpleModelManager::ResetMetrics() {
 }
 
 void SimpleModelManager::Cleanup() {
-    
+
+    // Stop the batch consumer first: it may be inside Generate() using a model
+    // that is freed below.
+    StopBatchProcessor();
+
     background_cleanup_enabled_ = false;
     
     
@@ -1046,34 +1052,150 @@ void llama_capi::SimpleModelManager::CleanupExpiredSessions() {
 
 std::string llama_capi::SimpleModelManager::SubmitBatchRequest(const std::string& model_name, const std::string& prompt, const llama_capi::GenerationParams& params) {
     std::lock_guard<std::mutex> lock(batch_mutex_);
-    
-    
-    std::string request_id = "batch_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    
+
+    size_t unfinished = batch_results_.size() - batch_finished_order_.size();
+    if (unfinished >= kMaxPendingBatchRequests) {
+        throw std::runtime_error("Batch queue full: " + std::to_string(unfinished) + " requests pending");
+    }
+
+    // Timestamp plus a sequence number: two submits within one clock tick
+    // must not collide.
+    std::string request_id = "batch_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+        "_" + std::to_string(++batch_seq_);
+
     llama_capi::BatchRequest request;
     request.request_id = request_id;
     request.model_name = model_name;
     request.prompt = prompt;
     request.params = params;
     request.submitted_at = std::chrono::steady_clock::now();
-    
+
+    llama_capi::BatchResult pending;
+    pending.request_id = request_id;
+    pending.status = "pending";
+    batch_results_[request_id] = std::move(pending);
+
     batch_queue_.push(std::move(request));
+
+    // Start the consumer lazily, so loading the extension does not spawn a
+    // thread, and so a Cleanup() that stopped it is undone by the next submit.
+    if (!batch_processor_.joinable()) {
+        batch_processor_ = std::thread(&SimpleModelManager::BatchProcessingTask, this, batch_worker_gen_);
+    }
     batch_cv_.notify_one();
-    
+
     return request_id;
+}
+
+void llama_capi::SimpleModelManager::FinishBatchRequestLocked(const std::string& request_id, llama_capi::BatchResult result) {
+    // Caller holds batch_mutex_.
+    auto it = batch_results_.find(request_id);
+    if (it == batch_results_.end()) {
+        return;
+    }
+    result.request_id = request_id;
+    result.completed_at = std::chrono::steady_clock::now();
+    it->second = std::move(result);
+    batch_finished_order_.push_back(request_id);
+
+    while (batch_finished_order_.size() > kMaxBatchResults) {
+        batch_results_.erase(batch_finished_order_.front());
+        batch_finished_order_.pop_front();
+    }
+}
+
+void llama_capi::SimpleModelManager::BatchProcessingTask(uint64_t generation) {
+    while (true) {
+        llama_capi::BatchRequest request;
+        {
+            // A worker exits once StopBatchProcessor bumps the generation, even
+            // if a later submit has already started its replacement.
+            std::unique_lock<std::mutex> lock(batch_mutex_);
+            batch_cv_.wait(lock, [this, generation] {
+                return batch_worker_gen_ != generation || !batch_queue_.empty();
+            });
+            if (batch_worker_gen_ != generation) {
+                return;
+            }
+            request = std::move(batch_queue_.front());
+            batch_queue_.pop();
+            auto it = batch_results_.find(request.request_id);
+            if (it != batch_results_.end()) {
+                it->second.status = "running";
+            }
+        }
+
+        llama_capi::BatchResult result;
+        auto started = std::chrono::steady_clock::now();
+        try {
+            if (!IsModelLoaded(request.model_name)) {
+                result.status = "error";
+                result.error_message = "Model not found: " + request.model_name;
+            } else {
+                // Same inference path as trex_ai_generate.
+                std::string response = Generate(request.model_name, request.prompt, request.params);
+                static const std::string kErrorPrefix = "Error: ";
+                if (response.compare(0, kErrorPrefix.size(), kErrorPrefix) == 0) {
+                    result.status = "error";
+                    result.error_message = response.substr(kErrorPrefix.size());
+                } else {
+                    result.status = "done";
+                    result.success = true;
+                    result.response = std::move(response);
+                }
+            }
+        } catch (const std::exception& e) {
+            result.status = "error";
+            result.error_message = e.what();
+        } catch (...) {
+            result.status = "error";
+            result.error_message = "Unknown error during batch processing";
+        }
+        result.processing_time_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
+
+        std::lock_guard<std::mutex> lock(batch_mutex_);
+        FinishBatchRequestLocked(request.request_id, std::move(result));
+    }
+}
+
+void llama_capi::SimpleModelManager::StopBatchProcessor() {
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> lock(batch_mutex_);
+        ++batch_worker_gen_;
+        worker = std::move(batch_processor_);
+    }
+    batch_cv_.notify_all();
+    // Waits for an in-flight Generate (bounded by max_tokens) to finish, so the
+    // caller can safely free models afterwards.
+    if (worker.joinable()) {
+        worker.join();
+    }
+
+    std::lock_guard<std::mutex> lock(batch_mutex_);
+    while (!batch_queue_.empty()) {
+        llama_capi::BatchResult cancelled;
+        cancelled.status = "error";
+        cancelled.error_message = "Cancelled: batch processor stopped";
+        FinishBatchRequestLocked(batch_queue_.front().request_id, std::move(cancelled));
+        batch_queue_.pop();
+    }
 }
 
 llama_capi::BatchResult llama_capi::SimpleModelManager::GetBatchResult(const std::string& request_id) {
     std::lock_guard<std::mutex> lock(batch_mutex_);
-    
+
     auto it = batch_results_.find(request_id);
     if (it != batch_results_.end()) {
         return it->second;
     }
-    
-    
+
     llama_capi::BatchResult result;
     result.request_id = request_id;
+    result.status = "not_found";
     result.success = false;
     result.error_message = "Request not found";
     return result;

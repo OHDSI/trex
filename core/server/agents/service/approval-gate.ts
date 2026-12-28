@@ -7,8 +7,10 @@
 // than a second copy that can drift on what "gated" means.
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
-import { DEFAULT_ESCALATE_LIST, type EscalateList, resolveApproval } from "./approval-policy.ts";
-import { coarseScopeKey } from "./scope-key.ts";
+import { DEFAULT_ESCALATE_LIST, type EscalateList, matchEscalate, resolveApproval } from "./approval-policy.ts";
+import { autoReview, type AutoReviewStore, type GenerateFn, type ReviewContext, READ_ONLY_RULE, rootUserMessages } from "./auto-review.ts";
+import { readOnlyCommandToRun } from "./read-only-command.ts";
+import { coarseScopeKey, legacyScopeKey } from "./scope-key.ts";
 
 // Exported for tests. An explicit approvalPollMs stays flat (tests depend on a
 // deterministic cadence); the default doubles to a 5s ceiling, cutting a
@@ -46,13 +48,57 @@ export interface ApprovalGateOpts {
   // See approval-policy.ts's ApprovalPolicyInput.approverReachable. Absent is
   // "no approver", so an unwired caller keeps denying hard-tier calls.
   approverReachable?: boolean;
+  // ToolDef needsApproval "human": always a person's decision. Bypasses sticky
+  // consent and the auto-mode reviewer — an LLM approving a plan on the team's
+  // behalf is exactly what such a gate exists to prevent.
+  humanOnly?: boolean;
   escalate?: EscalateList;
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
   // An aborted turn stops waiting for a decision that can no longer drive
-  // anything. Unused by authoredTool (whose execute has no signal); the
+  // anything. authoredTool passes the abortSignal ai hands its execute; the
   // engine path passes the turn's.
   signal?: AbortSignal;
+  // Auto mode (auto-review.ts): with approvalMode "auto" and a reviewer, a
+  // gate is put to the reviewer before any human is asked.
+  approvalMode?: "ask" | "auto";
+  // Shown to the auto-mode reviewer (auto-review.ts's buildReviewInput).
+  toolDescription?: string;
+  // Called when a rule, not a person or the reviewer, allowed the call, with
+  // the input to run in its place (read-only-command.ts's readOnlyCommandToRun).
+  onRuleAllowed?: (inputToRun: Record<string, unknown>) => void;
+  // Where the agent works and where its own skills live, also for the
+  // reviewer: a write inside the workspace or its scratch directory is the
+  // project's own, and a skill script the command runs is shown to it.
+  reviewContext?: ReviewContext;
+  reviewer?: {
+    generate: GenerateFn;
+    store: AutoReviewStore & Pick<AgentStore, "recordAutoReview"> & {
+      getSession(id: string): Promise<{ parent_session_id?: string | null } | null>;
+      getApprovalMode?(id: string): Promise<"ask" | "auto">;
+    };
+  };
+}
+
+// Sessions nest this deep at most before the walk gives up.
+const MAX_SESSION_DEPTH = 16;
+
+// The session at the top of `sessionId`'s parent chain: the conversation a
+// person is actually in. A broken chain (a missing session, a cycle, too
+// deep) stops at the last session found, still marked a child.
+async function rootSessionOf(
+  store: { getSession(id: string): Promise<{ parent_session_id?: string | null } | null> },
+  sessionId: string,
+): Promise<{ id: string; isChild: boolean }> {
+  let id = sessionId;
+  const seen = new Set([id]);
+  for (let depth = 0; depth < MAX_SESSION_DEPTH; depth++) {
+    const parent = (await store.getSession(id))?.parent_session_id;
+    if (!parent || seen.has(parent)) break;
+    seen.add(parent);
+    id = parent;
+  }
+  return { id, isChild: id !== sessionId };
 }
 
 // `null` means the call may proceed; `{ error }` is the refusal to hand back
@@ -65,7 +111,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
   // consent to look up and always goes through the per-call approval
   // flow below, same as when there is no sticky consent at all.
   let consent: "always" | "never" | null = null;
-  if (store && userId && plugin && agentName) {
+  if (store && userId && plugin && agentName && !o.humanOnly) {
     consent = await store.getToolConsent(userId, plugin, agentName, toolName, scopeKey);
     if (consent === null) {
       // A stored row is matched by EXACT scope_key (store.ts's getToolConsent),
@@ -74,10 +120,14 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
       // refusal refusing; an `always` is deliberately NOT honoured, because a
       // grant on `git` never covered `git push` and must not silently widen
       // into it. Fail-safe in both directions, so no rows need deleting.
-      const coarse = coarseScopeKey(scopeKey);
-      if (coarse !== undefined) {
-        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, coarse);
-        if (prior === "never") consent = "never";
+      const legacy = legacyScopeKey(toolName, input, scopeKey);
+      const older = [coarseScopeKey(scopeKey), legacy, legacy && coarseScopeKey(legacy)];
+      for (const key of new Set(older.filter((k): k is string => !!k))) {
+        const prior = await store.getToolConsent(userId, plugin, agentName, toolName, key);
+        if (prior === "never") {
+          consent = "never";
+          break;
+        }
       }
     }
   }
@@ -88,6 +138,7 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
     unattended: o.unattended === true,
     channelBound: o.channelBound === true,
     approverReachable: o.approverReachable === true,
+    humanOnly: o.humanOnly === true,
     escalate: o.escalate ?? DEFAULT_ESCALATE_LIST,
   });
   if (verdict.outcome === "deny") {
@@ -98,6 +149,57 @@ export async function runApprovalGate(o: ApprovalGateOpts): Promise<{ error: str
   if (verdict.outcome === "gate") {
     if (!store || !turnId || !emit) {
       return { error: "approval required — use the session API" };
+    }
+    const reviewStore = o.reviewer?.store;
+    const root = reviewStore ? await rootSessionOf(reviewStore, o.sessionId) : undefined;
+    // The mode as it is NOW, on the root session (a child follows the
+    // conversation that started it): the owner switching auto off reaches a
+    // running turn and its running children at their next gate. The value
+    // read at turn start is the fallback for a store that cannot say.
+    let mode = o.approvalMode;
+    if (reviewStore?.getApprovalMode && root) {
+      mode = await reviewStore.getApprovalMode(root.id).catch((e) => {
+        console.error(`agents: reading the approval mode of ${root.id} failed (asking a human):`, e);
+        return "ask" as const;
+      });
+    }
+    if (mode === "auto" && !o.humanOnly && o.reviewer && reviewStore && root) {
+      const decision = await autoReview({
+        toolName,
+        toolDescription: o.toolDescription,
+        input,
+        tier: matchEscalate(o.escalate ?? DEFAULT_ESCALATE_LIST, toolName, scopeKey),
+        sessionId: o.sessionId,
+        turnId,
+        store: reviewStore,
+        generate: o.reviewer.generate,
+        isChild: root.isChild,
+        rootUserMessages: root.isChild ? rootUserMessages(await reviewStore.getHistory(root.id)) : undefined,
+        context: o.reviewContext,
+        signal: o.signal,
+      });
+      // A turn aborted while its action was under review runs nothing and
+      // asks no one.
+      if (decision.kind === "aborted" || o.signal?.aborted) return { error: "turn aborted" };
+      if (decision.kind !== "ask") {
+        const { risk, authorization, rationale } = decision.review;
+        await reviewStore.recordAutoReview(
+          o.sessionId,
+          turnId,
+          toolName,
+          input,
+          scopeKey,
+          decision.kind === "allow" ? "approve" : "deny",
+          { risk, authorization, rationale, ...(decision.kind === "allow" && decision.rule ? { rule: decision.rule } : {}) },
+        );
+        if (decision.kind !== "allow") return { error: decision.message };
+        if (decision.rule === READ_ONLY_RULE) {
+          const { command } = input as { command: string };
+          o.onRuleAllowed?.({ ...(input as Record<string, unknown>), command: readOnlyCommandToRun(command) });
+        }
+        return null;
+      }
+      // "ask": the reviewer could not or should not decide; a human does.
     }
     const requestId = await store.createApproval(o.sessionId, turnId, toolName, input, scopeKey);
     emit({

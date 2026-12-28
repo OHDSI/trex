@@ -1,21 +1,13 @@
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::handlers::crud;
 use crate::query_executor::{QueryResult, RequestConn};
 use crate::schema::sql_builder;
 use crate::state::AppState;
 
 /// Stamp id and meta (versionId, lastUpdated) on a resource object used by upsert.
 pub fn stamp_upsert_meta(resource: &mut Value, id: &str, version: i64, now: &str) {
-    if let Some(obj) = resource.as_object_mut() {
-        obj.insert("id".to_string(), Value::String(id.to_string()));
-        obj.insert(
-            "meta".to_string(),
-            json!({
-                "versionId": version.to_string(),
-                "lastUpdated": now
-            }),
-        );
-    }
+    crud::stamp_resource_meta(resource, id, version, now);
 }
 
 /// Build the parameterized INSERT into `_history` used by the upsert path.
@@ -126,6 +118,9 @@ async fn upsert_resource_inner(
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
+    if !is_new {
+        crud::retain_stored_meta(resource, &current_raw);
+    }
     stamp_upsert_meta(resource, id, new_version, &now);
 
     let raw_json = serde_json::to_string(&resource)

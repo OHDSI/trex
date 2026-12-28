@@ -87,15 +87,17 @@ Deno.test("channel profile with no ai_rules asserts no tech stack at all", () =>
 Deno.test("channel profile prompt carries the knowledge base block's distinguishing text", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
-  assertStringIncludes(prompt, "mcp__kb__KBSearch");
-  assertStringIncludes(prompt, "Prefer the knowledge base over web search for trex, OHDSI/OMOP/Strategus, and d2e questions");
+  assertStringIncludes(prompt, "`KBSearch`");
+  assertStringIncludes(prompt, "For trex, d2e and OHDSI/OMOP/Strategus questions, prefer the knowledge base over the web");
 });
 
 Deno.test("channel profile prompt carries the tool-calling and development-workflow guidance", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
   assertStringIncludes(prompt, "<tool_calling>");
-  assertStringIncludes(prompt, "<tool_calling_best_practices>");
+  assertStringIncludes(prompt, "<autonomy>");
+  assertStringIncludes(prompt, "<approval_review>");
+  assertStringIncludes(prompt, "<final_answer>");
   assertStringIncludes(prompt, "<file_editing_tool_selection>");
   assertStringIncludes(prompt, "<development_workflow>");
   assertStringIncludes(prompt, "<web_research>");
@@ -116,34 +118,43 @@ Deno.test("channel profile prompt still omits the preview-panel/iframe framing a
   assertEquals(prompt.includes("GenerateImage"), false);
 });
 
-// Composing the channel prompt from the shared blocks pulled in
-// DEVELOPMENT_WORKFLOW_BLOCK's step 2 ("Use `AskUserQuestion`
-// to ask...") and step 4 ("you must ask the user to interact with the
-// application"), both of which contradict <remote_channel_context>'s "Never
-// hand back instructions for the user to execute" — and fn-claude-code's `ask`
-// MCP server is registered unconditionally, so a channel turn that actually
-// called AskUserQuestion would burn its full 10-minute poll with nobody able
-// to answer. The override block must appear, and it must appear AFTER the
-// dev-workflow block's AskUserQuestion mention so recency favours it.
-Deno.test("channel profile prompt overrides the dev-workflow block's question-tool and user-interaction instructions", () => {
+// Nobody is at the keyboard on a channel turn: the question tool is withheld
+// (agent.ts filterTools) and the gated protocol says to put the question in the
+// reply. The ui-only <asking_the_user> block must not leak in and say otherwise,
+// and nothing may tell the coder to have someone interact with the app.
+Deno.test("channel profile prompt never steers the coder to a question tool or to the user's hands", () => {
   const channelProfile = resolveCoderProfile({ remoteChannel: true });
   const prompt = constructSystemPrompt("agent", undefined, undefined, channelProfile);
-  assertStringIncludes(prompt, "<channel_workflow_override>");
-  assertStringIncludes(prompt, "Never call `AskUserQuestion`");
-  assertStringIncludes(prompt, "Never ask anyone to click, run, submit, or otherwise interact with the app");
-
-  const devWorkflowIdx = prompt.indexOf("Use `AskUserQuestion` to ask 1-3 focused questions");
-  const overrideIdx = prompt.indexOf("<channel_workflow_override>");
-  assertEquals(devWorkflowIdx > -1, true);
-  assertEquals(overrideIdx > -1, true);
-  assertEquals(overrideIdx > devWorkflowIdx, true);
+  assertEquals(prompt.includes("AskUserQuestion"), false);
+  assertEquals(prompt.includes("<asking_the_user>"), false);
+  assertEquals(prompt.includes("ask the user to"), false);
+  assertStringIncludes(prompt, "don't wait on a question tool");
 });
 
-// The UI profile never sees prompts_channel.ts at all — this pins that the
-// override is channel-only, not a change to the shared block itself.
-Deno.test("ui profile prompt carries no channel-workflow override", () => {
+Deno.test("ui profile prompt keeps the question tool guidance", () => {
   const prompt = constructSystemPrompt("agent", undefined, undefined, uiProfile);
-  assertEquals(prompt.includes("<channel_workflow_override>"), false);
+  assertStringIncludes(prompt, "<asking_the_user>");
+  assertStringIncludes(prompt, "`AskUserQuestion`");
+});
+
+// Auto mode: a call the reviewer blocks must not be retried or routed around
+// (core/server/agents/service/auto-review.ts rejectionMessage). Both profiles
+// get the rule; the channel profile also says where the blocker is reported.
+Deno.test("both profiles tell the coder not to work around an approval-review block", () => {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  for (
+    const prompt of [
+      constructSystemPrompt("agent", undefined, undefined, uiProfile),
+      constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    ]
+  ) {
+    assertStringIncludes(prompt, "blocked by automatic approval review");
+    assertStringIncludes(prompt, "don't retry it");
+  }
+  assertStringIncludes(
+    constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    "an action blocked by automatic approval review goes in `blocked`",
+  );
 });
 
 // The reply contract's `triggers` attribute must name the SAME four labels,
@@ -157,4 +168,88 @@ Deno.test("channel profile reply contract names the same four FULL-track trigger
   for (const label of ["new subsystem", "schema change", "multiple components", "design space"]) {
     assertStringIncludes(prompt, label);
   }
+});
+
+// Edit has no "// ... existing code ..." support, and the edit tools report
+// what they changed, so the prompt must not claim the one or demand a re-read.
+Deno.test("file editing guidance steers multi-hunk edits to ApplyPatch and drops the re-read rule", () => {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  for (
+    const prompt of [
+      constructSystemPrompt("agent", undefined, undefined),
+      constructSystemPrompt("agent", undefined, undefined, channelProfile),
+    ]
+  ) {
+    assertStringIncludes(prompt, "`ApplyPatch`");
+    assertStringIncludes(prompt, "Do not re-read a file just to confirm an edit");
+    assertEquals(prompt.includes("existing code ..."), false);
+    assertEquals(prompt.includes("read the file to verify"), false);
+  }
+});
+
+// Codex-derived working rules. claw drives one coder for several people who
+// share a task branch, so every profile and engine must carry them: a rule
+// that only reaches the ui prompt (or only the ai-sdk tool blocks) does not
+// protect a teammate's push.
+function everyCoderPrompt(): Array<[string, string]> {
+  const channelProfile = resolveCoderProfile({ remoteChannel: true });
+  const out: Array<[string, string]> = [];
+  for (const engine of ["ai-sdk", "claude-code"] as const) {
+    out.push([`ui/${engine}`, constructSystemPrompt("agent", undefined, undefined, uiProfile, engine)]);
+    out.push([`channel/${engine}`, constructSystemPrompt("agent", undefined, undefined, channelProfile, engine)]);
+  }
+  return out;
+}
+
+Deno.test("every profile and engine carries the shared working rules once", () => {
+  const rules = [
+    'Never revert, overwrite or "clean up" changes you did not make', // others' changes
+    "if they conflict with the task, stop and say so", // conflict -> report, don't undo
+    "at the root cause", // scope
+    "mention unrelated bugs or failing tests", // scope: report, don't fix
+    "decisions you made without explicit guidance", // disclosure
+    "exactly one step in progress", // plan discipline
+    "never several at once",
+    '"keep going"', // self-check
+    "Default to ASCII", // encoding
+  ];
+  for (const [name, prompt] of everyCoderPrompt()) {
+    for (const rule of rules) {
+      assertEquals(prompt.split(rule).length - 1, 1, `${name}: expected "${rule}" exactly once`);
+    }
+  }
+});
+
+// The gated protocol stops after each step; the "keep going" check must not
+// push a planning or approval step into implementation.
+Deno.test("channel profile limits the keep-going check to the implement step", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }));
+  assertStringIncludes(prompt.replace(/\s+/g, " "), "keep-going check in <autonomy> applies only to an implement step");
+});
+
+// The facilitator relays the reply prose; the handoff line is for tooling.
+Deno.test("channel profile puts disclosures in the prose and leftovers in the handoff", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }));
+  const flat = prompt.replace(/\s+/g, " ");
+  assertStringIncludes(flat, "decisions made without the team's explicit guidance belong in the prose");
+  assertStringIncludes(flat, "Unrelated bugs or failing tests you left alone go in `remaining`");
+  assertStringIncludes(flat, "goes in `blocked` as what it was and why the task needs it; so do changes by others that conflict with the task");
+});
+
+// "keep going" inside a gated step must never mean starting the next step.
+Deno.test("channel profile scopes the keep-going check to within the current step", () => {
+  const prompt = constructSystemPrompt("agent", undefined, undefined, resolveCoderProfile({ remoteChannel: true }))
+    .replace(/\s+/g, " ");
+  assertStringIncludes(prompt, "only within the current step");
+});
+
+// The finishing skill must agree with "mention unrelated failing tests instead
+// of fixing them": failures this change caused block; pre-existing ones are
+// reported with evidence and do not.
+Deno.test("the finishing skill blocks only on failures this change caused", async () => {
+  const skill = (await Deno.readTextFile(new URL("../skills/finishing-a-development-branch/SKILL.md", import.meta.url)))
+    .replace(/\s+/g, " ");
+  assertStringIncludes(skill, "caused by this change");
+  assertStringIncludes(skill, "fail on the base");
+  assertEquals(skill.includes("Must fix before completing"), false);
 });

@@ -100,6 +100,16 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: "category",
+      label: "Agents",
+      items: [
+        "agents/overview",
+        "agents/configuration",
+        "agents/claw",
+        "agents/devx",
+      ],
+    },
+    {
+      type: "category",
       label: "APIs",
       items: [
         "apis/rest",

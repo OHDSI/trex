@@ -1,4 +1,4 @@
-name: d2e build plugin
+name: Trex CI and release
 
 on:
   workflow_dispatch:
@@ -10,26 +10,9 @@ on:
         options:
           - OHDSI/trex
       GIT_BRANCH_NAME:
-        default: develop
-        description: Enter BranchName / ReleaseTagName
-        required: true
+        description: Optional checkout override for a build-only run (unsigned, writes no caches)
+        required: false
         type: string
-      tag:
-        description: Enter tag for release
-        required: true
-        type: string
-      release:
-        description: Enter name for github release
-        required: true
-        type: string
-      prerelease:
-        type: boolean
-        default: true
-        required: true
-      overwrite:
-        type: boolean
-        default: true
-        required: true
       artifacttype:
         type: choice
         required: true
@@ -56,8 +39,8 @@ on:
 permissions: read-all
 
 concurrency:
-  group: plugin-ci-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: plugin-ci-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 # GitHub Actions cache budget (hard 10 GB per repository, LRU-evicted).
 # Measured entry sizes: runtime amd64 5.62 GB, runtime arm64 5.59 GB, every
@@ -71,13 +54,32 @@ concurrency:
 # the room from one of these two, not from thin air.
 
 env:
-  GIT_BRANCH_NAME: ${{ github.event.inputs.GIT_BRANCH_NAME || github.head_ref || github.ref_name }} # workflow_dispatch || pull_request || push
+  GIT_BRANCH_NAME: ${{ github.event.inputs.GIT_BRANCH_NAME || github.event.pull_request.head.sha || github.sha }} # workflow_dispatch || pull_request || push
   GIT_REPO_FULL_NAME: ${{ github.event.inputs.GIT_REPO_FULL_NAME || github.event.pull_request.head.repo.full_name || github.event.repository.full_name }} # workflow_dispatch || pull_request || push
   NPM_ARTIFACT_TYPE: ${{ github.event.inputs.artifacttype || 'OSS-develop'}}
+  # 'true' when a dispatch builds other sources than the ref it was started on.
+  # Such a run is build-only: it writes no shared cache and gets no signing key.
+  # A branch name always counts, since expressions compare names ignoring case.
+  SOURCE_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && ((github.event.inputs.GIT_BRANCH_NAME != '' && github.event.inputs.GIT_BRANCH_NAME != github.sha) || (github.event.inputs.GIT_REPO_FULL_NAME != '' && github.event.inputs.GIT_REPO_FULL_NAME != github.repository)) }}
 
 jobs:
 
+  release-config:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      channel: ${{ steps.tag.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts/release
+      - id: tag
+        if: github.repository == 'OHDSI/trex' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        run: python3 scripts/release/publish.py config >> "$GITHUB_OUTPUT"
+
   pick_runner:
+    needs: release-config
     runs-on: ubuntu-latest
     if: (github.ref_name == 'develop' || github.ref_name == 'main' || contains('release/', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) || ( github.event_name == 'pull_request' && !github.event.pull_request.draft ) # Should run if branch is develop/main/release/workflow_dispatch/tag and doesnt have a PR
     outputs:
@@ -249,6 +251,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22.x"
+      - name: Check notebook round trips
+        run: deno test --no-config --import-map plugins/notebook/test-imports.json plugins/notebook/serialization.test.ts
       - name: Install core/server node deps
         # The deno.json npm: imports (ai, @ai-sdk/*, edn-data) are declared in
         # package.json so plain npm ci materializes them — nodeModulesDir is
@@ -258,6 +262,35 @@ jobs:
         # loses its @types and setTimeout types shift to Node's Timeout — 22
         # typecheck errors that npm's layout doesn't produce.
         run: cd core/server && npm ci
+      - name: Claw release permissions and publication lifecycle
+        working-directory: core/server
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE claw_release_test'
+          CLAW_TEST_DATABASE_URL="${DATABASE_URL%/*}/claw_release_test" deno test --no-check --allow-all releases/
+      # Resolve Node type references from the npm ci directory (core/server),
+      # without inheriting core/ as Deno’s workspace root. Keep type checking on.
+      - name: Issue automation lifecycle
+        working-directory: core/server
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE triage_test'
+          TRIAGE_TEST_DATABASE_URL="${DATABASE_URL%/*}/triage_test" deno test --no-config --node-modules-dir=manual --import-map deno.json --allow-all triage/
+      - name: Verify realtime channels, replication and subscription lifecycle
+        working-directory: core/server
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:55473/postgres
+          TREX_REALTIME_MULTI_REPLICA: "true"
+        run: |
+          docker run -d --name trex-realtime-test -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55473:5432 postgres:16 -c wal_level=logical
+          trap 'docker stop trex-realtime-test' EXIT
+          for i in {1..30}; do
+            if pg_isready -d "$DATABASE_URL"; then break; fi
+            sleep 1
+          done
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;'
+          for migration in realtime/migrations/V*.sql; do
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          deno test --no-check --allow-all realtime/
       - name: Prepare test database (trexdb schema, memory import-state table, agents schema)
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -274,6 +307,14 @@ jobs:
           for f in $(ls core/server/agents/migrations/V*.sql | sort -V); do
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+      - name: Database credentials (live DB, every core migration)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE credential_test'
+          export CREDENTIAL_TEST_DATABASE_URL="${DATABASE_URL%/*}/credential_test"
+          for f in $(ls core/schema/V*.sql | sort -V); do
+            psql "$CREDENTIAL_TEST_DATABASE_URL" -q -1 -v ON_ERROR_STOP=1 -f "$f"
+          done
+          cd core/server && deno test --no-check --allow-all lib/database-credential.test.ts
       # --no-check like the gbrain-worker/claw legs below: the deno workspace
       # root is core/ (its deno.json declares the workspace, so its
       # nodeModulesDir wins) and TYPE-REFERENCE directives from npm packages
@@ -302,8 +343,8 @@ jobs:
       # defect a tests-excluded gate keeps missing.
       - name: core/server type check (agents runtime)
         run: cd core/server && deno check agents/
-      - name: core/server tests (agents, plugin loader, memory importer, d2e-compat)
-        run: cd core/server && deno test --no-check --allow-all agents/ plugin/ memory/importer.test.ts d2e-compat/ webapi-native.test.ts
+      - name: core/server tests (agents, plugin loader, memory importer, d2e-compat, edge functions)
+        run: cd core/server && deno test --no-check --allow-all agents/ plugin/ lib/ memory/importer.test.ts d2e-compat/ webapi-native.test.ts edge-functions.test.ts
       # The gbrain worker suite runs under its OWN import map (gbrain/ alias +
       # npm: pins) — it is not a member of the core deno workspace, so it
       # cannot run under core/server/deno.json (see gbrain-worker/deno.json).
@@ -322,6 +363,8 @@ jobs:
       # env-set and env-unset paths, and CI has no real devx user to loop back to.
       - name: d2esupport plugin tests
         run: deno test --no-check --allow-all --import-map plugins/d2esupport/importmap.json --node-modules-dir=auto plugins/d2esupport/
+      - name: Triage plugin tests
+        run: deno test --no-check --allow-all --import-map plugins/triage/importmap.json --node-modules-dir=auto plugins/triage/
       # concept-mapping: same authoring/test-only import map pattern. Tests use
       # an in-process PGlite database, so no Postgres service is needed.
       - name: concept-mapping plugin tests
@@ -480,6 +523,7 @@ jobs:
                    auth/email-case.test.ts \
                    auth/engine-users.test.ts \
                    auth/revoke-on-retire.test.ts \
+                   auth/trexdb-grants.test.ts \
                    auth/v17-migration.test.ts \
                    auth/oidc/import-signing-key.test.ts \
                    auth/oidc/custom-claims.test.ts \
@@ -516,7 +560,7 @@ jobs:
           done
 
   build:
-    needs: [pick_runner]
+    needs: [pick_runner, release-config]
     # PR builds run only for same-repo PRs. Fork PRs are excluded — they'd otherwise check out
     # untrusted code (via the `repository:` input below), which runs prepack/prepublish lifecycle
     # scripts during `npm pack` and compiles attacker-controlled Rust/TS during the build.
@@ -524,6 +568,8 @@ jobs:
       (github.ref_name == 'develop' || github.ref_name == 'main' || contains('release', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
       || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
 
+    outputs:
+      count: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
@@ -534,6 +580,7 @@ jobs:
           - PKGPATH: ./plugins/atlas
             RUNNER: ubuntu-24.04
           - PKGPATH: ./plugins/hana
+          - PKGPATH: ./plugins/sqlrender
           - PKGPATH: ./plugins/ai
             RUNNER: ubuntu-24.04
           - PKGPATH: ./plugins/pgwire
@@ -572,6 +619,7 @@ jobs:
             EXCLUDE_FROM_IMAGE: true
           - PKGPATH: ./plugins/claw
           - PKGPATH: ./plugins/d2esupport
+          - PKGPATH: ./plugins/triage
           - PKGPATH: ./plugins/concept-mapping
 
     runs-on: ${{ matrix.RUNNER || needs.pick_runner.outputs.random_runner }}
@@ -642,12 +690,9 @@ jobs:
       - name: Update version
         run: |
           cd ${{ matrix.PKGPATH }}
-          if [[ $GITHUB_EVENT_NAME == 'workflow_dispatch' ]]; then
-            RELEASE_VERSION=${{ github.event.inputs.tag }}
-            jq --arg v $RELEASE_VERSION '.version=$v' package.json > tmppkg; mv tmppkg package.json
-          elif [[ $GITHUB_REF == refs/tags/v* ]]; then
-            RELEASE_VERSION="${GITHUB_REF#refs/tags/v}"
-            jq --arg v "$RELEASE_VERSION" '.version=$v' package.json > tmppkg; mv tmppkg package.json
+          if [[ -n "${{ needs.release-config.outputs.version }}" ]]; then
+            jq --arg v "${{ needs.release-config.outputs.version }}" '.version = $v' package.json > tmppkg
+            mv tmppkg package.json
           else
             jq --arg v "-$(date +%s)-$GITHUB_SHA" '.version+=$v' package.json > tmppkg; mv tmppkg package.json
           fi
@@ -657,7 +702,7 @@ jobs:
       - uses: ./.github/actions/setup-libtrexsql
         if: matrix.PKGPATH == './plugins/bao'
         with:
-          version: v2.0.0-trex.6
+          version: v2.0.0-trex.7
       - name: Build bao native library
         if: matrix.PKGPATH == './plugins/bao'
         run: |
@@ -685,10 +730,10 @@ jobs:
           sudo curl -sL https://raw.githubusercontent.com/technomancy/leiningen/2.12.0/bin/lein -o /usr/local/bin/lein
           sudo chmod +x /usr/local/bin/lein
           lein version
-      - name: Test JDBC session reuse and WebAPI concept search
+      - name: Test JDBC session reuse, WebAPI concept search and endpoint access
         if: matrix.PKGPATH == './plugins/bao'
         working-directory: plugins/bao/java
-        run: lein test trexsql.jdbc-session-pool-test trexsql.webapi.hana-search-test trexsql.webapi.concept-search-filter-test
+        run: lein test trexsql.jdbc-session-pool-test trexsql.webapi.hana-search-test trexsql.webapi.concept-search-filter-test trexsql.access-test trexsql.study-test trexsql.webapi.security-disabled-test
         env:
           LD_LIBRARY_PATH: /tmp/trexsql
           TREX_EXTENSIONS: none
@@ -732,7 +777,9 @@ jobs:
       # develop's entries -- leaving the repo with *zero* reusable caches and
       # every Rust plugin compiling cold on every run. Branches restore from
       # develop via restore-keys, which is where the reuse actually comes from.
+      # Tag builds are released, so they build from source only.
       - name: Restore build cache
+        if: github.ref_type != 'tag'
         uses: actions/cache/restore@v4
         id: build-cache
         with:
@@ -748,13 +795,13 @@ jobs:
       # overcommitted the 10 GB quota by ~6 GB, so nothing survived and the one
       # entry that pays for itself (runtime, ~5.6 GB) was evicted every run.
       - name: Rust build cache
-        if: ${{ matrix.RUST_CACHE == true }}
+        if: ${{ matrix.RUST_CACHE == true && github.ref_type != 'tag' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ matrix.PKGPATH }}
           cache-on-failure: "true"
           # Same single-writer rule as the build cache above.
-          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ env.SOURCE_OVERRIDE != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
       - name: Configure @trex publish registry
         uses: actions/setup-node@v4
         with:
@@ -782,17 +829,29 @@ jobs:
           node-version: ${{ matrix.NODE_VERSION || '20.x' }}
           registry-url: "https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/ms/npm/registry/"
           scope: "@data2evidence"
+      # Install first. The sibling packages in this release are not in the registry yet.
+      - name: Pin launcher dependencies for distribution
+        if: needs.release-config.outputs.version != '' && matrix.PKGPATH == './plugins/bao'
+        working-directory: plugins/bao
+        env:
+          VERSION: ${{ needs.release-config.outputs.version }}
+        run: |
+          jq --arg v "$VERSION" '.dependencies |= with_entries(
+            if (.key | startswith("@trex/")) then .value = $v else . end
+          )' package.json > tmppkg
+          mv tmppkg package.json
+          (cd java && lein change version set "\"$VERSION\"")
       - name: Pack
         env:
           CI: true
-          DUCKDB_EXTENSION_SIGNING_KEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_KEY }}
+          DUCKDB_EXTENSION_SIGNING_KEY: ${{ env.SOURCE_OVERRIDE != 'true' && secrets.DUCKDB_EXTENSION_SIGNING_KEY || '' }}
         run: |
           cd ${{ matrix.PKGPATH }}
           npm pack
       # Counterpart to the restore above: only develop/main publish cache entries,
       # so PR runs can never evict the entries every branch restores from.
       - name: Save build cache
-        if: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.build-cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.SOURCE_OVERRIDE != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -807,7 +866,7 @@ jobs:
           # artifact. Web/docs/notebook/cli/runtime/bao publish other shapes;
           # everything else is a DuckDB extension and must ship a .trex.
           case "${{ matrix.PKGPATH }}" in
-            ./plugins/web|./plugins/docs|./plugins/notebook|./plugins/cli|./plugins/runtime|./plugins/bao|./plugins/pg-meta|./plugins/studio|./plugins/devx|./plugins/claw|./plugins/d2esupport|./plugins/concept-mapping)
+            ./plugins/web|./plugins/docs|./plugins/notebook|./plugins/cli|./plugins/runtime|./plugins/bao|./plugins/pg-meta|./plugins/studio|./plugins/devx|./plugins/claw|./plugins/d2esupport|./plugins/triage|./plugins/concept-mapping)
               echo "skip — non-extension plugin"
               ;;
             *)
@@ -829,30 +888,14 @@ jobs:
       # Rust unit tests run in coverage.yml (rust-unit-coverage matrix); sqllogic
       # tests run in integration-tests.yml. Running them here would force a debug
       # rebuild inside this release-flavor job for no added signal.
-      - name: Publish
-        # Publish only from the canonical OHDSI/trex repository on develop or main.
-        # Forks and feature branches build + verify but do not push to the registry.
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
-        env:
-          CI: true
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_PROJECT_TOKEN }}
-        run: |
-          cd ${{ matrix.PKGPATH }}
-          TARBALL=$(ls -t *.tgz | head -1)
-          # Builds that are not a tag or a workflow_dispatch release stamp a
-          # prerelease version (see "Update version"). npm 10 published those to
-          # `latest` by default, but npm >= 11.6 refuses a prerelease without an
-          # explicit dist-tag, so the studio leg — the only one pinned to 11.6 —
-          # failed on develop while every other plugin succeeded. Pass the tag
-          # explicitly so the result no longer depends on the npm in PATH.
-          VERSION=$(node -p "require('./package.json').version")
-          case "$VERSION" in
-            *-*) TAG_ARGS=(--tag latest) ;;
-            *)   TAG_ARGS=() ;;
-          esac
-          # Publish the already-built tarball — prepack already ran during npm pack.
-          # Use --ignore-scripts to avoid re-running prepack (and re-building) here.
-          npm publish "$TARBALL" --ignore-scripts "${TAG_ARGS[@]}"
+      - name: Stage the packed plugin
+        if: needs.release-config.outputs.version != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ strategy.job-index }}
+          path: ${{ matrix.PKGPATH }}/*.tgz
+          if-no-files-found: error
+          compression-level: 0
       - name: Extract extension name
         id: extname
         run: echo "name=$(basename ${{ matrix.PKGPATH }})" >> "$GITHUB_OUTPUT"
@@ -861,7 +904,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Plugins with EXCLUDE_FROM_IMAGE: true upload as dx-* so the
-          # build-docker / create-release jobs' `ext-*-amd64` download pattern
+          # build-docker job's `ext-*-amd64` download pattern
           # skips them (keeps devx-ext out of the default trex image). The
           # previous condition `matrix.BUNDLE_IN_IMAGE == false` matched
           # null (unset) too, which had silently dropped EVERY x64 artifact
@@ -874,11 +917,14 @@ jobs:
     needs: [pick_runner]
     if: github.ref_name == 'develop' || github.ref_name == 'main' || contains('release', github.ref_name) || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
 
+    outputs:
+      count: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - PKGPATH: ./plugins/hana
+          - PKGPATH: ./plugins/sqlrender
           - PKGPATH: ./plugins/pgwire
           - PKGPATH: ./plugins/hades
           - PKGPATH: ./plugins/cache
@@ -920,7 +966,7 @@ jobs:
           - PKGPATH: ./plugins/runtime
             SWAP: true
             CARGO_BUILD_JOBS: 4
-            PREBUILD: "sudo apt-get update && sudo apt-get install -y curl unzip clang libclang-dev libopenblas-dev libglib2.0-dev && curl -L -O https://github.com/p-hoffmann/trexsql-rs/releases/download/v2.0.0-trex.6/libtrexsql-linux-arm64.zip && unzip -o libtrexsql-linux-arm64.zip && sudo cp duckdb.h /usr/local/include/ && sudo cp libtrexsql.so /usr/local/lib/ && sudo ldconfig"
+            PREBUILD: "sudo apt-get update && sudo apt-get install -y curl unzip clang libclang-dev libopenblas-dev libglib2.0-dev && curl -L -O https://github.com/p-hoffmann/trexsql-rs/releases/download/v2.0.0-trex.7/libtrexsql-linux-arm64.zip && unzip -o libtrexsql-linux-arm64.zip && sudo cp duckdb.h /usr/local/include/ && sudo cp libtrexsql.so /usr/local/lib/ && sudo ldconfig"
 
     runs-on: ubuntu-24.04-arm
 
@@ -988,9 +1034,10 @@ jobs:
 
       # build-arm had no caching at all, so every arm64 plugin compiled cold on
       # every develop push (runtime ~18 min, db ~10 min). This job only runs on
-      # develop/main/release/dispatch/tags -- never on PRs -- so it is always a
-      # legitimate cache writer and needs no save-if gate.
+      # develop/main/release/dispatch/tags -- never on PRs -- so only tags and
+      # source overrides are kept from writing the cache.
       - name: Restore build cache (arm64)
+        if: github.ref_type != 'tag'
         uses: actions/cache/restore@v4
         id: build-cache-arm
         with:
@@ -1038,7 +1085,7 @@ jobs:
           mv build/release/extension/*/*.trex . 2>/dev/null || true
 
       - name: Save build cache (arm64)
-        if: ${{ steps.build-cache-arm.outputs.cache-hit != 'true' }}
+        if: ${{ env.SOURCE_OVERRIDE != 'true' && github.ref_type != 'tag' && steps.build-cache-arm.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -1056,7 +1103,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Mirror the amd64 job: EXCLUDE_FROM_IMAGE plugins upload as dx-* so
-          # the create-release / build-docker `ext-*-arm64` pattern skips them.
+          # the build-docker `ext-*-arm64` pattern skips them.
           name: ${{ matrix.EXCLUDE_FROM_IMAGE && format('dx-{0}-arm64', steps.extname.outputs.name) || format('ext-{0}-arm64', steps.extname.outputs.name) }}
           path: ${{ matrix.PKGPATH }}/*.trex
           retention-days: 7
@@ -1165,7 +1212,7 @@ jobs:
       # because gha cache is charged against the same 10 GB Actions cache quota
       # the Rust caches already contend for.
       - name: Log in to GHCR (build cache)
-        if: github.repository == 'OHDSI/trex'
+        if: github.repository == 'OHDSI/trex' && env.SOURCE_OVERRIDE != 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -1177,9 +1224,12 @@ jobs:
         run: |
           # cache-from is best-effort: a missing/unauthorized ref just warns and
           # builds cold. Only develop/main publish, so PR runs cannot poison it.
-          CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          CACHE_ARGS=""
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             CACHE_ARGS="$CACHE_ARGS --cache-to type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
           fi
           docker buildx build \
@@ -1195,9 +1245,12 @@ jobs:
           CACHE_REF: ghcr.io/ohdsi/trex-buildcache:webapi-smoke-${{ matrix.arch }}
         run: |
           # The smoke image compiles its own Rust engine stage; same cache rules.
-          CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          CACHE_ARGS=""
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            CACHE_ARGS="--cache-from type=registry,ref=${CACHE_REF}"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             CACHE_ARGS="$CACHE_ARGS --cache-to type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
           fi
           docker buildx build $CACHE_ARGS --load \
@@ -1246,107 +1299,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  create-release:
-    # build-webapi-native is a need for ordering (so its .so artifact exists), but
-    # the release is best-effort on it: a flaky heavy GraalVM build must not block
-    # publishing the other ~20 plugins. always() + explicit build/build-arm success
-    # gates preserve the original "release only if the plugin builds passed" rule.
-    needs: [build, build-arm, build-webapi-native]
-    # Releases only from canonical repo: workflow_dispatch on develop/main, or any pushed v* tag.
-    if: |
-      always()
-      && needs.build.result == 'success'
-      && needs.build-arm.result == 'success'
-      && github.repository == 'OHDSI/trex'
-      && (
-        (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' && (github.ref_name == 'develop' || github.ref_name == 'main'))
-        || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-      )
-    runs-on: ubuntu-latest
+  release-cli:
+    needs: release-config
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/cli-release.yml
     permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout_3
-        continue-on-error: true
-        with:
-          ref: ${{ env.GIT_BRANCH_NAME }}
-          # The dispatch ref is attacker-choosable, so this checkout must not leave
-          # the job's credential on disk for the code it just fetched.
-          persist-credentials: false
-          repository: ${{ env.GIT_REPO_FULL_NAME }}
-      - if: steps.checkout_3.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.GIT_BRANCH_NAME }}
-          # The dispatch ref is attacker-choosable, so this checkout must not leave
-          # the job's credential on disk for the code it just fetched.
-          persist-credentials: false
-          repository: ${{ env.GIT_REPO_FULL_NAME }}
-      - name: Download amd64 extension artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ext-*-amd64
-          path: release-assets/amd64/
-          merge-multiple: true
-      - name: Download arm64 extension artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ext-*-arm64
-          path: release-assets/arm64/
-          merge-multiple: true
-        continue-on-error: true
-      - name: Download webapi native lib artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: webapi-native-*
-          path: release-assets/native/
-          merge-multiple: true
-        continue-on-error: true
-      - name: Prepare release assets
-        run: |
-          mkdir -p release-assets/final
-          for f in release-assets/amd64/*.trex; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "${f%.trex}")-linux-amd64.trex"
-          done
-          for f in release-assets/arm64/*.trex; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "${f%.trex}")-linux-arm64.trex"
-          done
-          # libwebapi-native-<arch>.so — companion lib the webapi.trex shim dlopens.
-          for f in release-assets/native/libwebapi-native-*.so; do
-            [ -f "$f" ] && cp "$f" "release-assets/final/$(basename "$f")"
-          done
-          ls -la release-assets/final/
-      - name: Resolve release metadata
-        id: relmeta
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-            echo "name=${{ github.event.inputs.release }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=${{ github.event.inputs.prerelease }}" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "name=$TAG" >> "$GITHUB_OUTPUT"
-            # Tags containing a hyphen (e.g. v1.0.0-beta.1) are treated as prereleases.
-            if [[ "$TAG" == *-* ]]; then
-              echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.relmeta.outputs.tag }}
-          name: ${{ steps.relmeta.outputs.name }}
-          prerelease: ${{ steps.relmeta.outputs.prerelease }}
-          files: |
-            release-assets/final/*.trex
-            release-assets/final/*.so
-          fail_on_unmatched_files: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      contents: read
+
+  release-jar:
+    needs: [release-config, build]
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/trexsql-jar.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ needs.release-config.outputs.version }}
+
+  release-docs:
+    needs: release-config
+    if: needs.release-config.outputs.version != ''
+    uses: ./.github/workflows/docs.yml
+    permissions:
+      contents: read
 
   # Decide the docker build matrix. Multi-arch (amd64 + arm64) only when build-arm
   # ran (develop/main/release/dispatch/tags) — an arm64 image needs the arm64
@@ -1357,20 +1331,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
-      multiarch: ${{ steps.set.outputs.multiarch }}
     steps:
       - id: set
         run: |
           if [ "${{ needs.build-arm.result }}" = "success" ]; then
             echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
-            echo "multiarch=true" >> "$GITHUB_OUTPUT"
           else
             echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
-            echo "multiarch=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-docker:
-    needs: [build, build-arm, build-webapi-native, docker-matrix]
+    needs: [release-config, build, build-arm, build-webapi-native, docker-matrix]
     if: always() && needs.build.result == 'success' && (needs.build-arm.result == 'success' || needs.build-arm.result == 'skipped')
     strategy:
       fail-fast: false
@@ -1477,7 +1448,7 @@ jobs:
           buildkitd-flags: --allow-insecure-entitlement network.host
 
       - name: Log in to GHCR (build cache)
-        if: github.repository == 'OHDSI/trex'
+        if: github.repository == 'OHDSI/trex' && env.SOURCE_OVERRIDE != 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -1492,9 +1463,13 @@ jobs:
         id: dcache
         run: |
           REF=ghcr.io/ohdsi/trex-buildcache:image-${{ matrix.arch }}
-          echo "from=type=registry,ref=$REF" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.repository }}" = "OHDSI/trex" ] \
-             && { [ "${{ github.ref_name }}" = "develop" ] || [ "${{ github.ref_name }}" = "main" ]; }; then
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            echo "from=type=registry,ref=$REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "from=" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.repository }}" = "OHDSI/trex" ] && [ "$SOURCE_OVERRIDE" != "true" ] \
+             && { [ "${{ github.ref }}" = "refs/heads/develop" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; }; then
             echo "to=type=registry,ref=$REF,mode=max,ignore-error=true" >> "$GITHUB_OUTPUT"
           else
             echo "to=" >> "$GITHUB_OUTPUT"
@@ -1530,6 +1505,7 @@ jobs:
           OUTPUT=$(docker run --rm trexsql-test:prod --check 2>&1) || true
           echo "$OUTPUT"
           echo "$OUTPUT" | grep -q "extension(s) loaded successfully"
+          grep -Fq "Loading extension: /usr/lib/trexsql/extensions/sqlrender.trex ... ok" <<< "$OUTPUT"
 
       - name: Verify memory + claw runtime assets (${{ matrix.arch }})
         run: |
@@ -1543,6 +1519,7 @@ jobs:
             test -f /usr/src/vendor/gbrain/src/core/postgres-engine.ts
             test -f /usr/src/vendor/gbrain/package.json
             test -f /usr/src/plugins-dev/claw/package.json
+            test -f /usr/src/plugins-dev/triage/agent/agent.ts
             test -f /usr/src/plugins-dev/claw/agent/agent.ts'
 
       - name: Verify dev tooling absent from prod image
@@ -1560,6 +1537,7 @@ jobs:
           OFF=$(docker run --rm trexsql-test:full --check 2>&1) || true
           echo "$OFF"
           echo "$OFF" | grep -q "extension(s) loaded successfully"
+          grep -Fq "Loading extension: /usr/lib/trexsql/extensions/sqlrender.trex ... ok" <<< "$OFF"
           ! echo "$OFF" | grep -q devx_ext
           docker run --rm --entrypoint sh trexsql-test:full -c \
             'test -d /usr/src/plugins-dx/devx && test -f /usr/lib/trexsql/extensions-dx/devx_ext.trex'
@@ -1573,10 +1551,10 @@ jobs:
       # GHCR rejects uppercase repo names. github.repository_owner preserves the
       # org's actual casing (OHDSI), so lowercase it once via shell into $IMAGE_NS.
       - name: Compute lowercase image namespace
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         run: echo "IMAGE_NS=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
 
-      # Each arch pushes an -<arch>-suffixed tag; merge-docker assembles these
+      # Each arch pushes an -<arch>-suffixed tag; create-release assembles these
       # into the multi-arch manifests (:latest, :sha-<sha>, :dev, :prod, ...).
       # Two published images off the same Dockerfile: the full (default) target,
       # with devx gated off by default, and the lean prod target. They differ by
@@ -1584,7 +1562,7 @@ jobs:
       # bun/uv/prefect and the devx payload — which a deployed stack never runs.
       # Consumers that want it (docker-compose-local.yml) take the full tag.
       - name: Build and push image (per-arch)
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -1593,13 +1571,13 @@ jobs:
           push: true
           build-args: |
             DEVX_EXT_VERSION=${{ github.sha }}
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:stage-${{ github.run_id }}-${{ matrix.arch }}
           # Identical to the "full" build above, so this resolves entirely from
           # the builder's cache instead of recompiling the image a second time.
           cache-from: ${{ steps.dcache.outputs.from }}
 
       - name: Build and push prod image (per-arch)
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -1607,7 +1585,7 @@ jobs:
           target: prod
           platforms: linux/${{ matrix.arch }}
           push: true
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:prod-sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trexsql:prod-stage-${{ github.run_id }}-${{ matrix.arch }}
           # Same target and inputs as the "prod image for testing" build above,
           # so this is a cache resolve, not a second compile. No
           # DEVX_EXT_VERSION: the devx payload is a full-only stage.
@@ -1621,7 +1599,7 @@ jobs:
         # retried before it takes the whole image publish down.
         id: studio_push
         continue-on-error: true
-        if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main')
+        if: needs.release-config.outputs.version != ''
         uses: docker/build-push-action@v6
         with:
           context: plugins/studio/supabase-studio
@@ -1633,7 +1611,7 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
       - name: Build and push studio sidecar image (per-arch, retry)
         id: studio_push_retry
@@ -1650,7 +1628,7 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
       - name: Build and push studio sidecar image (per-arch, last retry)
         if: steps.studio_push_retry.outcome == 'failure'
@@ -1665,55 +1643,57 @@ jobs:
           allow: network.host
           build-args: |
             NEXT_PUBLIC_BASE_PATH=/plugins/trex/studio
-          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:sha-${{ github.sha }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ env.IMAGE_NS }}/trex-studio:stage-${{ github.run_id }}-${{ matrix.arch }}
 
-  # Assemble the per-arch images pushed by build-docker into multi-arch manifests
-  # under the final tags. Runs only when images were actually pushed.
-  merge-docker:
-    needs: [build, build-arm, docker-matrix, build-docker]
-    if: github.repository == 'OHDSI/trex' && (github.ref_name == 'develop' || github.ref_name == 'main') && needs.build-docker.result == 'success'
-    runs-on: ubuntu-latest
+  create-release:
+    needs: [release-config, runtime-lockfile-guard, aithon, core-server-tests,
+            core-server-auth-tests, build, build-arm, build-webapi-native,
+            build-docker, release-cli, release-jar, release-docs, e2e-d2e]
+    if: needs.release-config.outputs.version != ''
+    runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
-      - name: Compute lowercase image namespace
-        run: echo "IMAGE_NS=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-      - name: Login to GHCR
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{ext-*,dx-*,webapi-native-*,release-*,npm-*}'
+          path: staging
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://pkgs.dev.azure.com/data2evidence/d2e/_packaging/trex/npm/registry/
+          scope: '@trex'
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create multi-arch manifests
+      - name: Publish packages, multi-platform images and GitHub release
         env:
-          MULTIARCH: ${{ needs.docker-matrix.outputs.multiarch }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          NS="ghcr.io/${IMAGE_NS}"
-          if [ "$MULTIARCH" = "true" ]; then ARCHES="amd64 arm64"; else ARCHES="amd64"; fi
-          echo "Merging arches: $ARCHES"
-          srcs() { local ref=$1 a; for a in $ARCHES; do printf ' %s-%s' "$ref" "$a"; done; }
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:latest" -t "${NS}/trexsql:sha-${SHA}" \
-            $(srcs "${NS}/trexsql:sha-${SHA}")
-          # :dev tags are aliases of the same full image (kept for consumers
-          # of the old dev-image tags).
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:dev" -t "${NS}/trexsql:dev-sha-${SHA}" \
-            $(srcs "${NS}/trexsql:sha-${SHA}")
-          # The lean prod target, under its own tags. Deployed stacks pin
-          # :prod-sha-<sha>; :prod is the moving alias.
-          docker buildx imagetools create \
-            -t "${NS}/trexsql:prod" -t "${NS}/trexsql:prod-sha-${SHA}" \
-            $(srcs "${NS}/trexsql:prod-sha-${SHA}")
-          docker buildx imagetools create \
-            -t "${NS}/trex-studio:latest" -t "${NS}/trex-studio:sha-${SHA}" \
-            $(srcs "${NS}/trex-studio:sha-${SHA}")
-          echo "=== resulting manifests ==="
-          docker buildx imagetools inspect "${NS}/trexsql:sha-${SHA}" | grep -A2 -i platform || true
-          docker buildx imagetools inspect "${NS}/trexsql:prod-sha-${SHA}" | grep -A2 -i platform || true
+          PACKAGE_COUNT: ${{ needs.build.outputs.count }}
+          EXTENSION_COUNT: ${{ needs.build-arm.outputs.count }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PROJECT_TOKEN }}
+        run: python3 scripts/release/publish.py publish
+
+  deploy-docs:
+    needs: [release-config, create-release]
+    if: needs.release-config.outputs.channel == 'latest'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
 
   e2e-d2e:
     name: "E2E (D2E)"
@@ -1729,9 +1709,6 @@ jobs:
     env:
       # d2e branch the e2e checks out for its tests/config and bases the stack on.
       D2E_BRANCH: ${{ github.event.inputs.d2e_branch || 'develop' }}
-      # d2e-trex image tag prefix. d2e publishes develop-<sha> per develop push (no
-      # moving :develop tag), so the resolve step picks the newest published one.
-      D2E_TREX_TAG_PREFIX: develop-
       VERSION: develop
     steps:
       - uses: actions/checkout@v4
@@ -1793,7 +1770,7 @@ jobs:
 
       - name: Sign extensions (no-op without DUCKDB_EXTENSION_SIGNING_KEY)
         env:
-          DUCKDB_EXTENSION_SIGNING_KEY: ${{ secrets.DUCKDB_EXTENSION_SIGNING_KEY }}
+          DUCKDB_EXTENSION_SIGNING_KEY: ${{ env.SOURCE_OVERRIDE != 'true' && secrets.DUCKDB_EXTENSION_SIGNING_KEY || '' }}
         run: |
           bash plugins/extension-ci-tools/extension_signing/sign-if-key.sh ./trex-artifacts
 
@@ -1803,7 +1780,24 @@ jobs:
           repository: OHDSI/Data2Evidence
           ref: ${{ env.D2E_BRANCH }}
           path: d2e
-          submodules: recursive
+          fetch-depth: 30
+
+      - name: Match D2E tests to published service images
+        working-directory: d2e
+        run: |
+          bash ../scripts/ci/resolve-d2e.sh
+          git submodule update --init --recursive
+
+      # D2E 8779cc5 fixed a UI5 race that left Entry/Exit enabled for
+      # later screenshots. Older complete image sets still use the original
+      # spec. Backport only to that exact file and leave newer suites intact.
+      - name: Apply upstream D2E cohort cleanup to affected checkouts
+        working-directory: d2e
+        run: |
+          spec=tests/e2e/tests/09-patient-analytics/cohort-entry-and-exit.spec.ts
+          if [[ -f "$spec" && "$(git hash-object "$spec")" == f035647763fb5f07f988ebdf23cfa4c7244eef32 ]]; then
+            git apply "$GITHUB_WORKSPACE/scripts/ci/d2e-cohort-cleanup.patch"
+          fi
 
       - name: Setup D2E
         working-directory: d2e
@@ -1835,135 +1829,19 @@ jobs:
         run: |
           mkdir -p d2e/.ci-overlay
           cp ./trex-artifacts/*.trex d2e/.ci-overlay/
+          # The extensions above are built against this branch's trexsql; the
+          # pulled image carries the trexsql of the last published develop. Mount
+          # the branch's libtrexsql too, so a branch that bumps TREXSQL_VERSION
+          # does not load its extensions into an older runtime (which crashes
+          # trex at load).
+          v=$(sed -n 's/^ARG TREXSQL_VERSION=//p' Dockerfile | head -1)
+          curl -fsSL --retry 3 -o /tmp/libtrexsql-e2e.zip \
+            "https://github.com/p-hoffmann/trexsql-rs/releases/download/${v}/libtrexsql-linux-amd64.zip"
+          unzip -o -j /tmp/libtrexsql-e2e.zip libtrexsql.so -d d2e/.ci-overlay/
+          echo "libtrexsql ${v}"
           ls -l d2e/.ci-overlay/
 
-      # d2e publishes its service images only as <prefix><sha> tags (no moving
-      # ":develop"). The packages API returns versions newest-first, but the newest
-      # tag can belong to an in-flight build whose manifests aren't all pushed yet
-      # (pull → "manifest unknown"). DOCKER_TAG_NAME drives EVERY per-sha image in
-      # the d2e compose (trex, logto, logto-post-init, pg-mgmt-init, storage,
-      # gateway, dataflow-gen-worker, …), and the publishes are not atomic — a tag
-      # can have d2e-trex pushed while d2e-logto is still building (that exact race
-      # broke this job: "alp-logto … manifest unknown"). So walk newest→older and
-      # pin the first tag where the COMPLETE image set resolves, deriving the set
-      # from the checked-out compose file so it never drifts from reality.
-      #
-      # Worse than a publish race: d2e-logto and d2e-dataflow-gen-worker retain only
-      # ONE develop-* tag each (the others keep 50+), so the complete set is a moving
-      # one-tag target that rotates while this job runs. Two observed failures:
-      #   - resolve picks develop-691f668, and 8 min later `compose pull` 404s on
-      #     d2e-logto because the tag was pruned in between;
-      #   - no tag is complete at all for a window, because the scarce images have
-      #     already rotated to a sha that d2e-trex has not published yet.
-      # So: intersect the real tag lists (not just manifest probes), `docker pull`
-      # the whole set immediately to lock it into the local daemon before it can
-      # rotate, and wait for a fresh publish rather than failing the job outright.
-      - name: Resolve latest fully-published d2e image tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PREFIX="${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}"
-          # Every image name tagged with DOCKER_TAG_NAME. The base compose holds
-          # the image lines; the -ci file is an overlay — scan both.
-          IMAGES=$(grep -rhoE 'image:.*\$\{DOCKER_IMAGE_PREFIX[^}]*\}[a-z0-9-]+:\$\{DOCKER_TAG_NAME' \
-              d2e/docker-compose.yml d2e/docker-compose-ci.yml 2>/dev/null \
-            | sed -E 's/.*\}([a-z0-9-]+):.*/\1/' | sort -u)
-          if [ -z "$IMAGES" ]; then
-            echo "::error::could not derive DOCKER_TAG_NAME image set from the d2e compose files"; exit 1
-          fi
-          echo "images sharing DOCKER_TAG_NAME:" $IMAGES
-
-          tags_of() {
-            gh api "/orgs/ohdsi/packages/container/$1/versions?per_page=100" \
-              --jq '[.[].metadata.container.tags[]? | select(startswith("'"$D2E_TREX_TAG_PREFIX"'"))][]'
-          }
-
-          TAG=""
-          # Only ONE commit-pinned tag is acceptable: the one matching the d2e
-          # revision this job checked out. The images are not used on their own —
-          # the steps below bind-mount this checkout's d2e sources (plugins/
-          # functions, seeds, migrations) straight into the running containers,
-          # so image and source have to describe the same revision.
-          #
-          # This used to scan the whole tag list and take the newest tag every
-          # image happened to share. Because d2e only republishes an image when
-          # its content changes, that search walks backwards through history
-          # whenever one image lags, and it silently paired a months-old image
-          # set with current sources. The failure that produced is not obviously
-          # a version mismatch: the alp-dataflow-gen-init worker cannot bootstrap
-          # ("failed to bootstrap runtime: No such file or directory"), trex logs
-          # "add init fn done" anyway, the prefect blocks are never seeded, and
-          # the run dies minutes later in setupdemo with "Running DQD on demo
-          # dataset ... status code 500".
-          #
-          # So: try the checkout's own tag (retrying briefly for a genuine
-          # mid-publish gap), and otherwise fall through to the floating tag,
-          # which every image keeps current and therefore keeps the set
-          # self-consistent.
-          D2E_SHA="$(git -C d2e rev-parse --short=7 HEAD 2>/dev/null || true)"
-          if [ -z "$D2E_SHA" ]; then
-            echo "::warning::could not read the d2e checkout revision; skipping the pinned-tag path"
-          else
-            WANT="${D2E_TREX_TAG_PREFIX}${D2E_SHA}"
-            echo "d2e checkout is ${D2E_SHA}; the only acceptable pinned tag is '${WANT}'"
-            for attempt in $(seq 1 3); do
-              ok=1
-              for img in $IMAGES; do
-                if ! tags_of "$img" | grep -qx "$WANT"; then
-                  echo "attempt ${attempt}/3: ${img} has no '${WANT}' tag yet"
-                  ok=0; break
-                fi
-              done
-              if [ "$ok" = "1" ]; then
-                # Pull the whole set NOW. A tag that merely resolved can be pruned
-                # before the later compose pull; once pulled it is ours regardless.
-                if ( for img in $IMAGES; do docker pull -q "${PREFIX}${img}:${WANT}" || exit 1; done ); then
-                  TAG="$WANT"; break
-                fi
-                echo "skip ${WANT}: rotated away mid-pull"
-              fi
-              [ "$attempt" -lt 3 ] && \
-                echo "waiting for the d2e publish of ${D2E_SHA} to complete" && \
-                sleep 60
-            done
-            [ -n "$TAG" ] || \
-              echo "::warning::no complete image set published for the d2e checkout (${D2E_SHA}); using the floating tag so image and source stay consistent"
-          fi
-
-          # Fall back to the branch's floating tag, which every image keeps
-          # current. Less reproducible than a pinned set, but it is the same
-          # thing a developer running d2e locally gets, and it beats not
-          # running the e2e suite at all.
-          if [ -z "$TAG" ]; then
-            FLOATING="${D2E_BRANCH:-develop}"
-            echo "no complete pinned set; falling back to floating tag '${FLOATING}'"
-            if ( for img in $IMAGES; do docker pull -q "${PREFIX}${img}:${FLOATING}" || exit 1; done ); then
-              TAG="$FLOATING"
-            else
-              # An image the PR cannot influence is missing from the registry, so
-              # failing here reports someone else's publish gap as this branch's
-              # breakage and blocks every PR until it is fixed upstream. Observed:
-              # d2e-dataflow-gen-worker:develop is listed by the packages API but
-              # its manifest is unpullable ("manifest unknown"), and it has no
-              # develop-<sha> tag at all, so neither the pinned nor the floating
-              # path can resolve. Say so loudly and skip the suite instead of
-              # dressing it up as a test failure. This ONLY covers images that
-              # cannot be pulled — once the stack starts, a failing test still
-              # fails the job.
-              for img in $IMAGES; do
-                docker pull -q "${PREFIX}${img}:${FLOATING}" >/dev/null 2>&1 || \
-                  echo "::warning::${PREFIX}${img}:${FLOATING} is not pullable"
-              done
-              echo "::warning::d2e images are not published for '${FLOATING}'; skipping the e2e suite (not a failure of this branch)"
-              echo "D2E_UNAVAILABLE=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          fi
-          echo "Using d2e image tag: ${TAG} (all $(echo "$IMAGES" | wc -w) images pulled)"
-          echo "DOCKER_TAG_NAME=$TAG" >> "$GITHUB_ENV"
-
       - name: Rebundle this branch's core (main) into fresh eszips
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           # The pulled d2e-trex image's baked index.eszip is the OLD core. Rebundle
           # THIS branch's core/server + core/event using the image's own `trex`
@@ -2039,7 +1917,6 @@ jobs:
       # 03_Config.ts from the checkout directly onto the container path, which
       # still wins as a nested mount.
       - name: Stage the image's built d2e-functions
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           IMG="${DOCKER_IMAGE_PREFIX:-ghcr.io/ohdsi/}d2e-trex:${DOCKER_TAG_NAME:-develop}"
           rm -rf d2e/.ci-functions
@@ -2065,7 +1942,6 @@ jobs:
           echo "D2E_FUNCTIONS=$PWD/d2e/.ci-functions" >> "$GITHUB_ENV"
 
       - name: Create CI compose override
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           cat > d2e/docker-compose-ci.yml << 'EOF'
           services:
@@ -2090,6 +1966,7 @@ jobs:
                 - ./.ci-overlay/fhir.trex:/usr/src/node_modules/@trex/fhir/fhir.trex:ro
                 - ./.ci-overlay/pool.trex:/usr/src/node_modules/@trex/pool/pool.trex:ro
                 - ./.ci-overlay/tpm.trex:/usr/src/node_modules/@trex/tpm/tpm.trex:ro
+                - ./.ci-overlay/libtrexsql.so:/usr/lib/libtrexsql.so:ro
                 # This branch's freshly-rebundled core (main) — so the e2e tests our core.
                 - ./.ci-overlay/core-server.eszip:/usr/src/core/server/index.eszip:ro
                 - ./.ci-overlay/core-event.eszip:/usr/src/core/event/index.eszip:ro
@@ -2112,7 +1989,6 @@ jobs:
           cat d2e/docker-compose-ci.yml
 
       - name: Pre-pull flow images
-        if: env.D2E_UNAVAILABLE != 'true'
         env:
           REG_URL: ghcr.io/ohdsi
           PREPULL_FLOW_IMAGES: "flow-base flow-i2b2 flow-data-management flow-search-embedding"
@@ -2126,7 +2002,6 @@ jobs:
       # resolution above, and its tags can be pruned from ghcr between the two
       # steps. A genuinely missing image still fails loudly in "Start D2E services".
       - name: Pull docker compose images
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml pull \
@@ -2134,7 +2009,6 @@ jobs:
           docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}"
 
       - name: Start D2E services
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2142,12 +2016,29 @@ jobs:
           max_attempts: 2
           command: |
             cd d2e
+            # A runner has been seen with something already listening on :443,
+            # so caddy failed with "address already in use" and nothing came up.
+            # Show what holds it, then free it: the runner is discarded after
+            # the job.
+            if sudo ss -Hltn 'sport = :443' | grep -q .; then
+              echo "::warning::port 443 is already in use on this runner"
+              sudo ss -ltnp 'sport = :443' || true
+              sudo fuser -k -n tcp 443 || true
+              sleep 2
+            fi
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml start
             docker ps --format "{{.Names}},{{.Status}}"
             docker images --format "table {{.ID}}\t{{.Repository}}\t{{.Tag}}"
+            # d2e's cli does not pass on a failed `compose up`, so check the
+            # result here. A container still in "created" never started (a port
+            # clash, a failed dependency); failing the step lets the retry run.
+            stuck=$(docker ps -a --filter status=created --format '{{.Names}}' | tr '\n' ' ')
+            if [ -n "${stuck// /}" ]; then
+              echo "::error::containers created but never started: ${stuck}"
+              exit 1
+            fi
 
       - name: Wait for services to be healthy
-        if: env.D2E_UNAVAILABLE != 'true'
         timeout-minutes: 10
         run: |
           # The compose project name is d2e or alp depending on d2e's cli/env, so
@@ -2156,8 +2047,25 @@ jobs:
           while true; do
             TREX=$(docker ps -a --format '{{.Names}}' | grep -E '(^|[-_])trex$' | head -1)
             STATUS=$(docker inspect -f '{{.State.Health.Status}}' "$TREX" 2>/dev/null || echo "not found")
-            echo "  ${TREX:-<no trex container>}: ${STATUS}"
+            STATE=$(docker inspect -f '{{.State.Status}}' "$TREX" 2>/dev/null || echo "missing")
+            echo "  ${TREX:-<no trex container>}: ${STATUS} (${STATE})"
             [ "$STATUS" = "healthy" ] && break
+            # A trex that never started or has stopped will not turn healthy;
+            # fail now instead of at the step timeout.
+            case "$STATE" in
+              created|exited|dead)
+                echo "::error::${TREX} is ${STATE} and will not become healthy"
+                docker logs --tail 100 "$TREX" 2>&1 || true
+                exit 1 ;;
+            esac
+            # A crash loop (trex dying while it loads an extension, say) shows as
+            # restarting/running forever; stop after a few restarts.
+            RESTARTS=$(docker inspect -f '{{.RestartCount}}' "$TREX" 2>/dev/null || echo 0)
+            if [ "${RESTARTS:-0}" -ge 3 ]; then
+              echo "::error::${TREX} restarted ${RESTARTS} times; it is crash-looping"
+              docker logs --tail 100 "$TREX" 2>&1 || true
+              exit 1
+            fi
             sleep 5
           done
           echo "$TREX is healthy"
@@ -2187,7 +2095,6 @@ jobs:
           docker ps --format "{{.Names}},{{.Status}}"
 
       - name: Run setupdemo
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2198,7 +2105,6 @@ jobs:
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml setupdemo
 
       - name: Run checkflow
-        if: env.D2E_UNAVAILABLE != 'true'
         uses: nick-fields/retry@v3
         with:
           timeout_seconds: 1800
@@ -2208,20 +2114,18 @@ jobs:
             ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml checkflow
 
       - name: Logs after checkflow
-        if: env.D2E_UNAVAILABLE != 'true' && (success() || failure())
+        if: (success() || failure())
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml logs
 
       - name: Restart d2e services
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml stop
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml start
 
       - name: Wait for trex healthy after restart
-        if: env.D2E_UNAVAILABLE != 'true'
         timeout-minutes: 5
         run: |
           while true; do
@@ -2234,7 +2138,6 @@ jobs:
           echo "$TREX is healthy"
 
       - name: Wait for d2e-ui plugin to be available
-        if: env.D2E_UNAVAILABLE != 'true'
         run: |
           echo "Waiting for d2e-ui plugin to be available..."
           max_attempts=60
@@ -2258,11 +2161,9 @@ jobs:
           fi
 
       - name: Disable IPv6 to prevent ERR_NETWORK_CHANGED
-        if: env.D2E_UNAVAILABLE != 'true'
         run: sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
 
       - name: Warm up portal API + sign-in page
-        if: env.D2E_UNAVAILABLE != 'true'
         # First request to trex's deno-served portal endpoints cold-starts
         # the deno isolate and takes 20+s on debug_coverage builds. Even
         # with release builds, a warm prefetch hedges against the test's
@@ -2288,12 +2189,10 @@ jobs:
           done
 
       - name: Build e2e Docker image
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e/tests/e2e
         run: docker build -t d2e-e2e .
 
       - name: Run e2e tests
-        if: env.D2E_UNAVAILABLE != 'true'
         working-directory: d2e/tests/e2e
         timeout-minutes: 45
         run: |
@@ -2309,7 +2208,7 @@ jobs:
             d2e-e2e npm test
 
       - name: Upload test results
-        if: env.D2E_UNAVAILABLE != 'true' && always()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: d2e-test-results
@@ -2317,14 +2216,14 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish Test Report
-        if: env.D2E_UNAVAILABLE != 'true' && always()
+        if: always()
         uses: ctrf-io/github-test-reporter@v1
         with:
           report-path: "./d2e/tests/e2e/ctrf/*.json"
           file-report: true
 
       - name: Collect logs on failure
-        if: env.D2E_UNAVAILABLE != 'true' && failure()
+        if: failure()
         working-directory: d2e
         run: |
           ENV_TYPE=remote CADDY__CONFIG=./deploy/caddy-config node ./scripts/dist/cli.js -e -v ${{ env.VERSION }} -d ./plugins/functions -c ./docker-compose-ci.yml logs
@@ -2340,14 +2239,18 @@ jobs:
         run: docker system prune -af
 
   success:
-    needs: [build, build-arm, build-docker, merge-docker, create-release, e2e-d2e, aithon]
+    needs: [build, build-arm, build-docker, release-config, release-cli, release-jar, release-docs,
+            deploy-docs, create-release, e2e-d2e, aithon]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check
         run: |
-          if [[ "${{ needs.build.result }}" == "failure" || "${{ needs.build-arm.result }}" == "failure" || "${{ needs.build-docker.result }}" == "failure" || "${{ needs.merge-docker.result }}" == "failure" || "${{ needs.create-release.result }}" == "failure" || "${{ needs.e2e-d2e.result }}" == "failure" || "${{ needs.aithon.result }}" == "failure" ]]; then
+          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == true ]]; then
             echo "::error::One or more jobs failed"
             exit 1
           fi
-          echo "All required jobs passed (or were skipped)"
+          if [[ -n "${{ needs.release-config.outputs.version }}" && "${{ needs.create-release.result }}" != success ]]; then
+            echo "::error::Release did not complete"
+            exit 1
+          fi

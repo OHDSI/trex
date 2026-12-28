@@ -78,13 +78,8 @@ Deno.test("proxy re-serializes primitive JSON bodies (WebAPI tag assign posts a 
 // ---------------------------------------------------------------------------
 import { getWebApiToken } from "./lib/token-exchange.ts";
 
-function unsignedJwt(payload: Record<string, unknown>): string {
-  const segment = (value: unknown) =>
-    btoa(JSON.stringify(value)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-  return `${segment({ alg: "HS256", typ: "JWT" })}.${segment(payload)}.not-verified-here`;
-}
-
-const LOGTO_TOKEN = unsignedJwt({ sub: "q9j5vjrmba9x" });
+const LOGTO_TOKEN = "verified-idp-token";
+const actor = { issuer: "https://idp.example", subject: "q9j5vjrmba9x" };
 
 /** Runs `fn` with `globalThis.fetch` replaced by `handler`, recording request URLs. */
 async function withStubbedFetch<T>(
@@ -131,7 +126,7 @@ Deno.test("token exchange reads the WebAPI session JWT from the openidDirect bod
         message: null,
       });
     },
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
 
   assertEquals(result, "webapi.session.jwt");
@@ -145,7 +140,7 @@ Deno.test("token exchange falls back to the Bearer header when the body carries 
         status: 200,
         headers: { Bearer: "webapi.session.jwt", "Content-Type": "text/plain" },
       }),
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
   assertEquals(result, "webapi.session.jwt");
 });
@@ -162,7 +157,7 @@ Deno.test("token exchange redeems the openidDirect one-time code for a WebAPI JW
       }
       return jsonResponse({ login: "q9j5vjrmba9x", jwt: "webapi.session.jwt", roles: null });
     },
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
 
   assertEquals(result, "webapi.session.jwt");
@@ -173,13 +168,23 @@ Deno.test("token exchange redeems the openidDirect one-time code for a WebAPI JW
   );
 });
 
+Deno.test("an OTC redeemed for another account never supplies a credential", async () => {
+  const { result } = await withStubbedFetch(
+    (url) => url.includes("/user/login/otc")
+      ? jsonResponse({ login: "someone-else", jwt: "wrong-session" })
+      : jsonResponse({ code: "one-time-code" }),
+    () => getWebApiToken(actor, LOGTO_TOKEN),
+  );
+  assertEquals(result, { status: 502, jwt: null });
+});
+
 Deno.test("token exchange fails when the one-time code cannot be redeemed", async () => {
   const { result, urls } = await withStubbedFetch(
     (url) =>
       url.includes("/user/login/otc")
         ? jsonResponse({ message: "Invalid or expired code" }, 401)
         : jsonResponse({ code: "28ff5efa-6efa-4b54-bacd-d7144c01d6b4", expiresIn: "PT10M" }),
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
   assertEquals(result, null);
   assertEquals(urls.length, 2);
@@ -191,7 +196,7 @@ Deno.test("token exchange fails when the redeemed one-time code carries no JWT",
       url.includes("/user/login/otc")
         ? jsonResponse({ login: "q9j5vjrmba9x", jwt: null, roles: null })
         : jsonResponse({ code: "28ff5efa-6efa-4b54-bacd-d7144c01d6b4", expiresIn: "PT10M" }),
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
   assertEquals(result, null);
 });
@@ -199,7 +204,7 @@ Deno.test("token exchange fails when the redeemed one-time code carries no JWT",
 Deno.test("token exchange fails when openidDirect answers 200 with neither JWT nor code", async () => {
   const { result, urls } = await withStubbedFetch(
     () => jsonResponse({ login: "q9j5vjrmba9x", jwt: null, roles: null, message: null }),
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
   assertEquals(result, null);
   assertEquals(urls.length, 1);
@@ -208,19 +213,10 @@ Deno.test("token exchange fails when openidDirect answers 200 with neither JWT n
 Deno.test("token exchange fails when openidDirect rejects the Logto token", async () => {
   const { result, urls } = await withStubbedFetch(
     () => jsonResponse({ login: null, jwt: null, roles: null, message: "Invalid token" }, 401),
-    () => getWebApiToken(LOGTO_TOKEN),
+    async () => (await getWebApiToken(actor, LOGTO_TOKEN)).jwt,
   );
   assertEquals(result, null);
   assertEquals(urls.length, 1);
-});
-
-Deno.test("token exchange fails without calling WebAPI when the Logto token is unreadable", async () => {
-  const { result, urls } = await withStubbedFetch(
-    () => jsonResponse({}),
-    () => getWebApiToken("not-a-jwt"),
-  );
-  assertEquals(result, null);
-  assertEquals(urls.length, 0);
 });
 
 // ---------------------------------------------------------------------------

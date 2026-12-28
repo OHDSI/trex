@@ -159,6 +159,10 @@ async function endFlow(m: NonNullable<typeof mod>, flow: Flow) {
 
 /** Runs the whole authorization_code flow and returns the refresh token. */
 async function establishOidcSession(flow: Flow): Promise<string> {
+  return (await issueTokens(flow)).refresh_token;
+}
+
+async function issueTokens(flow: Flow) {
   const { verifier, challenge } = await pkce();
   const query = new URLSearchParams({
     response_type: "code",
@@ -191,7 +195,7 @@ async function establishOidcSession(flow: Flow): Promise<string> {
   });
   assertEquals(issued.status, 200);
   assertNotEquals(issued.body.refresh_token, undefined, "no refresh token");
-  return issued.body.refresh_token;
+  return issued.body;
 }
 
 async function postToken(flow: Flow, body: Record<string, string>) {
@@ -474,6 +478,66 @@ test("the MCP session-revoke tool ends the OIDC session, and leaves no orphan", 
     );
     assertEquals(left.rows.length, 0);
   } finally {
+    await endFlow(m, flow);
+  }
+});
+
+test("D2E uses a live user access token and stops on logout even with a warm session cache", async (m) => {
+  const flow = await startFlow(m, { admin: true });
+  const origin = "https://portal.test";
+  const settings = {
+    D2E_IDP: "trex", TREX_OIDC_INTERNAL_BASE: new URL(flow.oidc).origin,
+    TREX_OIDC_CLIENT_ID: flow.clientId, D2E_BROWSER_ORIGIN: origin, D2E_NATIVE_EXCHANGE: "true",
+  };
+  const prior = Object.keys(settings).map((k) => [k, Deno.env.get(k)] as const);
+  for (const [k, v] of Object.entries(settings)) Deno.env.set(k, v);
+  const { mountBrowserAuth } = await import("../../d2e-compat/browser.ts");
+  const { authContext } = await import("../../middleware/auth-context.ts");
+  const { apiLimiter } = await import("../../middleware/rate-limit.ts");
+  const app = express();
+  const stop = mountBrowserAuth(app);
+  app.post("/trex/graphql", apiLimiter, authContext, (req, res) => {
+    const pg = (req as any).pgSettings;
+    res.json({ subject: pg["app.user_id"], role: pg.role });
+  });
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  try {
+    const tokens = await issueTokens(flow);
+    const open = (token: string) => fetch(base + "/trex/d2e/session", {
+      method: "POST", headers: { origin, "x-d2e-session": "create", authorization: "Bearer " + token },
+    });
+    const invalid = await open(tokens.id_token);
+    await invalid.body?.cancel();
+    assertEquals(invalid.status, 401);
+    const session = await open(tokens.access_token);
+    assertEquals(session.status, 200);
+    const cookie = session.headers.get("set-cookie")!.split(";")[0];
+    const handle = (await session.json()).handle;
+    const query = () => fetch(base + "/trex/graphql", {
+      method: "POST", headers: { origin, cookie, "x-d2e-session": handle },
+    });
+    assertEquals(await (await query()).json(), { subject: flow.userId, role: "authenticated" });
+    const exchange = await fetch(base + "/trex-token", {
+      method: "POST", headers: { authorization: "Bearer " + tokens.access_token },
+    });
+    const native = await m.jwt.verifyAccessToken((await exchange.json()).access_token);
+    assertEquals(native?.sub, flow.userId);
+    assertEquals(native?.app_metadata.trex_role, "user");
+    assertEquals(native!.exp - native!.iat <= 300, true);
+    const logout = await fetch(flow.authV1 + "/logout", {
+      method: "POST", headers: { authorization: "Bearer " + flow.bearer, cookie: flow.cookie },
+    });
+    await logout.body?.cancel();
+    assertEquals(logout.status, 204);
+    const denied = await query();
+    await denied.body?.cancel();
+    assertEquals(denied.status, 401);
+  } finally {
+    stop?.();
+    await new Promise((resolve) => server.close(resolve));
+    for (const [k, v] of prior) v === undefined ? Deno.env.delete(k) : Deno.env.set(k, v);
     await endFlow(m, flow);
   }
 });

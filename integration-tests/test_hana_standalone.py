@@ -6,9 +6,11 @@ and execute DDL via hana_execute against an SAP HANA Express instance.
 Start HANA before running:  make hana-up
 """
 
+import json
 import os
 import socket
 import time
+from urllib.parse import urlsplit
 
 import pytest
 import logging
@@ -633,7 +635,297 @@ def test_catalog_query_runs_on_hana_through_an_attached_catalog(node_factory):
             node.execute(f"SELECT * FROM trex_hana_catalog_query('hq', 'DELETE FROM \"{ATTACH_SCHEMA}\".\"T1\"')")
         with pytest.raises(RuntimeError, match="single SELECT or WITH"):
             node.execute("SELECT * FROM trex_hana_catalog_query('hq', 'SELECT 1 FROM DUMMY; SELECT 2 FROM DUMMY')")
-        with pytest.raises(RuntimeError, match="No HANA catalog named"):
+        with pytest.raises(RuntimeError, match="No HANA database is attached as"):
             node.execute("SELECT * FROM trex_hana_catalog_query('not_attached', 'SELECT 1 FROM DUMMY')")
     finally:
         _detach(node, "Hq")
+
+
+def test_scan_attached_reads_rows(node_factory):
+    """trex_hana_scan_attached runs HANA SQL on an attached database, named by its alias, not by its URL."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    node.execute(f"ATTACH '{HANA_TEST_URL}' AS Ha5 (TYPE hana, SCHEMA '{ATTACH_SCHEMA}')")
+    table = f'"{ATTACH_SCHEMA}"."T1"'
+    try:
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT ID, NAME FROM {table}')"
+        ) == [(42, "hello")]
+        # Aliases match case-insensitively; HANA-only syntax proves the SQL is sent as written.
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('HA5', 'SELECT COUNT(*) AS N, MAX(ID) AS M FROM {table}')"
+        ) == [(1, 42)]
+        assert node.execute(
+            "SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT TOP 1 7 AS X FROM DUMMY', session_id = '5005')"
+        ) == [(7,)]
+        node.execute("SELECT trex_hana_evict_session('5005')")
+        # Bind probes the columns without reading a row; an empty result still has them.
+        empty = f"trex_hana_scan_attached('ha5', 'SELECT ID, NAME FROM {table} WHERE 1 = 0')"
+        assert node.execute(f"SELECT * FROM {empty}") == []
+        described = node.execute(f"DESCRIBE SELECT * FROM {empty}")
+        assert [(row[0], row[1]) for row in described] == [("ID", "INTEGER"), ("NAME", "VARCHAR")]
+        with pytest.raises(RuntimeError, match="single SELECT or WITH"):
+            node.execute(f"SELECT * FROM trex_hana_scan_attached('ha5', 'DELETE FROM {table}')")
+        with pytest.raises(RuntimeError, match="No HANA database is attached as") as error:
+            node.execute("SELECT * FROM trex_hana_scan_attached('not_attached', 'SELECT 1 FROM DUMMY')")
+        message = str(error.value)
+        password = urlsplit(HANA_TEST_URL).password
+        assert HANA_TEST_URL not in message and "hdbsql" not in message
+        assert password and password not in message
+        # A second ATTACH under a taken name runs the storage callback before the engine rejects the name; the
+        # database already attached under it must stay reachable.
+        with pytest.raises(RuntimeError, match="already exists"):
+            node.execute(f"ATTACH '{HANA_TEST_URL}' AS ha5 (TYPE hana)")
+        assert node.execute("SELECT * FROM trex_hana_scan_attached('ha5', 'SELECT 7 AS X FROM DUMMY')") == [(7,)]
+    finally:
+        _detach(node, "Ha5")
+
+
+# ---------------------------------------------------------------------------
+# Projection and filter pushdown for tables of an attached catalog
+# ---------------------------------------------------------------------------
+
+PUSHDOWN_SCHEMA = "TREX_TEST_PUSHDOWN"
+
+
+def test_attach_pushes_filters_and_columns_to_hana(node_factory, monkeypatch):
+    """Filters HANA can evaluate exactly run on HANA, so a filtered scan stays under HANA_MAX_ROWS."""
+    # The table has 50 rows; a scan that streamed the whole table would exceed this cap.
+    monkeypatch.setenv("HANA_MAX_ROWS", "5")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {PUSHDOWN_SCHEMA}")
+    try:
+        _hana_exec(
+            node,
+            f"CREATE COLUMN TABLE {PUSHDOWN_SCHEMA}.P1 "
+            "(ID INTEGER, NAME NVARCHAR(20), AMOUNT DECIMAL(10,2), CREATED DATE)",
+        )
+        _hana_exec(
+            node,
+            f"INSERT INTO {PUSHDOWN_SCHEMA}.P1 "
+            "SELECT GENERATED_PERIOD_START, 'n' || TO_VARCHAR(GENERATED_PERIOD_START), "
+            "GENERATED_PERIOD_START * 0.5, ADD_DAYS(TO_DATE('2024-01-01'), GENERATED_PERIOD_START) "
+            "FROM SERIES_GENERATE_INTEGER(1, 1, 51)",
+        )
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hp (TYPE hana, SCHEMA '{PUSHDOWN_SCHEMA}')")
+        table = 'hp."P1"'
+        assert node.execute(f"SELECT NAME FROM {table} WHERE ID IN (3, 7) ORDER BY ID") == [("n3",), ("n7",)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE ID > 10 AND ID <= 12 ORDER BY ID") == [(11,), (12,)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE ID BETWEEN 20 AND 22 ORDER BY ID") == [(20,), (21,), (22,)]
+        assert node.execute(f"SELECT ID FROM {table} WHERE NAME = 'n5' OR ID = 6 ORDER BY ID") == [(5,), (6,)]
+        assert node.execute(f"SELECT count(*) FROM {table} WHERE ID <= 4") == [(4,)]
+        assert node.execute(
+            f"SELECT ID, AMOUNT, CREATED FROM {table} WHERE ID = 9 AND NAME IS NOT NULL"
+        ) == [(9, 4.5, "2024-01-10")]
+        # A filter on a DATE column stays in the engine, which then reads every row.
+        with pytest.raises(RuntimeError, match="HANA_MAX_ROWS"):
+            node.execute(f"SELECT ID FROM {table} WHERE CREATED = '2024-01-10'")
+    finally:
+        _detach(node, "hp")
+        _hana_exec(node, f"DROP SCHEMA {PUSHDOWN_SCHEMA} CASCADE", ignore_errors=True)
+
+
+JOIN_FILTER_SCHEMA = "TREX_TEST_JOIN_FILTER"
+
+
+def test_attach_pushes_join_keys_to_hana(node_factory, monkeypatch):
+    """A join hands the keys of its build side to the HANA scan on its probe side, so HANA returns only the rows
+    that can match: a scan that streamed the whole table would exceed HANA_MAX_ROWS."""
+    monkeypatch.setenv("HANA_MAX_ROWS", "5")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _hana_exec(node, f"DROP SCHEMA {JOIN_FILTER_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {JOIN_FILTER_SCHEMA}")
+    try:
+        _hana_exec(
+            node,
+            f"CREATE COLUMN TABLE {JOIN_FILTER_SCHEMA}.J1 (ID INTEGER, NAME NVARCHAR(20), CREATED DATE)",
+        )
+        _hana_exec(
+            node,
+            f"INSERT INTO {JOIN_FILTER_SCHEMA}.J1 "
+            "SELECT GENERATED_PERIOD_START, 'n' || TO_VARCHAR(GENERATED_PERIOD_START), "
+            "ADD_DAYS(TO_DATE('2024-01-01'), GENERATED_PERIOD_START) "
+            "FROM SERIES_GENERATE_INTEGER(1, 1, 51)",
+        )
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hj (TYPE hana, SCHEMA '{JOIN_FILTER_SCHEMA}')")
+        table = 'hj."J1"'
+        # Keep the plan fixed without cardinality estimates: the HANA table probes a hash join built on the keys.
+        node.execute("SET disabled_optimizers = 'join_order,build_side_probe_side'")
+        # A few keys reach HANA as an IN list.
+        assert node.execute(
+            f"SELECT j.NAME FROM {table} j JOIN (VALUES (3), (7), (40)) k(id) ON j.ID = k.id ORDER BY j.ID"
+        ) == [("n3",), ("n7",), ("n40",)]
+        # Keys joined as a wider integer type still reach HANA.
+        assert node.execute(
+            f"SELECT j.ID FROM {table} j JOIN (VALUES (3::BIGINT), (9::BIGINT)) k(id) ON j.ID = k.id ORDER BY 1"
+        ) == [(3,), (9,)]
+        # More keys than the engine lists (dynamic_or_filter_threshold) reach HANA as their range: 60 keys, of which
+        # ids 46 to 50 exist.
+        assert node.execute(
+            f"SELECT count(*) FROM {table} j JOIN range(46, 106) k(id) ON j.ID = k.id"
+        ) == [(5,)]
+        # A join on a DATE column, which the scan emits as text HANA would compare differently, stays in the engine,
+        # which then reads every row.
+        with pytest.raises(RuntimeError, match="HANA_MAX_ROWS"):
+            node.execute(
+                f"SELECT count(*) FROM {table} j JOIN (VALUES ('2024-01-10')) k(d) ON j.CREATED = k.d"
+            )
+    finally:
+        _detach(node, "hj")
+        _hana_exec(node, f"DROP SCHEMA {JOIN_FILTER_SCHEMA} CASCADE", ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Row-count estimates for tables of an attached catalog (TREX_HANA_CARDINALITY)
+# ---------------------------------------------------------------------------
+
+CARDINALITY_SCHEMA = "TREX_TEST_CARDINALITY"
+BIG_ROWS = 5000
+
+
+def _create_cardinality_tables(node):
+    """BIG (BIG_ID, BIG_K) with BIG_ROWS rows and SMALL (SMALL_ID, SMALL_K) with 3; column names tell the scans apart."""
+    _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
+    _hana_exec(node, f"CREATE SCHEMA {CARDINALITY_SCHEMA}")
+    _hana_exec(node, f"CREATE COLUMN TABLE {CARDINALITY_SCHEMA}.BIG (BIG_ID INTEGER, BIG_K INTEGER)")
+    _hana_exec(
+        node,
+        f"INSERT INTO {CARDINALITY_SCHEMA}.BIG SELECT GENERATED_PERIOD_START, MOD(GENERATED_PERIOD_START, 10) "
+        f"FROM SERIES_GENERATE_INTEGER(1, 1, {BIG_ROWS + 1})",
+    )
+    _hana_exec(node, f"CREATE COLUMN TABLE {CARDINALITY_SCHEMA}.SMALL (SMALL_ID INTEGER, SMALL_K INTEGER)")
+    _hana_exec(node, f"INSERT INTO {CARDINALITY_SCHEMA}.SMALL SELECT GENERATED_PERIOD_START, GENERATED_PERIOD_START "
+               "FROM SERIES_GENERATE_INTEGER(1, 1, 4)")
+
+
+def _explain_json(node, sql):
+    """The physical plan of sql as EXPLAIN (FORMAT JSON) renders it: a list of operator nodes."""
+    rows = node.execute(f"EXPLAIN (FORMAT JSON) {sql}")
+    return json.loads(rows[0][1])
+
+
+def _plan_nodes(nodes):
+    for plan_node in nodes:
+        yield plan_node
+        yield from _plan_nodes(plan_node.get("children", []))
+
+
+def _scan_estimates(plan):
+    """{'BIG' | 'SMALL': estimated cardinality} of the HANA scans in plan, told apart by their projected columns."""
+    estimates = {}
+    for plan_node in _plan_nodes(plan):
+        info = plan_node.get("extra_info", {})
+        if "TREX_HANA_SCAN" not in json.dumps(plan_node.get("name", "")).upper() + json.dumps(info).upper():
+            continue
+        if plan_node.get("children"):
+            continue
+        projections = json.dumps(info.get("Projections", ""))
+        table = "BIG" if "BIG_" in projections else "SMALL" if "SMALL_" in projections else None
+        if table and "Estimated Cardinality" in info:
+            estimates[table] = int(str(info["Estimated Cardinality"]).replace(",", ""))
+    return estimates
+
+
+def _hash_join_build_side(plan):
+    """'BIG' or 'SMALL': the table whose scan feeds the build (right) side of the plan's one hash join."""
+    joins = [n for n in _plan_nodes(plan) if n.get("name") == "HASH_JOIN"]
+    assert len(joins) == 1, f"expected one hash join: {json.dumps(plan)}"
+    build = json.dumps(joins[0]["children"][1])
+    assert ("BIG_" in build) != ("SMALL_" in build), f"build side reads both or neither table: {build}"
+    return "BIG" if "BIG_" in build else "SMALL"
+
+
+def test_attach_estimates_row_counts_and_builds_joins_on_the_small_side(node_factory, monkeypatch):
+    """Scans of attached tables carry HANA's row counts, so a join builds its hash table on the small table."""
+    monkeypatch.delenv("TREX_HANA_CARDINALITY", raising=False)
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _create_cardinality_tables(node)
+    try:
+        counts = node.execute(
+            "SELECT * FROM trex_hana_scan('SELECT TABLE_NAME, RECORD_COUNT FROM SYS.M_TABLES "
+            f"WHERE SCHEMA_NAME = ''{CARDINALITY_SCHEMA}'' ORDER BY TABLE_NAME', '{HANA_TEST_URL}')"
+        )
+        assert counts == [("BIG", BIG_ROWS), ("SMALL", 3)]
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hc (TYPE hana, SCHEMA '{CARDINALITY_SCHEMA}')")
+        for sql in (
+            'SELECT count(*) FROM hc."BIG" b JOIN hc."SMALL" s ON b.BIG_K = s.SMALL_K',
+            'SELECT count(*) FROM hc."SMALL" s JOIN hc."BIG" b ON b.BIG_K = s.SMALL_K',
+        ):
+            plan = _explain_json(node, sql)
+            assert _scan_estimates(plan) == {"BIG": BIG_ROWS, "SMALL": 3}, json.dumps(plan)
+            assert _hash_join_build_side(plan) == "SMALL", json.dumps(plan)
+            assert node.execute(sql) == [(1500,)]
+    finally:
+        _detach(node, "hc")
+        _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
+
+
+def test_attach_without_row_count_estimates(node_factory, monkeypatch):
+    """TREX_HANA_CARDINALITY=off: no scan of an attached table is estimated at its row count."""
+    monkeypatch.setenv("TREX_HANA_CARDINALITY", "off")
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _create_cardinality_tables(node)
+    try:
+        node.execute(f"ATTACH '{HANA_TEST_URL}' AS hc (TYPE hana, SCHEMA '{CARDINALITY_SCHEMA}')")
+        sql = 'SELECT count(*) FROM hc."BIG" b JOIN hc."SMALL" s ON b.BIG_K = s.SMALL_K'
+        estimates = _scan_estimates(_explain_json(node, sql))
+        assert estimates.get("BIG") != BIG_ROWS
+        assert estimates.get("SMALL") != 3
+        assert node.execute(sql) == [(1500,)]
+    finally:
+        _detach(node, "hc")
+        _hana_exec(node, f"DROP SCHEMA {CARDINALITY_SCHEMA} CASCADE", ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# ATTACH ... (TYPE hana, SECRET ...): no password in the catalog's introspection
+# ---------------------------------------------------------------------------
+
+
+def test_attach_with_secret_keeps_the_password_out_of_introspection(node_factory):
+    """With SECRET, duckdb_databases() (and the other introspection functions) never show the password."""
+    node = node_factory(load_hana=True, load_db=False)
+    _require_attach_type_hana(node)
+    _ensure_test_schema(node)
+    password = urlsplit(HANA_TEST_URL).password
+    assert password
+    path = HANA_TEST_URL.replace(f":{password}@", "@", 1)
+    escaped_url = HANA_TEST_URL.replace("'", "''")
+    assert node.execute(
+        f"SELECT * FROM trex_hana_create_secret('hs_secret', url = '{escaped_url}')"
+    ) == [("hs_secret",)]
+    node.execute(f"ATTACH '{path}' AS hs (TYPE hana, SECRET 'HS_SECRET', SCHEMA '{ATTACH_SCHEMA}')")
+    try:
+        assert node.execute('SELECT ID, NAME FROM hs."T1"') == [(42, "hello")]
+        assert node.execute(
+            f"SELECT * FROM trex_hana_scan_attached('hs', 'SELECT ID FROM \"{ATTACH_SCHEMA}\".\"T1\"')"
+        ) == [(42,)]
+        # CAST(COLUMNS(*) AS VARCHAR): the introspection functions have MAP and
+        # LIST columns (duckdb_databases().options, among them) that the test
+        # client cannot convert, and the text of every column is what has to be
+        # free of the password.
+        databases = node.execute(
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases() WHERE database_name = 'hs'"
+        )
+        assert len(databases) == 1
+        for sql in (
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_databases()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_settings()",
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM duckdb_secrets()",
+            'EXPLAIN SELECT ID FROM hs."T1"',
+        ):
+            assert password not in repr(node.execute(sql)), sql
+        # A secret only connects to the system it was created for.
+        with pytest.raises(RuntimeError, match="must name the secret's URL without its password") as error:
+            node.execute("ATTACH 'hdbsql://SYSTEM@127.0.0.1:1/HDB' AS hx (TYPE hana, SECRET 'hs_secret')")
+        assert password not in str(error.value)
+        with pytest.raises(RuntimeError, match='No HANA secret named "no_such_secret"'):
+            node.execute(f"ATTACH '{path}' AS hx (TYPE hana, SECRET 'no_such_secret')")
+    finally:
+        _detach(node, "hs")

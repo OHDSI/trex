@@ -8,6 +8,7 @@ import { createStore } from "../store.ts";
 import type { AgentEvent } from "../events.ts";
 import type { AgentEngine } from "../../eve-shim/types.ts";
 import { publish, subscribe, subscriberCount } from "../stream.ts";
+import { TURN_CANCEL_REASON } from "../aborts.ts";
 
 const TOY = new URL("../../testdata/toy-agent/agent", import.meta.url).pathname;
 
@@ -277,6 +278,48 @@ Deno.test("an engine that throws mid-stream fails the turn instead of leaving it
   assertEquals(steps[0].payload, { message: "Error: engine died" });
   assert(!events.some((e) => e.type === "turn.completed"));
   assert(!events.some((e) => e.type === "turn.failed"));
+});
+
+// Same as runner.ts: the error step of a turn the user cancelled says so,
+// which is what v27 replays as turn.cancelled (stream-v27.ts).
+Deno.test("a delegated turn the user cancelled persists an error step marked cancelled", async () => {
+  const agent = await loadAgent(TOY);
+  const { store, steps } = recordingStore();
+  const controller = new AbortController();
+  const engine: AgentEngine = {
+    name: "cancellable",
+    run: ({ signal }) =>
+      (async function* () {
+        yield assistantText("working");
+        controller.abort(TURN_CANCEL_REASON);
+        if (signal?.aborted) throw new Error("engine aborted");
+      })(),
+  };
+  await assertRejects(() =>
+    runDelegatedTurn({
+      agent, sessionId: SESSION, turnId: "t-1", message: "hi", store, emit: () => {}, engine,
+      abortSignal: controller.signal,
+    })
+  );
+  const error = steps.find((s) => s.kind === "error");
+  assert(error);
+  assertEquals((error.payload as { cancelled?: boolean }).cancelled, true);
+});
+
+// ...and only then: a plain engine failure is not a cancel.
+Deno.test("a delegated turn that fails on its own is not marked cancelled", async () => {
+  const agent = await loadAgent(TOY);
+  const { store, steps } = recordingStore();
+  await assertRejects(() =>
+    runDelegatedTurn({
+      agent, sessionId: SESSION, turnId: "t-1", message: "hi", store, emit: () => {},
+      engine: scriptedEngine([{ type: "result", session_id: SESSION, is_error: true, errors: ["boom"] }]),
+      abortSignal: new AbortController().signal,
+    })
+  );
+  const error = steps.find((s) => s.kind === "error");
+  assert(error);
+  assertEquals((error.payload as { cancelled?: boolean }).cancelled, undefined);
 });
 
 Deno.test("an engine's terminal failure fails the turn", async () => {

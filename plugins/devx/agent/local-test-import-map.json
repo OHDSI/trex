@@ -3,6 +3,15 @@
     "eve": "../../../core/server/agents/eve-shim/mod.ts",
     "eve/tools": "../../../core/server/agents/eve-shim/tools.ts",
     "eve/core/": "../../../core/server/agents/",
-    "edn-data": "npm:edn-data@^1"
+    "edn-data": "npm:edn-data@^1",
+    "ai": "npm:ai@^6",
+    "@ai-sdk/anthropic": "npm:@ai-sdk/anthropic@^3",
+    "@ai-sdk/openai": "npm:@ai-sdk/openai@^3",
+    "@ai-sdk/google": "npm:@ai-sdk/google@^3",
+    "@ai-sdk/amazon-bedrock": "npm:@ai-sdk/amazon-bedrock@^4.0.115",
+    "@ai-sdk/azure": "npm:@ai-sdk/azure@^3.0.142",
+    "@ai-sdk/google-vertex": "npm:@ai-sdk/google-vertex@^4.0.220",
+    "@ai-sdk/google-vertex/anthropic": "npm:@ai-sdk/google-vertex@^4.0.220/anthropic",
+    "@ai-sdk/google-vertex/maas": "npm:@ai-sdk/google-vertex@^4.0.220/maas"
   }
 }

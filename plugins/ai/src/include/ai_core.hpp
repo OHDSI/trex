@@ -8,6 +8,7 @@
 #include <mutex>
 #include <filesystem>
 #include <queue>
+#include <deque>
 #include <atomic>
 #include <thread>
 #include <condition_variable>
@@ -152,13 +153,18 @@ struct BatchRequest {
     bool completed = false;
 };
 
+// Lifecycle of a batch request: "pending" (queued) -> "running" -> "done" or
+// "error". GetBatchResult reports "not_found" for ids it does not know (never
+// submitted, or evicted once more than kMaxBatchResults finished results are
+// retained).
 struct BatchResult {
     std::string request_id;
+    std::string status = "pending";
     std::string response;
-    bool success;
+    bool success = false;
     std::string error_message;
-    std::chrono::steady_clock::time_point completed_at;
-    uint64_t processing_time_ms;
+    std::chrono::steady_clock::time_point completed_at{};
+    uint64_t processing_time_ms = 0;
 };
 
 class ContextPool {
@@ -219,11 +225,21 @@ private:
     std::atomic<bool> should_stop_cleanup_;
     
     
+    // Batch requests are consumed by a single worker thread (batch_processor_)
+    // started lazily on the first submit and stopped by StopBatchProcessor()
+    // (Cleanup / destructor). Finished results are kept in completion order and
+    // the oldest are evicted beyond kMaxBatchResults; submits beyond
+    // kMaxPendingBatchRequests unfinished requests are rejected.
+    static constexpr size_t kMaxBatchResults = 1000;
+    static constexpr size_t kMaxPendingBatchRequests = 1000;
     std::queue<BatchRequest> batch_queue_;
     std::mutex batch_mutex_;
     std::condition_variable batch_cv_;
     std::thread batch_processor_;
+    uint64_t batch_worker_gen_ = 0;
+    uint64_t batch_seq_ = 0;
     std::unordered_map<std::string, BatchResult> batch_results_;
+    std::deque<std::string> batch_finished_order_;
     
     
     std::unordered_map<std::string, std::shared_ptr<StreamingSession>> streaming_sessions_;
@@ -283,7 +299,9 @@ private:
     void StartBackgroundTasks();
     void StopBackgroundTasks();
     void CleanupTask();
-    void BatchProcessingTask();
+    void BatchProcessingTask(uint64_t generation);
+    void StopBatchProcessor();
+    void FinishBatchRequestLocked(const std::string& request_id, BatchResult result);
     void BackgroundCleanupWorker();
     void UpdateMemoryUsage();
     std::string GenerateRequestId();

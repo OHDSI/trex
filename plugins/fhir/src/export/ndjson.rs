@@ -10,14 +10,19 @@ pub fn build_create_job_sql(
     dataset_id: &str,
     resource_types: Option<&[String]>,
 ) -> String {
-    let types_str = resource_types.map(|ts| ts.join(",")).unwrap_or_default();
+    let types_str = resource_types
+        .unwrap_or_default()
+        .iter()
+        .map(|rt| format!("'{}'", rt.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "INSERT INTO {meta}._export_jobs (id, dataset_id, status, resource_types, created_at) \
-         VALUES ('{id}', '{ds}', 'accepted', '{types}', CURRENT_TIMESTAMP)",
+         VALUES ('{id}', '{ds}', 'accepted', [{types}], CURRENT_TIMESTAMP)",
         meta = meta_schema,
         id = job_id,
         ds = dataset_id.replace('\'', "''"),
-        types = types_str.replace('\'', "''")
+        types = types_str
     )
 }
 
@@ -164,9 +169,10 @@ pub async fn update_export_job_status(
     }
 }
 
-/// Execute an export job. Owns its own RequestConn so the connection lives for
-/// the entire background job, independent of the originating HTTP request.
+/// Take ownership of the connection that created the job. No second lease
+/// is needed to start work or to publish a failure.
 pub async fn execute_export(
+    conn: RequestConn,
     dataset_id: &str,
     job_id: &str,
     resource_types: &[String],
@@ -174,26 +180,91 @@ pub async fn execute_export(
 ) -> Result<Vec<(String, usize)>, String> {
     let schema_name = to_qualified_schema(db_name, dataset_id);
     let meta_schema = crate::sql_safety::to_qualified_meta_schema(db_name);
+    let result = write_snapshot(
+        &conn,
+        &schema_name,
+        &meta_schema,
+        dataset_id,
+        job_id,
+        resource_types,
+    )
+    .await;
+    if let Err(error) = &result {
+        let _ = conn.execute("ROLLBACK".into()).await;
+        update_export_job_status(
+            &conn,
+            job_id,
+            ExportStatus::Error,
+            None,
+            Some(error),
+            &meta_schema,
+        )
+        .await?;
+    }
+    result
+}
+
+async fn execute(conn: &RequestConn, sql: String) -> Result<(), String> {
+    match conn.execute(sql).await {
+        QueryResult::Error(e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+async fn write_snapshot(
+    conn: &RequestConn,
+    schema_name: &str,
+    meta_schema: &str,
+    dataset_id: &str,
+    job_id: &str,
+    resource_types: &[String],
+) -> Result<Vec<(String, usize)>, String> {
+    update_export_job_status(conn, job_id, ExportStatus::InProgress, None, None, meta_schema).await?;
+    execute(conn, "BEGIN".into()).await?;
+    // Keep snapshots in the dataset so dropping it also removes exported data.
+    let table = format!("{schema_name}._export_lines");
+    execute(
+        conn,
+        format!(
+            "CREATE TABLE IF NOT EXISTS {table} (job_id VARCHAR, kind VARCHAR, seq BIGINT, line VARCHAR)"
+        ),
+    )
+    .await?;
     let mut results = Vec::new();
-
-    let conn = RequestConn::new()?;
-
-    update_export_job_status(&conn, job_id, ExportStatus::InProgress, None, None, &meta_schema).await?;
-
+    let mut seen = std::collections::HashSet::new();
     for rt in resource_types {
-        let sql = build_export_select_sql(&schema_name, rt);
-
-        match conn.execute(sql).await {
-            QueryResult::Select { rows, .. } => {
-                results.push((rt.clone(), rows.len()));
-            }
-            QueryResult::Error(e) => {
-                if !e.contains("does not exist") {
-                    return Err(format!("Export failed for {}: {}", rt, e));
-                }
-            }
+        if !seen.insert(rt) {
+            continue;
+        }
+        let select = build_export_select_sql(schema_name, rt);
+        // A dataset may contain only a subset of the registered resource types.
+        let probe = format!("SELECT 1 FROM ({select}) AS resources LIMIT 0");
+        match conn.execute(probe).await {
+            QueryResult::Error(e) if e.contains("does not exist") && e.contains("Table") => continue,
+            QueryResult::Error(e) => return Err(e),
             _ => {}
         }
+        let sql = format!(
+            "INSERT INTO {table} SELECT '{job_id}', '{rt}', row_number() OVER (), json(_raw)::VARCHAR \
+             FROM ({select}) AS resources"
+        );
+        execute(conn, sql).await?;
+        let count = match conn
+            .execute(format!(
+                "SELECT count(*) FROM {table} WHERE job_id = '{job_id}' AND kind = '{rt}'"
+            ))
+            .await
+        {
+            QueryResult::Select { rows, .. } => rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("Invalid export row count")?,
+            QueryResult::Error(e) => return Err(e),
+            _ => return Err("Missing export row count".into()),
+        };
+        results.push((rt.clone(), count));
     }
 
     let output: Vec<Value> = results
@@ -202,17 +273,17 @@ pub async fn execute_export(
         .map(|(rt, count)| build_export_output_entry(dataset_id, rt, job_id, *count))
         .collect();
 
-    let output_json = serde_json::to_string(&output).unwrap_or_default();
+    let output_json = serde_json::to_string(&output).map_err(|e| e.to_string())?;
     update_export_job_status(
-        &conn,
+        conn,
         job_id,
         ExportStatus::Complete,
         Some(&output_json),
         None,
-        &meta_schema,
+        meta_schema,
     )
     .await?;
-
+    execute(conn, "COMMIT".into()).await?;
     Ok(results)
 }
 
@@ -245,20 +316,20 @@ mod tests {
     }
 
     #[test]
-    fn create_job_sql_includes_types_csv() {
+    fn create_job_sql_includes_types_array() {
         let types = vec!["Patient".to_string(), "Observation".to_string()];
         let sql = build_create_job_sql("\"db\".\"meta\"", "job1", "ds1", Some(&types));
         assert!(sql.starts_with("INSERT INTO \"db\".\"meta\"._export_jobs"));
         assert!(sql.contains("'job1'"));
         assert!(sql.contains("'ds1'"));
-        assert!(sql.contains("'Patient,Observation'"));
+        assert!(sql.contains("['Patient', 'Observation']"));
         assert!(sql.contains("'accepted'"));
     }
 
     #[test]
-    fn create_job_sql_with_no_types_is_empty_string() {
+    fn create_job_sql_with_no_types_is_empty_list() {
         let sql = build_create_job_sql("\"db\".\"meta\"", "job1", "ds1", None);
-        assert!(sql.contains("''")); // empty types literal
+        assert!(sql.contains("[]"));
     }
 
     #[test]

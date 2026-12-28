@@ -58,7 +58,10 @@ pack/
 
 Every `skills/<name>/SKILL.md` must carry a frontmatter `description:` line —
 it is the one-liner listed in the agent's system prompt. A `skills/` entry
-without a `SKILL.md` is skipped, matching the agent loader's behavior.
+without a `SKILL.md` is skipped, matching the agent loader's behavior, but a
+pack must contain at least one skill. Skill directory names follow the pack
+name rules (no `--`). Connection files must be `.ts`/`.js` modules that import
+`eve/connections`.
 
 ## Staging and namespacing
 
@@ -114,6 +117,8 @@ skill with a supporting reference file) to the toy agent:
 }
 ```
 
-Authoring details for the skills themselves (file format, how agents load
-them) are covered in the agents runtime guide at `core/server/agents/README.md`
-("Skill packs" section) in the source tree.
+How agents list and load skills at runtime (the built-in `skill` tool) is
+described in the [agents runtime overview](../agents/overview#built-in-tools).
+Authoring details are in [Agent Plugins](./agent-plugins#agent-directory-layout)
+and in `core/server/agents/README.md` ("Skill packs" section) in the source
+tree.

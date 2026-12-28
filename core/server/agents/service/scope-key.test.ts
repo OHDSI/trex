@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertNotEquals } from "jsr:@std/assert";
-import { bashExecutable, coarseScopeKey, deriveScopeKey, normalizePath } from "./scope-key.ts";
+import { bashExecutable, coarseScopeKey, deriveScopeKey, legacyScopeKey, normalizePath, touchedPaths } from "./scope-key.ts";
 import { matchEscalate, parseEscalateList } from "./approval-policy.ts";
 
 Deno.test("bashExecutable strips the directory and lowercases", () => {
@@ -74,6 +74,46 @@ Deno.test("deriveScopeKey keys path tools on the normalized path", () => {
   for (const tool of ["Write", "Edit", "DeleteFile", "SearchReplace"]) {
     assertEquals(deriveScopeKey(tool, { path: "./src/a.ts" }, WS), `${WS}+src/a.ts`);
   }
+});
+
+const PATCH = [
+  "*** Begin Patch",
+  "*** Add File: ./src/new.ts",
+  "+*** Delete File: not-a-header.ts",
+  "*** Update File: src/old.ts",
+  "*** Move to: lib/moved.ts",
+  "@@",
+  " *** Add File: also-not-a-header.ts",
+  "-a",
+  "+b",
+  "*** Update File: src/new.ts",
+  "@@",
+  "-x",
+  "+y",
+  "*** Delete File: gone.ts",
+  "*** End Patch",
+].join("\n");
+
+Deno.test("deriveScopeKey keys ApplyPatch on the sorted set of paths the patch names", () => {
+  assertEquals(
+    deriveScopeKey("ApplyPatch", { patch: PATCH }, WS),
+    `${WS}+${JSON.stringify(["gone.ts", "lib/moved.ts", "src/new.ts", "src/old.ts"])}`,
+  );
+});
+
+Deno.test("touchedPaths lists every file an ApplyPatch adds, updates, deletes or moves", () => {
+  assertEquals(touchedPaths("ApplyPatch", { patch: PATCH }), ["gone.ts", "lib/moved.ts", "src/new.ts", "src/old.ts"]);
+});
+
+Deno.test("ApplyPatch tolerates padded markers and a heredoc wrapper", () => {
+  const patch = "<<'EOF'\n *** Begin Patch\n  *** Add File: a.ts\n+x\n*** End Patch\nEOF";
+  assertEquals(touchedPaths("ApplyPatch", { patch }), ["a.ts"]);
+});
+
+Deno.test("ApplyPatch with no paths or a malformed patch keys on the empty action", () => {
+  assertEquals(deriveScopeKey("ApplyPatch", { patch: "nonsense" }, WS), `${WS}+`);
+  assertEquals(deriveScopeKey("ApplyPatch", { patch: 42 }, WS), `${WS}+`);
+  assertEquals(touchedPaths("ApplyPatch", {}), []);
 });
 
 Deno.test("deriveScopeKey keys pair tools on both endpoints", () => {
@@ -219,4 +259,76 @@ Deno.test("escalate floor: `git subtree push` is a push and does not slip throug
   assertEquals(tier("git subtree push --prefix=d origin main"), "hard");
   // The deliberate over-gate: the other subtree verbs escalate too.
   assertEquals(tier("git subtree add --prefix=d https://x main"), "hard");
+});
+
+// The background-process tools (devx functions/tools/bg_process.ts) run shell
+// commands too: BashStart's command and BashInput's text key like a Bash command.
+Deno.test("BashStart and BashInput derive Bash's scope key from what they run", () => {
+  assertEquals(deriveScopeKey("BashStart", { command: "npm run dev" }, "/ws"), deriveScopeKey("Bash", { command: "npm run dev" }, "/ws"));
+  assertEquals(deriveScopeKey("BashStart", { command: "cd x && rm -rf ." }, "/ws"), "/ws+cd+rm");
+  assertEquals(deriveScopeKey("BashInput", { id: "bg-1", text: "git push origin main" }, "/ws"), "/ws+git:push");
+  assertEquals(deriveScopeKey("BashOutput", { id: "bg-1" }, "/ws"), "/ws+");
+  assertEquals(deriveScopeKey("BashKill", { id: "bg-1" }, "/ws"), "/ws+");
+});
+
+Deno.test("the Bash escalate floor also covers BashStart and BashInput", () => {
+  const list = parseEscalateList(undefined);
+  assertEquals(matchEscalate(list, "BashStart", deriveScopeKey("BashStart", { command: "sudo make install" }, "/ws")), "hard");
+  assertEquals(matchEscalate(list, "BashInput", deriveScopeKey("BashInput", { text: "rm -rf build" }, "/ws")), "soft");
+  assertEquals(matchEscalate(list, "BashStart", deriveScopeKey("BashStart", { command: "npm run dev" }, "/ws")), null);
+  // A tool-wide entry for another tool must not start gating these by name prefix.
+  assertEquals(matchEscalate(parseEscalateList("BashFoo"), "BashStart", "/ws+npm"), null);
+});
+
+const keyOf = (command: string) => deriveScopeKey("Bash", { command }, "/w");
+
+Deno.test("a Bash key names what substitutions, background jobs, subshells and env run", () => {
+  for (
+    const [command, key] of [
+      ["ls $(git push)", "/w+git:push+ls"],
+      ['ls "$(git push)"', "/w+git:push+ls"],
+      ["ls `git push`", "/w+git:push+ls"],
+      ["ls <(git push)", "/w+git:push+ls"],
+      ["ls $(cat $(git push))", "/w+cat+git:push+ls"],
+      ["ls $((1 + $(git push)))", "/w+git:push+ls"],
+      ["ls & git push", "/w+git:push+ls"],
+      ["(git push)", "/w+git:push"],
+      ["env git push", "/w+git:push"],
+      ["env -i -u X A=1 /usr/bin/git push", "/w+git:push"],
+      ["env -S 'git push'", "/w+git:push"],
+      ["sh -c 'ls & git push'", "/w+git:push+ls"],
+      ['echo "\\"" ; git push', "/w+echo+git:push"],
+      ["ls # it's\ngit push", "/w+git:push+ls"],
+    ]
+  ) assertEquals([command, keyOf(command)], [command, key]);
+});
+
+Deno.test("a Bash key is unchanged for a command that uses none of those", () => {
+  for (
+    const [command, key] of [
+      ["ls", "/w+ls"],
+      ["env", "/w+env"],
+      ["npm test 2>&1 | tail -5", "/w+npm+tail"],
+      ["npm test &> out.txt", "/w+npm"],
+      ["cd a && git status", "/w+cd+git:status"],
+      ["echo '$(git push)'", "/w+echo"],
+      ["echo \\$(x", "/w+echo+x"],
+      ["grep 'a & b' f", "/w+grep"],
+    ]
+  ) assertEquals([command, keyOf(command)], [command, key]);
+});
+
+Deno.test("a computed program name is keyed on the exact command", () => {
+  const a = keyOf("$(which ls) -l");
+  assertEquals(a, keyOf("$(which ls) -l"));
+  assertNotEquals(a, keyOf("$(which ls) -a"));
+  assertNotEquals(keyOf('bash -c "$(cat a)"'), keyOf('bash -c "$(cat b)"'));
+});
+
+Deno.test("legacyScopeKey gives the key stored before nested commands were included", () => {
+  const legacy = (command: string) => legacyScopeKey("Bash", { command }, keyOf(command));
+  assertEquals(legacy("ls $(git push)"), "/w+ls");
+  assertEquals(legacy("env git push"), "/w+env");
+  assertEquals(legacy("ls | head"), undefined);
+  assertEquals(legacyScopeKey("Write", { path: "a" }, "/w+a"), undefined);
 });

@@ -35,7 +35,16 @@ pub fn validate_branch_name(name: &str) -> Result<(), Box<dyn Error>> {
     if !re {
         return Err(format!("Invalid branch name: \"{}\"", name).into());
     }
-    if name.contains("..") || name == "HEAD" || name.ends_with(".lock") {
+    // The charset above already excludes space, control chars, ~ ^ : ? * [ \
+    // and '@{'. The rest of `git check-ref-format --branch`, plus no leading
+    // '-' so the name can never be read as an option.
+    if name == "HEAD"
+        || name == "@"
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.ends_with('.')
+        || name.split('/').any(|c| c.is_empty() || c.starts_with('.') || c.ends_with(".lock"))
+    {
         return Err(format!("Invalid branch name: \"{}\"", name).into());
     }
     Ok(())

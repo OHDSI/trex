@@ -1,3 +1,5 @@
+import { SERVE_FROM_HEADER } from "./serve-from.ts";
+
 // Identity headers the gateway injects into the worker request from VERIFIED
 // auth context (authContext/pluginAuthz on the trex path, d2eAuthn on the d2e
 // path). Workers such as the sibyl functions (metadata-api, hades-api,
@@ -17,9 +19,15 @@ const TRANSPORT_STRIP_HEADERS = [
   "transfer-encoding",
 ];
 
+// Gateway-only control headers: consumed by the proxy itself (the dev-only
+// serve-from override, see serve-from.ts) and never forwarded to the function,
+// whether or not the override is enabled.
+const GATEWAY_CONTROL_HEADERS = [SERVE_FROM_HEADER];
+
 const STRIP_HEADERS = new Set<string>([
   ...TRANSPORT_STRIP_HEADERS,
   ...INJECTED_IDENTITY_HEADERS,
+  ...GATEWAY_CONTROL_HEADERS,
 ]);
 
 export interface WorkerAuthContext {

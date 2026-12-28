@@ -7,6 +7,7 @@ export default wrap({
   description: readFileTool.description,
   schema: readFileTool.parameters,
   execute: readFileTool.execute,
+  executeRich: readFileTool.executeRich,
   modifiesState: readFileTool.modifiesState,
   defaultConsent: readFileTool.defaultConsent,
 });

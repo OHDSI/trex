@@ -10,6 +10,10 @@ export interface DiscordMessageAttachment {
   url: string;
   contentType?: string;
   size?: number;
+  // Discord username of whoever posted the file. Optional: a task thread has
+  // several people in it, and the coder is told whose screenshot/mockup a
+  // file is; older callers simply leave it out.
+  author?: string;
 }
 
 export interface DiscordMessageEvent {
@@ -64,19 +68,31 @@ export function parseDiscordMessageEvent(value: unknown): DiscordMessageEvent | 
   };
 }
 
-/**
- * Renders message attachments as a structured block for the agent turn. The
- * block carries METADATA ONLY (name/url/type) — never file content — so the
- * orchestrator can relay the files (e.g. via askCodeAgent's `attachments`)
- * without describing or embedding them. Empty string when there are none.
- */
-export function formatAttachmentsBlock(attachments: readonly DiscordMessageAttachment[] | undefined): string {
-  if (!attachments || attachments.length === 0) return "";
-  const entries = attachments.map((a) => ({
+// The relayable metadata of one attachment: name/url/contentType/author.
+function attachmentEntry(a: DiscordMessageAttachment, author?: string) {
+  const by = a.author ?? author;
+  return {
     name: a.name,
     url: a.url,
     ...(a.contentType ? { contentType: a.contentType } : {}),
-  }));
+    ...(by ? { author: by } : {}),
+  };
+}
+
+/**
+ * Renders message attachments as a structured block for the agent turn. The
+ * block carries METADATA ONLY (name/url/type and who posted it) — never file
+ * content — so the orchestrator can relay the files (e.g. via askCodeAgent's
+ * `attachments`) without describing or embedding them. `author` (the
+ * poster's username) applies to entries that do not name one themselves.
+ * Empty string when there are none.
+ */
+export function formatAttachmentsBlock(
+  attachments: readonly DiscordMessageAttachment[] | undefined,
+  author?: string,
+): string {
+  if (!attachments || attachments.length === 0) return "";
+  const entries = attachments.map((a) => attachmentEntry(a, author));
   return `<attachments>\n${JSON.stringify(entries)}\n</attachments>`;
 }
 
@@ -217,6 +233,8 @@ export interface HistoryMessage {
   attachments?: readonly DiscordMessageAttachment[];
 }
 
+const THREAD_STARTER_MESSAGE_TYPE = 21;
+
 /** Fetches up to `limit` messages (before `before` when given), returned OLDEST-first. */
 export async function fetchMessagesBefore(
   api: DiscordApiOptions,
@@ -236,6 +254,14 @@ export async function fetchMessagesBefore(
   // Discord returns newest-first; reverse for a chronological context block.
   return rows
     .filter((m): m is Record<string, unknown> => isObject(m))
+    // A thread created from a message opens with a THREAD_STARTER_MESSAGE
+    // (type 21): authored by the thread's creator (the bot), EMPTY content,
+    // pointing at the parent-channel message that started the task. Render
+    // that referenced message in its place; drop the stub when it is absent.
+    .flatMap((m) => {
+      if (m.type !== THREAD_STARTER_MESSAGE_TYPE) return [m];
+      return isObject(m.referenced_message) ? [m.referenced_message] : [];
+    })
     .map((m) => {
       const author = isObject(m.author) ? m.author : {};
       const attachments = (Array.isArray(m.attachments) ? m.attachments : [])
@@ -270,7 +296,7 @@ export function formatMessagesBlock(
     // Attachment metadata (name/url) after the text, NOT truncated with it —
     // the url must survive intact for the agent to relay it (askCodeAgent).
     const att = (m.attachments ?? [])
-      .map((a) => ` [attachment: ${JSON.stringify({ name: a.name, url: a.url, ...(a.contentType ? { contentType: a.contentType } : {}) })}]`)
+      .map((a) => ` [attachment: ${JSON.stringify(attachmentEntry(a, m.author))}]`)
       .join("");
     return `${label} ${content.replace(/\n/g, " ")}${att}`;
   });

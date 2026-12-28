@@ -226,6 +226,70 @@
     (let [stream (java.io.ByteArrayInputStream. (.getBytes "{\"x\":1}"))]
       (is (= "{\"x\":1}" (#'webapi/normalize-proxy-body stream))))))
 
+;; cache/status must not depend on the shared session, which a running preview
+;; can hold for longer than the ATTACH retry waits.
+(deftest cache-status-attaches-on-own-session-test
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                       "cache-status" (make-array java.nio.file.attribute.FileAttribute 0)))
+        cache-file (java.io.File. dir "src.db")
+        attached (atom #{})
+        busy! (fn [d] (when (= :shared d)
+                        (throw (ex-info "session 58 busy" {}))))
+        status #(:body (#'webapi/handle-get-cache-status :shared "src" {}))
+        configured (webapi/get-cache-path-from-config)]
+    (try
+      (webapi/set-config! {:cache-path (.getPath dir)})
+      (with-redefs [webapi/find-source-by-key (fn [_] {:source-key "src"})
+                    trexsql.db/with-request-session (fn [_db f] (f :own-session))
+                    trexsql.datamart/is-attached? (fn [d code] (busy! d) (contains? @attached code))
+                    trexsql.db/attach-cache-file! (fn [d code _] (busy! d) (swap! attached conj code))
+                    trexsql.jobs/get-job-status (fn [_ _] nil)]
+        (testing "no cache file: nothing is attached"
+          (is (false? (:cacheAttached (status))))
+          (is (empty? @attached)))
+        (spit cache-file "x")
+        (testing "an existing cache is attached while the shared session is busy"
+          (is (true? (:cacheAttached (status))))
+          (is (= #{"src"} @attached)))
+        (testing "a failed attach is reported as not attached"
+          (reset! attached #{})
+          (with-redefs [trexsql.db/attach-cache-file! (fn [& _] (throw (ex-info "locked" {})))]
+            (is (false? (:cacheAttached (status)))))))
+      (finally
+        (webapi/set-config! {:cache-path configured})
+        (.delete cache-file)
+        (.delete dir)))))
+
+;; Cache files are named after the sanitized source key, so a UUID-keyed
+;; source must still be recognised as the owner of its cache.
+(deftest list-cache-files-orphaned-test
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                       "cache-files" (make-array java.nio.file.attribute.FileAttribute 0)))
+        keys #{"a0000000-1111-2222-3333-444444444444"
+               "90000000-1111-2222-3333-444444444444"
+               "plain_key"}
+        codes ["a0000000_1111_2222_3333_444444444444"
+               "_90000000_1111_2222_3333_444444444444"
+               "plain_key"
+               "b0000000_1111_2222_3333_444444444444"]
+        files (mapv #(java.io.File. dir (str % ".db")) codes)
+        configured (webapi/get-cache-path-from-config)]
+    (try
+      (webapi/set-config! {:cache-path (.getPath dir)})
+      (trexsql.identity/set-security-disabled! true)
+      (run! #(spit % "x") files)
+      (with-redefs [webapi/find-source-by-key (fn [k] (when (keys k) {:source-key k}))
+                    trexsql.datamart/is-attached? (fn [_ _] false)]
+        (let [listed (get-in (#'webapi/handle-list-cache-files :db)
+                             [:body :files])]
+          (is (= (zipmap codes [false false false true])
+                 (into {} (map (juxt :databaseCode :orphaned)) listed)))))
+      (finally
+        (webapi/set-config! {:cache-path configured})
+        (trexsql.identity/set-security-disabled! false)
+        (run! #(.delete ^java.io.File %) files)
+        (.delete dir)))))
+
 ;; Live-preview queue (cache/count, cache/inclusion): overlapping previews
 ;; wait for a slot instead of failing with `session <n> busy`.
 
@@ -430,22 +494,36 @@
     (is (= "jane" (get lowered "x-trex-vouched-login")))
     (is (= "user" (get lowered "x-trex-vouched-role")))))
 
-(deftest agent-proxy-is-unchanged-when-auth-is-off
+(deftest agent-proxy-needs-only-a-login-when-auth-is-off
+  (doseq [login [nil "anonymous"]]
+    (let [[resp calls] (with-proxy-env {:enabled false}
+                         #(#'webapi/agent-proxy-handler (agent-request login)))]
+      (is (= 401 (:status resp)))
+      (is (empty? calls))))
   (let [[resp calls] (with-proxy-env {:enabled false :permissions #{}}
-                       #(#'webapi/agent-proxy-handler (agent-request nil)))
+                       #(#'webapi/agent-proxy-handler (agent-request "jane")))
         sent (sent-headers (first calls))]
     (is (= 200 (:status resp)))
     (is (= "service-key" (get sent "apikey")))
     (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
+
+(deftest agent-proxy-serves-a-webapi-that-has-no-sign-in-method
+  (trexsql.identity/set-security-disabled! true)
+  (try
+    (let [[resp calls] (with-proxy-env {:enabled false}
+                         #(#'webapi/agent-proxy-handler (agent-request nil)))]
+      (is (= 200 (:status resp)))
+      (is (= "service-key" (get (sent-headers (first calls)) "apikey"))))
+    (finally (trexsql.identity/set-security-disabled! false))))
 
 (deftest agent-proxy-drops-browser-identity-headers-even-when-auth-is-off
   ;; The node honours those headers next to the service key, so a browser that
   ;; could pass them through would choose who it is there.
   (let [[_ calls] (with-proxy-env {:enabled false}
                     #(#'webapi/agent-proxy-handler
-                      (agent-request nil {"x-trex-vouched-login" "root"
-                                          "x-trex-vouched-role" "admin"
-                                          "x-trex-vouched-issuer" "webapi"})))
+                      (agent-request "jane" {"x-trex-vouched-login" "root"
+                                             "x-trex-vouched-role" "admin"
+                                             "x-trex-vouched-issuer" "webapi"})))
         sent (sent-headers (first calls))]
     (is (= "service-key" (get sent "apikey")))
     (is (not-any? #(contains? sent %) trexsql.identity/vouch-header-names))))
@@ -555,3 +633,21 @@
   (let [router (r/router webapi/routes {:conflicts nil})]
     (is (= "api/ready" (get-in (r/match-by-path router "/trex-proxy/api/ready")
                                [:path-params :path])))))
+
+(deftest headless-mount-requires-a-configured-upstream-and-vouched-user
+  (let [call (fn [enabled base path]
+               (with-redefs [webapi/headless-upstream (constantly base)]
+                 (with-proxy-env {:enabled enabled :permissions #{"trex:pythia"}}
+                   #(#'webapi/agent-proxy-handler
+                     (assoc-in (agent-request "jane") [:path-params :path] path)))))
+        base "http://trex:8001/plugins/ohdsi/pythia-headless"
+        path "headless/eve/v1/session/test-id/stream"
+        [response calls] (call true base path)]
+    (is (= 200 (:status response)))
+    (is (= base (:base (first calls))))
+    (is (= "/eve/v1/session/test-id/stream" (get-in calls [0 :request :uri])))
+    (is (= "jane" (get (sent-headers (first calls)) "x-trex-vouched-login")))
+    (doseq [[resp requests] [(call false base path) (call true nil path)
+                            (call true base "headless/chat")]]
+      (is (= 404 (:status resp)))
+      (is (empty? requests)))))

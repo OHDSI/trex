@@ -41,6 +41,26 @@ Deno.test("fetchRecentMessages calls the Discord API with auth and maps results 
   assertEquals(seenAuth, "Bot T");
 });
 
+Deno.test("fetchRecentMessages shows a thread's empty starter stub (type 21) as the message it references", async () => {
+  const fetchFn = (() =>
+    Promise.resolve(new Response(JSON.stringify([
+      { id: "m3", type: 0, author: { username: "claw" }, content: "on it" },
+      {
+        id: "m2",
+        type: 21,
+        author: { username: "claw" },
+        content: "",
+        referenced_message: { id: "p1", type: 0, author: { username: "alice" }, content: "add a last sign-in column" },
+      },
+      { id: "m1", type: 21, author: { username: "claw" }, content: "" },
+    ]), { status: 200 }))) as unknown as typeof fetch;
+  const msgs = await fetchRecentMessages(fetchFn, { botToken: "T", channelId: "123", limit: 50 });
+  assertEquals(msgs, [
+    { id: "m3", author: "claw", content: "on it" },
+    { id: "p1", author: "alice", content: "add a last sign-in column" },
+  ]);
+});
+
 // Regression: a correctly-written <@id> mention rendered but pinged NOBODY —
 // the default allowed_mentions {parse: []} suppressed it. Explicit user
 // mentions in content must be allowed through (roles/@everyone stay blocked).

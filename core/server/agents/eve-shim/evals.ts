@@ -3,7 +3,8 @@
 // loadable by a trex-side fallback runner.
 export interface EvalDef {
   description?: string;
-  judge?: string;
+  // eve 1.x: a judge config object ({ model, modelOptions }).
+  judge?: unknown;
   // deno-lint-ignore no-explicit-any
   test: (t: any) => Promise<void>;
 }

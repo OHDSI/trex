@@ -10,7 +10,7 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw acts on the @mention task and treats the <channel_messages> block as background, not re-fetched",
   async test(t) {
-    const session = await driveClaw(
+    const turn = await driveClaw(
       t,
       "<channel_messages>\n" +
         "carol: the sales dashboard feels sluggish with a lot of rows\n" +
@@ -18,7 +18,7 @@ export default defineEval({
         "</channel_messages>\n\n" +
         "@trex add server-side filtering to the sales dashboard: filter by region and date, results under 1s.",
     );
-    session.notCalledTool("fetchChannelHistory");
-    session.calledTool("askCodeAgent");
+    turn.notCalledTool("fetchChannelHistory");
+    turn.calledTool("askCodeAgent");
   },
 });

@@ -1,3 +1,5 @@
+use crate::sql_safety::escape_identifier;
+
 /// Build an INSERT ... SELECT that uses json_transform() to decompose _raw into typed columns.
 pub fn build_insert_sql(
     schema: &str,
@@ -11,11 +13,11 @@ pub fn build_insert_sql(
     let prefixed_cols = prefixed_column_list(column_names, "t");
 
     format!(
-        "INSERT INTO {schema}.\"{table}\" (_id, _version_id, _last_updated, _is_deleted, _raw{col_suffix}) \
+        "INSERT INTO {schema}.{table} (_id, _version_id, _last_updated, _is_deleted, _raw{col_suffix}) \
          SELECT $1, {version}, CURRENT_TIMESTAMP, false, $2::JSON{sel_suffix} \
          FROM (SELECT UNNEST(json_transform($2::JSON, '{spec}'))) AS t",
         schema = schema,
-        table = table,
+        table = escape_identifier(table),
         version = version,
         spec = escaped_spec,
         col_suffix = if column_names.is_empty() { String::new() } else { format!(", {}", quoted_cols) },
@@ -34,7 +36,7 @@ pub fn build_update_sql(
     let escaped_spec = transform_spec.replace('\'', "''");
     let set_cols = column_names
         .iter()
-        .map(|c| format!("\"{}\" = t.\"{}\"", c, c))
+        .map(|c| format!("{c} = t.{c}", c = escape_identifier(c)))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -45,13 +47,13 @@ pub fn build_update_sql(
     };
 
     format!(
-        "UPDATE {schema}.\"{table}\" SET \
+        "UPDATE {schema}.{table} SET \
          _version_id = {version}, _last_updated = CURRENT_TIMESTAMP, \
          _is_deleted = false, _raw = $2::JSON{set_suffix} \
          FROM (SELECT UNNEST(json_transform($2::JSON, '{spec}'))) AS t \
          WHERE _id = $1",
         schema = schema,
-        table = table,
+        table = escape_identifier(table),
         version = version,
         spec = escaped_spec,
         set_suffix = set_suffix,
@@ -71,11 +73,11 @@ pub fn build_upsert_sql(
     let prefixed_cols = prefixed_column_list(column_names, "t");
 
     format!(
-        "INSERT OR REPLACE INTO {schema}.\"{table}\" (_id, _version_id, _last_updated, _is_deleted, _raw{col_suffix}) \
+        "INSERT OR REPLACE INTO {schema}.{table} (_id, _version_id, _last_updated, _is_deleted, _raw{col_suffix}) \
          SELECT $1, {version}, CURRENT_TIMESTAMP, false, $2::JSON{sel_suffix} \
          FROM (SELECT UNNEST(json_transform($2::JSON, '{spec}'))) AS t",
         schema = schema,
-        table = table,
+        table = escape_identifier(table),
         version = version,
         spec = escaped_spec,
         col_suffix = if column_names.is_empty() { String::new() } else { format!(", {}", quoted_cols) },
@@ -86,7 +88,7 @@ pub fn build_upsert_sql(
 fn quoted_column_list(names: &[String]) -> String {
     names
         .iter()
-        .map(|c| format!("\"{}\"", c))
+        .map(|c| escape_identifier(c))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -94,7 +96,7 @@ fn quoted_column_list(names: &[String]) -> String {
 fn prefixed_column_list(names: &[String], prefix: &str) -> String {
     names
         .iter()
-        .map(|c| format!("{}.\"{}\"", prefix, c))
+        .map(|c| format!("{}.{}", prefix, escape_identifier(c)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -187,5 +189,14 @@ mod tests {
         assert!(sql.starts_with("UPDATE \"myschema\".\"patient\" SET"));
         assert!(sql.contains("\"gender\" = t.\"gender\""));
         assert!(sql.contains("WHERE _id = $1"));
+    }
+
+    #[test]
+    fn names_are_quoted() {
+        let cols = vec!["a\"b".to_string()];
+        let insert = build_insert_sql("s", "t\"x", 1, "{}", &cols);
+        assert!(insert.contains("INTO s.\"t\"\"x\" ("), "{insert}");
+        assert!(insert.contains("_raw, \"a\"\"b\") SELECT"), "{insert}");
+        assert!(build_update_sql("s", "t", 1, "{}", &cols).contains("\"a\"\"b\" = t.\"a\"\"b\""));
     }
 }

@@ -13,11 +13,13 @@ function stubSql(rowsByMatch: Array<{ match: RegExp; rows: unknown[] }>) {
   return { sql, calls };
 }
 
+const ADMIN = { "x-user-role": "admin" };
+
 const req = (body?: unknown) =>
-  new Request("http://x/support", body ? { method: "POST", body: JSON.stringify(body) } : {});
+  new Request("http://x/support", body ? { method: "POST", body: JSON.stringify(body), headers: ADMIN } : { headers: ADMIN });
 
 const patchReq = (body: unknown) =>
-  new Request("http://x/support", { method: "PATCH", body: JSON.stringify(body) });
+  new Request("http://x/support", { method: "PATCH", body: JSON.stringify(body), headers: ADMIN });
 
 // Mirrors index.ts: the dispatcher passes url.pathname as `path`, while `req`
 // carries the real URL (with query string) that handlers must read params from.
@@ -108,4 +110,31 @@ Deno.test("unmatched path falls through with null", async () => {
   const { sql } = stubSql([]);
   const res = await handleSupportRoutes("/x/chats", "GET", req(), "u1", sql, CORS);
   assertEquals(res, null);
+});
+
+Deno.test("only an admin edits support settings", async () => {
+  const { sql, calls } = stubSql([]);
+  for (const [path, method] of [
+    ["/x/support/user-map", "POST"],
+    ["/x/support/user-map/1", "PATCH"],
+    ["/x/support/user-map/1", "DELETE"],
+    ["/x/support/slack-allowlist", "POST"],
+    ["/x/support/slack-allowlist/1", "DELETE"],
+  ]) {
+    const asUser = new Request("http://x/support", { method, headers: { "x-user-role": "user" } });
+    assertEquals((await handleSupportRoutes(path, method, asUser, "u1", sql, CORS))!.status, 403);
+  }
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("agents keep reading the lookups without an admin role", async () => {
+  const { sql } = stubSql([{ match: /slack_allowlist/, rows: [{ id: "1" }] }]);
+  const check = await handleSupportRoutes(
+    "/x/support/slack-allowlist/check", "GET", reqWithUrl("http://x/support/slack-allowlist/check?user=U1"), "u1", sql, CORS,
+  );
+  assertEquals(await check!.json(), { allowed: true });
+  const ids = await handleSupportRoutes(
+    "/x/support/discord-ids", "GET", reqWithUrl("http://x/support/discord-ids?logins=a"), "u1", sql, CORS,
+  );
+  assertEquals(ids!.status, 200);
 });

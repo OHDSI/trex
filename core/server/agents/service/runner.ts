@@ -3,17 +3,39 @@
 // via the store AND emits live events. Extracted/adapted from
 // plugins/devx/functions/agent.ts.
 // deno-lint-ignore-file no-explicit-any
-import { streamText, stepCountIs } from "ai";
-import { cacheProviderOptions, mergeProviderOptions, reasoningEffortProviderOptions, resolveModelForTurn, withSystemCachePoint } from "./model.ts";
+import { generateText, streamText, stepCountIs } from "ai";
+import {
+  cacheProviderOptions,
+  mergeProviderOptions,
+  parseModelString,
+  reasoningEffortProviderOptions,
+  resolveModelForTurn,
+  withMessageCachePoints,
+  withSystemCachePoint,
+} from "./model.ts";
+import { estimatePrefixTokens, resolveContextWindow } from "./context/budget.ts";
+import type { ModelMessage } from "./context/history.ts";
+import { makeMidTurnCompactor } from "./context/midturn.ts";
+import { limitRequestImages, maxImagesPerRequest } from "./tool-media.ts";
 import type { HookCtx, ToolDef } from "../eve-shim/types.ts";
 import type { LoadedAgent } from "../loader.ts";
 import type { AgentStore } from "./store.ts";
 import type { AgentEvent } from "./events.ts";
-import { buildSdkTools, resolveInstructions, resolveUserMessage } from "./toolset.ts";
-import { classifyModelError, type ModelRetryOpts, retryEmitter, streamWithModelRetry } from "./retry.ts";
+import { buildSdkTools, createSkillLoadTracker, resolveInstructions, resolveUserMessage } from "./toolset.ts";
+import {
+  classifyModelError,
+  COMPACTION_MAX_ATTEMPTS,
+  COMPACTION_MAX_RETRY_DELAY_MS,
+  type ModelRetryOpts,
+  retryEmitter,
+  streamWithModelRetry,
+  withModelRetry,
+} from "./retry.ts";
 import type { ConnectionProviderOpts } from "../connections/provider.ts";
 import type { SpawnCapabilities } from "./spawn.ts";
 import type { EscalateList } from "./approval-policy.ts";
+import { makeSteer } from "./steer.ts";
+import { isUserCancel, TURN_CANCEL_REASON, TURN_CANCELLED_ERROR } from "./aborts.ts";
 
 interface RunTurnOpts {
   agent: LoadedAgent;
@@ -72,18 +94,30 @@ interface RunTurnOpts {
   unattended?: boolean;
   channelBound?: boolean;
   approverReachable?: boolean;
+  // 'auto' puts a gate that would wait for a human to the reviewer first
+  // (auto-review.ts). Read once per turn from the session (V15).
+  approvalMode?: "ask" | "auto";
   escalate?: EscalateList;
   // Cancels this turn's model call and every step after it. Handed straight
   // to streamText, which is the only thing here that can be mid-flight for
-  // minutes. Set by handler.ts's startTurn for a CHILD turn (depth 1), from
-  // the per-worker registry agent_stop triggers — see aborts.ts. Undefined
-  // for every other turn: nothing else can be stopped from the outside today,
-  // and an unused controller per turn is bookkeeping nobody reads.
+  // minutes. Set by handler.ts's startTurn for every turn, from the
+  // per-worker registry agent_stop (children) and the cancel route (any
+  // session) trigger — see aborts.ts.
   abortSignal?: AbortSignal;
+  // Aborts abortSignal's controller. A top-level turn calls it when steering
+  // (steer.ts) finds the turn's row no longer running — ended from another
+  // worker, whose abort cannot reach this one — so the turn stops at that
+  // step. Set by handler.ts's startTurn alongside abortSignal.
+  abortTurn?: (reason: unknown) => void;
   // Test seam for the model-call retry schedule (service/retry.ts): lets a
   // test assert the 5s/10s/20s/40s waits without spending 75 seconds in
   // them. Undefined in production, where retry.ts uses a real timer.
   retrySleep?: ModelRetryOpts["sleep"];
+  // Test seam for mid-turn compaction's summarizer (context/midturn.ts).
+  // Undefined in production, where the summary comes from a tools-less
+  // generateText call on this turn's own model — the same request shape
+  // handler.ts builds for pre-turn compaction.
+  summarizer?: (req: { system: string; messages: ModelMessage[] }) => Promise<string>;
 }
 
 // A child has exactly ONE turn, so a message queued for it (spawn.ts's
@@ -177,6 +211,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // turn.failed/session.failed pair, same as any other pre-stream failure.
   const model = opts.model ?? await resolveModelForTurn(agent.config, opts.hookCtx);
   const system = await resolveInstructions(agent, opts.metadata, opts.hookCtx);
+  const resolvedSteps = opts.hookCtx && agent.config.resolveMaxSteps
+    ? await agent.config.resolveMaxSteps(opts.hookCtx)
+    : undefined;
+  const maxSteps = resolvedSteps ?? agent.config.maxSteps ?? 25;
   const rawUserContent = typeof opts.message === "string" ? opts.message : JSON.stringify(opts.message);
   const userContent = await resolveUserMessage(agent, rawUserContent, opts.hookCtx);
   const messages = [...opts.history, { role: "user" as const, content: userContent }];
@@ -186,6 +224,12 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
     store.addStep(turnId, ++stepSeq, kind, name, payload, usage).catch((e) =>
       console.error("agents: step persist failed:", e)
     );
+  // An error step for a turn the user cancelled says so, which is what the v27
+  // stream turns into eve's turn.cancelled (stream-v27.ts). However the abort
+  // surfaced (abort part, error part, or a rejection before the first part),
+  // the signal's reason is the one fact that tells a cancel from a failure.
+  const errorPayload = (message: string) =>
+    isUserCancel(opts.abortSignal) ? { message, cancelled: true } : { message };
 
   const clientOnlyNames = new Set(
     Object.entries(agent.tools).filter(([, d]) => (d as ToolDef).clientOnly).map(([n]) => n),
@@ -226,20 +270,126 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
   // Async now that a top-level dynamic-tools.ts provider may need to run
   // (opts already carries hookCtx — see RunTurnOpts — so ToolBuildCtx picks
   // it up via the spread).
-  const tools = await buildSdkTools({ ...opts, model, toolEmit });
+  // One per turn, shared with the compactor below so a skill load it
+  // summarizes away can be loaded in full again (see createSkillLoadTracker).
+  const skillLoads = createSkillLoadTracker();
+  const tools = await buildSdkTools({ ...opts, model, toolEmit, skillLoads });
   // Cache the stable TOOLS+SYSTEM prefix on bedrock and the direct
   // anthropic provider (no-op on every other provider — see
   // withSystemCachePoint in model.ts). `system` here is identical across
   // every step of this turn AND across turns for the same agent+metadata,
   // making it (together with `tools`, cached transitively — see
-  // withSystemCachePoint) the high-value cache target the brief calls for;
-  // per-turn `messages` are deliberately left uncached since they change
-  // every turn.
+  // withSystemCachePoint) the high-value cache target the brief calls for.
+  // The conversation itself is marked per step instead, in prepareStep below
+  // (withMessageCachePoints), since it grows every step.
   // Built ONCE and hoisted out of startStream, unlike everything else in the
   // request: it owns a buffer of follow-ups drained from the database but not
   // yet delivered, and rebuilding it per attempt would reset that buffer to
   // empty and destroy them. See makePrepareStep.
-  const prep = opts.depth === 1 ? makePrepareStep({ sessionId: opts.sessionId, store: opts.store }) : undefined;
+  // A top-level turn (depth 0) gets steering instead: see steer.ts.
+  const prep = opts.depth === 1
+    ? makePrepareStep({ sessionId: opts.sessionId, store: opts.store })
+    : opts.depth === 0
+    ? makeSteer({
+      sessionId: opts.sessionId, turnId, store: opts.store, emit, persist,
+      // A user cancel keeps its reason, so the error step says cancelled
+      // (errorPayload) exactly as it would had the cancel reached this worker.
+      onTurnStopped: (error) =>
+        opts.abortTurn?.(error === TURN_CANCELLED_ERROR ? TURN_CANCEL_REASON : `turn ended elsewhere: ${error ?? "no longer running"}`),
+    })
+    : undefined;
+
+  // Mid-turn compaction (context/midturn.ts), for every turn. Hoisted for the
+  // same reason as `prep`: it holds the turn's checkpoint, which every later
+  // step (and a retried attempt) must keep applying. Pure computation unless
+  // the prompt is over the threshold, so unlike the follow-up drain it costs
+  // nothing on the common path.
+  const contextConfig = agent.config.context;
+  let modelId = typeof model?.modelId === "string" ? model.modelId : "";
+  try {
+    if (agent.config.model) modelId = parseModelString(agent.config.model).modelId;
+  } catch {
+    // Malformed static model string: keep the resolved model's own id (or ""
+    // -> the conservative fallback window), as handler.ts does pre-turn.
+  }
+  // Per-request image cap (tool-media.ts limitRequestImages): applied inside
+  // compaction, so its estimate counts only the images actually sent, and
+  // once more on the final list below (steering/follow-ups may follow it).
+  const maxImages = maxImagesPerRequest();
+  const limitImages = (msgs: any[]) => limitRequestImages(msgs, maxImages);
+  const compactor = makeMidTurnCompactor({
+    config: contextConfig,
+    window: resolveContextWindow(modelId, contextConfig.contextWindow),
+    prefixTokens: estimatePrefixTokens(system, Object.entries(tools) as never),
+    initialMessageCount: messages.length,
+    turnId,
+    callModel: opts.summarizer ?? ((req) =>
+      withModelRetry(async () => {
+        const { text } = await generateText({
+          model,
+          system: req.system,
+          messages: req.messages as any,
+          maxOutputTokens: agent.config.maxOutputTokens,
+          abortSignal: opts.abortSignal,
+        });
+        return text;
+      }, {
+        onRetry: retryEmitter(emit, { turnId, phase: "compaction" }),
+        maxAttempts: COMPACTION_MAX_ATTEMPTS,
+        maxDelayMs: COMPACTION_MAX_RETRY_DELAY_MS,
+        sleep: opts.retrySleep,
+        signal: opts.abortSignal,
+      })),
+    persist: (checkpoint) => {
+      skillLoads.forgetToolCalls(checkpoint.summarizedToolCallIds);
+      return persist("compaction", null, checkpoint);
+    },
+    emit,
+    onCompact: agent.config.onCompact,
+    hookCtx: opts.hookCtx,
+    shapeMessages: limitImages,
+  });
+  // A child's follow-ups go on top of compaction: they are meant for this step
+  // only (makePrepareStep) and must not be summarized away. Steered messages
+  // (depth 0) go in first instead: steer.ts re-inserts every one of them on
+  // each step by its position in the uncompacted list, so it must see that
+  // list, and compaction then keeps them as the user messages they are.
+  const prepareMessages = async (args: { messages: any[]; steps?: any[] }): Promise<{ messages?: any[] }> => {
+    if (prep && opts.depth === 0) {
+      const r = await prep.prepareStep({ messages: args.messages });
+      const steered = "messages" in r ? r.messages as any[] : args.messages;
+      const compacted = await compactor.prepare({ ...args, messages: steered });
+      return compacted ? { messages: compacted } : steered === args.messages ? {} : { messages: steered };
+    }
+    const compacted = await compactor.prepare(args);
+    if (prep) {
+      const r = await prep.prepareStep({ messages: compacted ?? args.messages });
+      if ("messages" in r) return { messages: r.messages as any[] };
+    }
+    return compacted ? { messages: compacted } : {};
+  };
+  // Prompt-cache markers go on LAST, on exactly the list the model receives
+  // after compaction, steering and child follow-ups (see
+  // withMessageCachePoints). They never feed back into later steps: ai
+  // rebuilds each step's input from the original messages plus the response
+  // messages, not from what this returned, and compaction/steering only ever
+  // see that unmarked input. ai@6 calls prepareStep for step 0 as well
+  // (stepNumber 0), so the initial request is covered. `previousLength` is
+  // the message count this turn's previous step sent; it resets at step 0 so
+  // a retried attempt (a fresh streamText, see startStream) starts clean.
+  let previousLength: number | undefined;
+  const prepareStep = async (args: { messages: any[]; steps?: any[]; stepNumber?: number }) => {
+    const prepared = await prepareMessages(args);
+    // The image cap goes on after compaction/steering/follow-ups and before
+    // the cache markers, which stay LAST.
+    const limited = limitImages(prepared.messages ?? args.messages);
+    const r = limited === args.messages ? prepared : { ...prepared, messages: limited };
+    const sent = r.messages ?? args.messages;
+    const boundary = args.stepNumber === 0 ? undefined : previousLength;
+    previousLength = sent.length;
+    const marked = withMessageCachePoints(model, sent, boundary);
+    return marked ? { ...r, messages: marked } : r;
+  };
 
   // A factory, not a value: streamWithModelRetry calls it again for each
   // retry, and a streamText result is single-use. Every argument it closes
@@ -251,10 +401,10 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
       system: withSystemCachePoint(model, system),
       messages,
       tools,
-      // Only ever set for a child turn (see RunTurnOpts.abortSignal). Passing
-      // undefined is exactly the same as not passing it at all.
+      // See RunTurnOpts.abortSignal. Passing undefined is exactly the same as
+      // not passing it at all.
       abortSignal: opts.abortSignal,
-      stopWhen: stepCountIs(agent.config.maxSteps ?? 25),
+      stopWhen: stepCountIs(maxSteps),
       maxOutputTokens: agent.config.maxOutputTokens,
       // openai/Responses caches automatically; a stable per-agent key keeps the
       // TOOLS+SYSTEM prefix routed to the same cache across turns. No-op ({}) for
@@ -268,14 +418,11 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
         cacheProviderOptions(model, agent.dir),
         reasoningEffortProviderOptions(model, agent.config.reasoningEffort, agent.dir),
       ),
-      // Only wired for a CHILD turn (depth===1). prepareStep runs on every
-      // step of every turn if it's set at all — leaving it undefined for the
-      // overwhelming majority (top-level) case means zero DB round trips for
-      // a feature only children use, rather than relying on makePrepareStep's
-      // own no-op path to be cheap enough. `opts.depth` is already derived once
-      // per turn by handler.ts's startTurn (store.isChildSession) — reusing it
-      // here costs nothing extra.
-      ...(prep ? { prepareStep: prep.prepareStep } : {}),
+      // Wired for every turn: mid-turn compaction first, then `prep` on the
+      // compacted messages — a child turn (depth===1) drains agent_send
+      // messages, a top-level turn (depth===0) steers in messages a human
+      // sent mid-turn (steer.ts).
+      prepareStep,
       // ai's default onError console.errors EVERY stream failure, including
       // the attempts retry.ts is about to abandon — so a 429 that recovered on
       // attempt 2 still printed a stack trace that reads like a failed turn.
@@ -312,7 +459,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
     });
   } catch (err) {
     const message = String(err ?? "unknown model error");
-    await persist("error", null, { message });
+    await persist("error", null, errorPayload(message));
     throw new Error(message);
   }
 
@@ -421,6 +568,28 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
           await persist("tool-result", p.toolName, { toolCallId: p.toolCallId, output: p.output });
           break;
         }
+        case "tool-error": {
+          // The tool threw. The SDK already hands the error to the model for
+          // the rest of this turn; persisting it too keeps a replay honest —
+          // without a stored result, history.ts's ensureToolResultsPresent
+          // would claim the turn was interrupted. Stored as a tool-result row
+          // flagged isError, so every reader of tool-result rows (history.ts,
+          // handler.ts's stepToEvent, stream-v27.ts) sees it as a failure.
+          const p = part as any;
+          const message = p.error instanceof Error ? p.error.message : String(p.error ?? "tool failed");
+          const output = { error: message };
+          emit({
+            type: "action.result",
+            data: {
+              turnId,
+              result: { kind: "tool-result", callId: p.toolCallId, toolName: p.toolName, output },
+              status: "failed",
+              error: { code: "tool_failed", message },
+            },
+          });
+          await persist("tool-result", p.toolName, { toolCallId: p.toolCallId, output, isError: true });
+          break;
+        }
         case "finish-step": {
           // Overwritten on every step, so after the stream drains this holds
           // the FINAL step's prefill — see lastStepInputTokens' declaration.
@@ -458,6 +627,9 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
             lastStepInputTokens,
             cacheReadInputTokens: p.totalUsage?.inputTokenDetails?.cacheReadTokens,
             cacheWriteInputTokens: p.totalUsage?.inputTokenDetails?.cacheWriteTokens,
+            // Summed over the steps like the rest of totalUsage; the flat
+            // `reasoningTokens` is ai@6's deprecated alias of the same number.
+            reasoningTokens: p.totalUsage?.outputTokenDetails?.reasoningTokens ?? p.totalUsage?.reasoningTokens,
           };
           // eve's client only reads the final reply off message.completed
           // (see events.ts) — emit it once, right before turn.completed, when
@@ -521,7 +693,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
           // never end up notifying nobody.
           const reason = (part as any).reason;
           const message = `agents: turn aborted${reason ? `: ${reason}` : ""}`;
-          await persist("error", null, { message });
+          await persist("error", null, errorPayload(message));
           throw new Error(message);
         }
         case "error": {
@@ -531,7 +703,7 @@ export async function runTurn(opts: RunTurnOpts): Promise<{ text: string; finish
           // session.failed per failed turn); emitting here too produced a
           // duplicate turn.failed on the wire. The error *step* is still
           // persisted here so replay reconstructs the failure.
-          await persist("error", null, { message });
+          await persist("error", null, errorPayload(message));
           throw new Error(message);
         }
       }

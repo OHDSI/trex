@@ -34,18 +34,58 @@ pub fn unwrap_elm_library(elm: Value) -> Value {
     }
 }
 
+/// Extract the `messages` from a cql2elm error payload (`{"error":true,"messages":[...]}`).
+fn translator_error_messages(payload: &Value) -> Option<String> {
+    if payload.get("error").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let messages: Vec<String> = payload
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|m| m.as_str().map(str::to_string).unwrap_or_else(|| m.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(if messages.is_empty() {
+        "unknown translator error".to_string()
+    } else {
+        messages.join("; ")
+    })
+}
+
 /// Classify a DuckDB error from the cql translator into either a "not loaded" BadRequest
-/// or a generic BadRequest with the message embedded.
+/// or a generic BadRequest with the message embedded. cql2elm raises translation errors
+/// with its JSON error payload as the error text; those messages are surfaced directly.
 pub fn map_cql_translate_error(msg: &str) -> AppError {
-    if msg.contains("does not exist") || msg.contains("trex_fhir_cql_translate") {
+    if let Some(start) = msg.find("{\"error\"") {
+        if let Ok(payload) = serde_json::from_str::<Value>(&msg[start..]) {
+            if let Some(messages) = translator_error_messages(&payload) {
+                return AppError::BadRequest(format!("CQL translation failed: {}", messages));
+            }
+        }
+    }
+    if msg.contains("does not exist") && msg.contains("trex_fhir_cql_translate") {
         AppError::BadRequest(
             "CQL text translation requires the cql2elm extension to be loaded. \
-             Provide pre-compiled ELM JSON via the 'library' field instead."
+             Provide pre-compiled ELM JSON instead."
                 .to_string(),
         )
     } else {
         AppError::BadRequest(format!("CQL translation failed: {}", msg))
     }
+}
+
+/// Parse the translator's VARCHAR result: an error payload becomes a BadRequest,
+/// otherwise the ELM JSON is returned with its `library` wrapper removed.
+pub fn parse_cql_translate_output(elm_str: &str) -> Result<Value, AppError> {
+    let elm: Value = serde_json::from_str(elm_str)
+        .map_err(|e| AppError::Internal(format!("Invalid ELM JSON from translator: {}", e)))?;
+    if let Some(messages) = translator_error_messages(&elm) {
+        return Err(AppError::BadRequest(format!("CQL translation failed: {}", messages)));
+    }
+    Ok(unwrap_elm_library(elm))
 }
 
 /// Search a Library resource's `content` array for application/elm+json data and
@@ -121,7 +161,8 @@ pub async fn evaluate_cql(
     }
 }
 
-async fn translate_cql_to_elm(state: &AppState, cql_text: &str) -> Result<Value, AppError> {
+/// Translate CQL text to ELM JSON via the cql2elm extension's `trex_fhir_cql_translate`.
+pub async fn translate_cql_to_elm(state: &AppState, cql_text: &str) -> Result<Value, AppError> {
     let sql = build_cql_translate_sql(cql_text);
     let conn = state.new_request_conn().map_err(AppError::Internal)?;
     match conn.execute(sql).await {
@@ -133,14 +174,12 @@ async fn translate_cql_to_elm(state: &AppState, cql_text: &str) -> Result<Value,
                 .ok_or_else(|| {
                     AppError::Internal("CQL translation returned no result".to_string())
                 })?;
-
-            let elm: Value = serde_json::from_str(elm_str).map_err(|e| {
-                AppError::Internal(format!("Invalid ELM JSON from translator: {}", e))
-            })?;
-
-            Ok(unwrap_elm_library(elm))
+            parse_cql_translate_output(elm_str)
         }
-        QueryResult::Error(e) => Err(map_cql_translate_error(&e)),
+        QueryResult::Error(e) => {
+            eprintln!("[fhir] CQL translation error: {}", e);
+            Err(map_cql_translate_error(&e))
+        }
         _ => Err(AppError::Internal(
             "Unexpected result from CQL translation".to_string(),
         )),
@@ -400,6 +439,55 @@ mod tests {
             }
             other => panic!("expected BadRequest, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn map_cql_translate_error_duckdb_missing_function() {
+        let err = map_cql_translate_error(
+            "Catalog Error: Scalar Function with name trex_fhir_cql_translate does not exist!",
+        );
+        match err {
+            AppError::BadRequest(m) => assert!(m.contains("cql2elm extension to be loaded")),
+            other => panic!("expected BadRequest, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_cql_translate_error_surfaces_translator_messages() {
+        // cql2elm raises the translator's JSON error payload as the DuckDB error text.
+        let err = map_cql_translate_error(
+            r#"Invalid Input Error: {"error":true,"messages":["Could not resolve identifier Foo","Library X does not exist"]}"#,
+        );
+        match err {
+            AppError::BadRequest(m) => {
+                assert!(!m.contains("cql2elm extension to be loaded"), "{}", m);
+                assert!(m.contains("Could not resolve identifier Foo"), "{}", m);
+                assert!(m.contains("Library X does not exist"), "{}", m);
+            }
+            other => panic!("expected BadRequest, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_translate_output_unwraps_library() {
+        let elm = parse_cql_translate_output(r#"{"library":{"identifier":{"id":"L1"}}}"#).unwrap();
+        assert_eq!(elm["identifier"]["id"], "L1");
+    }
+
+    #[test]
+    fn parse_translate_output_error_payload_is_bad_request() {
+        let err = parse_cql_translate_output(r#"{"error":true,"messages":["Syntax error at 1:5"]}"#)
+            .unwrap_err();
+        match err {
+            AppError::BadRequest(m) => assert!(m.contains("Syntax error at 1:5"), "{}", m),
+            other => panic!("expected BadRequest, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_translate_output_invalid_json_is_internal() {
+        let err = parse_cql_translate_output("not json").unwrap_err();
+        assert!(matches!(err, AppError::Internal(_)), "{:?}", err);
     }
 
     #[test]

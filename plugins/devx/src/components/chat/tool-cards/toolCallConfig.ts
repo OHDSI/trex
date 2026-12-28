@@ -24,6 +24,7 @@ const toolConfigMap: Record<string, ToolConfig> = {
   Write: { label: "Write File", icon: Pencil, accentColor: "amber" },
   Edit: { label: "Edit File", icon: Pencil, accentColor: "amber" },
   SearchReplace: { label: "Search & Replace", icon: Pencil, accentColor: "amber" },
+  ApplyPatch: { label: "Apply Patch", icon: Pencil, accentColor: "amber" },
 
   // File read tools
   Read: { label: "Read File", icon: FileText, accentColor: "blue" },

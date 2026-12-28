@@ -5,6 +5,8 @@
 import { ensureAppWorkspace, ensureWorkspace } from "../../functions/tools/workspace.ts";
 import { readMetadata } from "./context.ts";
 import { acceptDeclaredWorkspace, loadSessionScope } from "./session_scope.ts";
+import { ensureTaskWorkspace, type TaskWorktreeDeps } from "./task_worktree.ts";
+import type { TaskWorkspace } from "../../functions/coder_context.ts";
 import { UNAVAILABLE_TOOL_ERROR } from "../../functions/lib/eve_run.ts";
 // Type-only, erased at runtime — same posture as agent.ts's ToolDef import
 // (these types are not part of eve's public re-export surface).
@@ -16,6 +18,8 @@ import { runApprovalGate } from "eve/core/service/approval-gate.ts";
 import { toDevxToolInput } from "eve/core/service/engine/tool-input.ts";
 import { deriveScopeKey } from "eve/core/service/scope-key.ts";
 import { parseEscalateList, resolveEscalateFor } from "eve/core/service/approval-policy.ts";
+import { type GenerateFn, resolveReviewerModel, reviewerGenerate, scratchDirFor } from "eve/core/service/auto-review.ts";
+import { ensureScratchDir, SCRATCH_DIR } from "../../functions/tools/scratch.ts";
 
 export const SIDECAR_ENGINE_NAME = "claude-code";
 
@@ -70,6 +74,7 @@ export type SidecarStream = (args: {
   appId?: string;
   chatMode: string;
   workspacePathOverride?: string;
+  taskWorkspace?: TaskWorkspace;
   allowedTools?: readonly string[];
   settings: Record<string, unknown>;
   history: Array<{ role: string; content: string }>;
@@ -175,6 +180,34 @@ export interface SidecarEngineDeps {
   escalate?: string;
   approvalPollMs?: number;
   approvalTimeoutMs?: number;
+  // Builds the auto-mode reviewer; undefined leaves every gate with the human.
+  // Defaults to defaultSidecarReviewer. A test seam, like `stream`.
+  buildReviewer?: (env: HookCtx["env"]) => GenerateFn | undefined;
+  // Overrides for the channel task worktree's git/filesystem steps. A test
+  // seam, like `stream`.
+  taskWorktree?: TaskWorktreeDeps;
+}
+
+// Auto mode's reviewer for the delegated loop. The model loop reviews with
+// the coder's own model when TREX_AUTO_REVIEW_MODEL is unset (toolset.ts),
+// but this loop has no AI SDK model: the sidecar holds its own Claude Code
+// credentials. So the reviewer exists only when TREX_AUTO_REVIEW_MODEL names
+// one that can be built from the deployment's env.
+let warnedNoReviewer = false;
+export function defaultSidecarReviewer(env: HookCtx["env"]): GenerateFn | undefined {
+  let why = "TREX_AUTO_REVIEW_MODEL is not set";
+  if (env("TREX_AUTO_REVIEW_MODEL")) {
+    try {
+      return reviewerGenerate(resolveReviewerModel(undefined, env));
+    } catch (e) {
+      why = `TREX_AUTO_REVIEW_MODEL could not be built (${e instanceof Error ? e.message : String(e)})`;
+    }
+  }
+  if (!warnedNoReviewer) {
+    warnedNoReviewer = true;
+    console.warn(`devx sidecar: auto mode is on but ${why} — gates go to a human instead`);
+  }
+  return undefined;
 }
 
 /**
@@ -203,12 +236,14 @@ async function* runSidecarTurn(
   if (!userId) throw new Error("devx sidecar engine requires an authenticated user");
   const { appId } = readMetadata(ctx.metadata);
   const store = createStore(ctx.sql);
-  const [{ plugin, agentName }, settings, unattended, channelBound, approverReachable, scope] = await Promise.all([
+  const [{ plugin, agentName }, settings, unattended, channelBound, approverReachable, approvalMode, scope] = await Promise.all([
     gateContext(ctx.sql, turn.sessionId),
     readSettings(ctx.sql, userId),
     store.isUnattended(turn.sessionId),
     store.isChannelBound(turn.sessionId),
     store.isApproverReachable(turn.sessionId),
+    // Auto mode, read the way handler.ts reads it for the model loop.
+    store.getApprovalMode(turn.sessionId),
     // Core's delegated path (handler.ts's runDelegatedTurn) calls NEITHER
     // resolveInstructions nor buildSdkTools, so agent.ts's filterTools /
     // resolveWorkspace never fire here — this engine reads the scope itself.
@@ -218,14 +253,30 @@ async function* runSidecarTurn(
   // resolveWorkspace) — a grant for one app must not cover another. A session
   // that declared an isolated run worktree gets that instead, through the SAME
   // validator agent.ts uses; a rejected value falls back to the derived tree.
-  const workspace = acceptDeclaredWorkspace(scope.workspace, userId) ??
+  // Next, a channel task's own worktree (task_worktree.ts): this path runs no
+  // buildInstructions, so it is created or reused here.
+  const declared = acceptDeclaredWorkspace(scope.workspace, userId);
+  const taskWorkspace = declared ? undefined : await ensureTaskWorkspace(
+    { sessionId: turn.sessionId, userId, appId, metadata: ctx.metadata, sql: ctx.sql },
+    ctx,
+    deps.taskWorktree,
+  );
+  const workspace = declared ?? taskWorkspace?.path ??
     (appId ? await ensureAppWorkspace(userId, appId) : await ensureWorkspace(userId));
+  // The scratch directory the prompt (coder_context.ts's buildScratchRule)
+  // sends the coder to. The SDK's own Bash does not export TMPDIR, so only
+  // the directory and its info/exclude line are set up here.
+  await ensureScratchDir(workspace);
   const escalate = resolveEscalateFor(authoredEscalate, parseEscalateList(ctx.env("AGENTS_ESCALATE_TOOLS")), agentName);
   // handler.ts:978 does exactly this before handing `unattended` to the tool
   // set: a channel-bound session never writes the unattended column
   // (spawn.ts's own note), so reading the column alone would gate every Write
   // and Bash on a claw coder session and park it on a human who is not there.
   const noHuman = unattended || channelBound;
+  // Same reviewer shape as toolset.ts's; without one an auto session's gates
+  // go to the human, as in ask mode.
+  const generate = approvalMode === "auto" ? (deps.buildReviewer ?? defaultSidecarReviewer)(ctx.env) : undefined;
+  const reviewer = generate ? { generate, store } : undefined;
 
   // THE re-pointing (Task 6): the sidecar's permission request is decided by
   // eve's gate against this turn's own row, not by devx's
@@ -240,6 +291,7 @@ async function* runSidecarTurn(
       return { behavior: "deny", message: `${req.toolName} is not in this session's tool allowlist` };
     }
     const mapped = toDevxToolInput(req.toolName, req.input);
+    let updatedInput = req.input;
     const refusal = await runApprovalGate({
       toolName: mapped.tool,
       input: mapped.input,
@@ -255,14 +307,23 @@ async function* runSidecarTurn(
       channelBound,
       approverReachable,
       escalate,
+      approvalMode,
+      reviewer,
+      // No skill script roots: the SDK runs its own skills from the
+      // sidecar's home, not from this agent's staged directory.
+      reviewContext: { workspace, scratchDir: scratchDirFor(workspace, SCRATCH_DIR), scratchIsTmpdir: false },
       approvalPollMs: deps.approvalPollMs,
       approvalTimeoutMs: deps.approvalTimeoutMs,
       signal: turn.signal,
+      // Bash only, whose `command` field the SDK names the same way.
+      onRuleAllowed: ({ command }) => {
+        updatedInput = { ...req.input, command };
+      },
     });
     // The sidecar re-runs the tool with updatedInput, so it must get the
     // SDK's own shape back — the devx mapping above exists only to scope the
     // consent, never to rewrite the call.
-    return refusal ? { behavior: "deny", message: refusal.error } : { behavior: "allow", updatedInput: req.input };
+    return refusal ? { behavior: "deny", message: refusal.error } : { behavior: "allow", updatedInput };
   };
 
   // Do not silently degrade: a tool this path cannot provide is never CALLED,
@@ -297,6 +358,8 @@ async function* runSidecarTurn(
     // Without this the sidecar re-derives appId ? app tree : user tree, and an
     // autonomous run mutates the main app tree instead of its own worktree.
     workspacePathOverride: workspace,
+    // Lets the prompt name that tree and the upstream commit it is built on.
+    taskWorkspace,
     // Becomes the SDK's `tools` option (the base built-in set) in
     // fn-claude-code/server.js. resolvePermission below still re-checks it:
     // that is what covers MCP tools, which `tools` does not govern.

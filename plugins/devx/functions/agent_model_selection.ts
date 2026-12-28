@@ -29,7 +29,7 @@ export async function getAgentModelSelections(
      WHERE s.user_id = $1`,
     [userId],
   );
-  const out: Record<AgentName, AgentModelSelection | null> = { devx: null, claw: null, d2esupport: null };
+  const out: Record<AgentName, AgentModelSelection | null> = { devx: null, claw: null, d2esupport: null, triage: null };
   for (const row of result.rows as any[]) {
     out[row.agent as AgentName] = {
       agent: row.agent,

@@ -5,7 +5,7 @@
 // onResult) is dropped to wrapToolWithCap(tool, config) — no callback,
 // asserted on the return value instead. See toolset.ts for why.
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
-import { buildSdkTools, INITIAL_POLL_MS, nextPollDelay, restrictChildSkills, wrapToolWithCap } from "./toolset.ts";
+import { buildSdkTools, createSkillLoadTracker, createToolLock, INITIAL_POLL_MS, nextPollDelay, restrictChildSkills, wrapToolWithCap } from "./toolset.ts";
 import { DEFAULT_CONTEXT_CONFIG } from "./context/budget.ts";
 import { assembleHistory } from "./context/history.ts";
 import { loadAgent } from "../loader.ts";
@@ -1169,6 +1169,24 @@ Deno.test("a successful file tool records its path", async () => {
   assertEquals(recorded, [["src/a.ts"]]);
 });
 
+Deno.test("a successful ApplyPatch records every path it names", async () => {
+  const recorded: string[][] = [];
+  const ctx = gatedCtx({
+    unattended: true,
+    store: gateStore({ recordTouchedPaths: (_t: string, p: string[]) => { recorded.push(p); return Promise.resolve(); } }),
+  });
+  ctx.agent.tools.ApplyPatch = {
+    description: "ApplyPatch",
+    inputSchema: { type: "object", properties: { patch: { type: "string" } } },
+    needsApproval: true,
+    execute: () => Promise.resolve("Success. Updated the following files:"),
+  };
+  const tools = await buildSdkTools(ctx);
+  const patch = "*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n@@\n-x\n+y\n*** Add File: ./c.ts\n+z\n*** End Patch";
+  await run(tools, "ApplyPatch", { patch });
+  assertEquals(recorded, [["a.ts", "b.ts", "c.ts"]]);
+});
+
 Deno.test("a denied call records nothing", async () => {
   const recorded: string[][] = [];
   const tools = await buildSdkTools(gatedCtx({
@@ -1189,4 +1207,358 @@ Deno.test("Bash records nothing", async () => {
   }));
   await run(tools, "Bash", { command: "rm -rf x" });
   assertEquals(recorded, []);
+});
+
+// ---------------------------------------------------------------------------
+// Per-turn tool lock: the AI SDK runs every tool call of one step at once, so
+// two edits of the same file would race. State-changing tools run alone.
+// ---------------------------------------------------------------------------
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+// Lets every already-queued microtask and timer run, so a holder that could
+// start has started.
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+Deno.test("tool lock: two exclusive holders run one after the other", async () => {
+  const lock = createToolLock();
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  const ra = lock.run(true, async () => { log.push("a start"); await a.promise; log.push("a end"); });
+  const rb = lock.run(true, async () => { log.push("b start"); await b.promise; log.push("b end"); });
+  await settle();
+  assertEquals(log, ["a start"]);
+  b.resolve();
+  await settle();
+  assertEquals(log, ["a start"], "b must not start while a holds the lock");
+  a.resolve();
+  await Promise.all([ra, rb]);
+  assertEquals(log, ["a start", "a end", "b start", "b end"]);
+});
+
+Deno.test("tool lock: two shared holders overlap", async () => {
+  const lock = createToolLock();
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  const ra = lock.run(false, async () => { log.push("a start"); await a.promise; log.push("a end"); });
+  const rb = lock.run(false, async () => { log.push("b start"); await b.promise; log.push("b end"); });
+  await settle();
+  assertEquals(log, ["a start", "b start"]);
+  a.resolve();
+  b.resolve();
+  await Promise.all([ra, rb]);
+});
+
+Deno.test("tool lock: an exclusive holder waits for running readers, and later readers wait for it", async () => {
+  const lock = createToolLock();
+  const log: string[] = [];
+  const r1 = deferred();
+  const w = deferred();
+  const p1 = lock.run(false, async () => { log.push("r1 start"); await r1.promise; log.push("r1 end"); });
+  const pw = lock.run(true, async () => { log.push("w start"); await w.promise; log.push("w end"); });
+  const p2 = lock.run(false, () => { log.push("r2 start"); return Promise.resolve(); });
+  await settle();
+  assertEquals(log, ["r1 start"], "the writer waits for r1, and r2 queues behind the writer");
+  r1.resolve();
+  await settle();
+  assertEquals(log, ["r1 start", "r1 end", "w start"]);
+  w.resolve();
+  await Promise.all([p1, pw, p2]);
+  assertEquals(log, ["r1 start", "r1 end", "w start", "w end", "r2 start"]);
+});
+
+Deno.test("tool lock: a holder that throws releases the lock", async () => {
+  const lock = createToolLock();
+  await assertRejects(() => lock.run(true, () => Promise.reject(new Error("boom"))), Error, "boom");
+  // A synchronous throw inside the holder releases it too.
+  await assertRejects(() => lock.run(true, () => { throw new Error("sync boom"); }), Error, "sync boom");
+  let ran = false;
+  await lock.run(true, () => { ran = true; return Promise.resolve(); });
+  assert(ran, "the lock was left held after a failing holder");
+});
+
+function lockAgentTools(log: string[], gates: Record<string, Promise<void>>) {
+  const make = (name: string, modifiesState: boolean) => ({
+    description: name,
+    inputSchema: { type: "object", properties: {} },
+    modifiesState,
+    execute: async () => {
+      log.push(`${name} start`);
+      await gates[name];
+      log.push(`${name} end`);
+      return "ok";
+    },
+  });
+  return {
+    EditA: make("EditA", true),
+    EditB: make("EditB", true),
+    ReadA: make("ReadA", false),
+    ReadB: make("ReadB", false),
+  };
+}
+
+// deno-lint-ignore no-explicit-any
+const execTool = (tools: Record<string, any>, name: string) => tools[name].execute({}, { toolCallId: name, messages: [] });
+
+Deno.test("buildSdkTools: two modifiesState tools of one turn run one at a time", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  Object.assign(agent.tools, lockAgentTools(log, { EditA: a.promise, EditB: b.promise }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const pa = execTool(tools, "EditA");
+  const pb = execTool(tools, "EditB");
+  await settle();
+  b.resolve();
+  await settle();
+  assertEquals(log, ["EditA start"]);
+  a.resolve();
+  await Promise.all([pa, pb]);
+  assertEquals(log, ["EditA start", "EditA end", "EditB start", "EditB end"]);
+});
+
+// A call queued behind the lock when its turn is cancelled must not run once
+// the lock frees: the turn is over, and its state-changing work with it.
+Deno.test("buildSdkTools: a call still waiting for the lock when its turn is aborted never runs", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  b.resolve();
+  Object.assign(agent.tools, lockAgentTools(log, { EditA: a.promise, EditB: b.promise }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const controller = new AbortController();
+  // deno-lint-ignore no-explicit-any
+  const exec = (name: string) => (tools as Record<string, any>)[name].execute({}, {
+    toolCallId: name, messages: [], abortSignal: controller.signal,
+  });
+  const pa = exec("EditA");
+  const pb = exec("EditB");
+  await settle();
+  controller.abort("turn cancelled by user");
+  a.resolve();
+  await pa;
+  await assertRejects(() => pb, Error, "aborted");
+  assertEquals(log, ["EditA start", "EditA end"], "EditB must not start after the abort");
+});
+
+// The signal reaches the tool itself, so a long-running tool can stop too.
+Deno.test("buildSdkTools: an authored tool gets the turn's abort signal in its context", async () => {
+  const agent = await loadAgent(TOY);
+  let seen: AbortSignal | undefined;
+  agent.tools.Probe = {
+    description: "probe", inputSchema: { type: "object", properties: {} },
+    execute: (_i: unknown, ctx: { signal?: AbortSignal }) => {
+      seen = ctx.signal;
+      return Promise.resolve("ok");
+    },
+  } as never;
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const controller = new AbortController();
+  // deno-lint-ignore no-explicit-any
+  await (tools as Record<string, any>).Probe.execute({}, { toolCallId: "p", messages: [], abortSignal: controller.signal });
+  assertEquals(seen, controller.signal);
+});
+
+Deno.test("buildSdkTools: read-only tools of one turn run concurrently", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const a = deferred();
+  const b = deferred();
+  Object.assign(agent.tools, lockAgentTools(log, { ReadA: a.promise, ReadB: b.promise }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const pa = execTool(tools, "ReadA");
+  const pb = execTool(tools, "ReadB");
+  await settle();
+  assertEquals(log, ["ReadA start", "ReadB start"]);
+  a.resolve();
+  b.resolve();
+  await Promise.all([pa, pb]);
+});
+
+Deno.test("buildSdkTools: a modifiesState tool waits for a running read-only tool", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const r = deferred();
+  const w = deferred();
+  Object.assign(agent.tools, lockAgentTools(log, { ReadA: r.promise, EditA: w.promise }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const pr = execTool(tools, "ReadA");
+  const pw = execTool(tools, "EditA");
+  await settle();
+  w.resolve();
+  await settle();
+  assertEquals(log, ["ReadA start"]);
+  r.resolve();
+  await Promise.all([pr, pw]);
+  assertEquals(log, ["ReadA start", "ReadA end", "EditA start", "EditA end"]);
+});
+
+Deno.test("buildSdkTools: a throwing modifiesState tool releases the lock", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const failing = deferred();
+  Object.assign(agent.tools, lockAgentTools(log, { EditA: failing.promise, EditB: Promise.resolve() }));
+  const tools = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const pa = execTool(tools, "EditA");
+  const pb = execTool(tools, "EditB");
+  failing.reject(new Error("old_text not found"));
+  await assertRejects(() => pa, Error, "old_text not found");
+  assertEquals(await pb, "ok");
+  assertEquals(log, ["EditA start", "EditB start", "EditB end"]);
+});
+
+Deno.test("buildSdkTools: the lock is per turn — two turns' modifying tools do not wait on each other", async () => {
+  const agent = await loadAgent(TOY);
+  const log: string[] = [];
+  const a = deferred();
+  Object.assign(agent.tools, lockAgentTools(log, { EditA: a.promise, EditB: Promise.resolve() }));
+  const turn1 = await buildSdkTools({ agent, sessionId: "s-1", depth: 0, hookCtx: fakeHookCtx() });
+  const turn2 = await buildSdkTools({ agent, sessionId: "s-2", depth: 0, hookCtx: fakeHookCtx() });
+  const pa = execTool(turn1, "EditA");
+  await settle();
+  assertEquals(await execTool(turn2, "EditB"), "ok");
+  a.resolve();
+  await pa;
+});
+
+Deno.test("createSkillLoadTracker: same content dedupes, changed content and compacted calls reload", () => {
+  const t = createSkillLoadTracker();
+  assertEquals(t.previous("a", "v1"), undefined);
+  t.record("a", "v1", "c-1");
+  t.record("b", "x", "c-2");
+  assertEquals(t.previous("a", "v1"), { toolCallId: "c-1" });
+  assertEquals(t.previous("a", "v2"), undefined, "an edited skill is sent again");
+  t.forgetToolCalls(["c-1"]);
+  assertEquals(t.previous("a", "v1"), undefined, "a load summarized away is sent again");
+  assertEquals(t.previous("b", "x"), { toolCallId: "c-2" }, "loads still in context stay deduped");
+});
+
+// --- Image results (tool-media.ts) ------------------------------------------
+// An authored tool returning a ToolMediaResult: the SDK/step store/client see
+// text only, the model sees the image via toModelOutput within the turn.
+
+const PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+// deno-lint-ignore no-explicit-any
+function fakeMediaAgent(onToolResult?: any): any {
+  return {
+    dir: "fake-media-agent",
+    tools: {
+      look: {
+        description: "look",
+        inputSchema: { type: "object", properties: {} },
+        execute: () =>
+          Promise.resolve({
+            type: "tool-media",
+            text: "Screenshot captured: http://x (X)",
+            media: [{ type: "image", data: PNG_B64, mediaType: "image/png", label: ".devx-tmp/screenshots/a.png" }],
+          }),
+      },
+    },
+    skills: [],
+    subagents: {},
+    connections: {},
+    config: { context: DEFAULT_CONTEXT_CONFIG, maxSteps: 25, ...(onToolResult ? { onToolResult } : {}) },
+  };
+}
+
+type MediaTool = {
+  execute: (i: unknown, o?: unknown) => Promise<unknown>;
+  toModelOutput: (o: { toolCallId: string; input: unknown; output: unknown }) => Promise<unknown> | unknown;
+};
+
+Deno.test("buildSdkTools: an image result reaches the model as image-data, but the tool's output stays text", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert(typeof out === "string");
+  assert(!(out as string).includes(PNG_B64), "base64 must not be in the persisted/streamed output");
+  assert((out as string).includes("Screenshot captured"));
+  const model = await t.toModelOutput({ toolCallId: "c1", input: {}, output: out });
+  assertEquals(model, {
+    type: "content",
+    value: [{ type: "text", text: out }, { type: "image-data", data: PNG_B64, mediaType: "image/png" }],
+  });
+  // assembleHistory replays the stored string: a later turn gets the note, never the image.
+  const replay = assembleHistory(
+    [{
+      seq: 1,
+      message: "hi",
+      metadata: null,
+      steps: [
+        { kind: "tool-call", name: "look", payload: { toolCallId: "c1", input: {} } },
+        { kind: "tool-result", name: "look", payload: { toolCallId: "c1", output: out } },
+      ],
+    }],
+    DEFAULT_CONTEXT_CONFIG,
+  );
+  const result = replay.find((m) => m.role === "tool");
+  assertEquals((result as { content: Array<{ output: unknown }> }).content[0].output, { type: "text", value: out });
+});
+
+Deno.test("buildSdkTools: a text-only model gets the tool's text plus a not-shown note, no image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "openai.responses", modelId: "qwen2.5-coder" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert((out as string).includes("Image not shown"));
+  assertEquals(await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }), { type: "text", value: out });
+});
+
+Deno.test("buildSdkTools: an onToolResult hook that rewrites an image result also drops the image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent(() => Promise.resolve("redacted")),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assertEquals(out, "redacted");
+  assertEquals(await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }), { type: "text", value: "redacted" });
+});
+
+Deno.test("buildSdkTools: a plain authored tool's toModelOutput keeps the SDK's default mapping", async () => {
+  const tools = await buildSdkTools({ agent: await loadAgent(TOY), sessionId: "s", depth: 0, hookCtx: fakeHookCtx() });
+  const t = tools.echo as MediaTool;
+  assertEquals(await t.toModelOutput({ toolCallId: "c", input: {}, output: { echoed: "x" } }), {
+    type: "json",
+    value: { echoed: "x" },
+  });
+});
+
+Deno.test("buildSdkTools: an onToolResult hook that only appends to an image result keeps the image", async () => {
+  const tools = await buildSdkTools({
+    agent: fakeMediaAgent((call: { result: unknown }) => Promise.resolve(`${call.result}\n[hook] lint ok`)),
+    sessionId: "s",
+    depth: 0,
+    hookCtx: fakeHookCtx(),
+    model: { provider: "anthropic.messages", modelId: "claude-sonnet-4-5" },
+  });
+  const t = tools.look as MediaTool;
+  const out = await t.execute({}, { toolCallId: "c1" });
+  assert((out as string).endsWith("[hook] lint ok"));
+  const model = await t.toModelOutput({ toolCallId: "c1", input: {}, output: out }) as { type: string };
+  assertEquals(model.type, "content");
 });

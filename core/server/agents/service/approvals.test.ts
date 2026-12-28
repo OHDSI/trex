@@ -234,3 +234,22 @@ Deno.test("one escalated tool in a batch refuses the whole batch", async () => {
   assertEquals(approvals.get("r2")!.decision, null);
   assertEquals(consents.length, 0);
 });
+
+// BashInput's scope key is the text typed, not what it answers, so a sticky
+// grant would answer every later prompt; the policy ignores one at read time,
+// and the person clicking "always" must learn it did not stick.
+Deno.test("always is refused for BashInput even when it is not escalate-listed", async () => {
+  const { store, approvals, consents } = fakeStore();
+  approvals.set("r1", { decision: null, sessionId: "s1", tool: "BashInput" });
+  const res = await resolveApprovalDecision(store, "s1", { requestId: "r1", decision: "always" }, {
+    plugin: "p", agentName: "a", userId: "u1", escalate: [],
+  });
+  assertEquals(res.ok, false);
+  assertEquals(res.refused, true);
+  assertEquals(approvals.get("r1")!.decision, null);
+  assertEquals(consents.length, 0);
+  const ok = await resolveApprovalDecision(store, "s1", { requestId: "r1", decision: "approve" }, {
+    plugin: "p", agentName: "a", userId: "u1", escalate: [],
+  });
+  assertEquals(ok, { ok: true });
+});

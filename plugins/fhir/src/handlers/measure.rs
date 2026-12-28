@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::cql::compiler;
 use crate::cql::elm_types::ElmLibrary;
 use crate::error::AppError;
+use crate::handlers::cql::{translate_cql_to_elm, unwrap_elm_library};
 use crate::query_executor::QueryResult;
 use crate::sql_safety::{validate_dataset_id, validate_fhir_id};
 use crate::state::AppState;
@@ -276,46 +277,45 @@ async fn load_single_resource(
     }
 }
 
-async fn extract_elm_from_library(state: &AppState, library: &Value) -> Result<Value, AppError> {
+#[derive(Debug)]
+enum LibrarySource {
+    Elm(Value),
+    Cql(String),
+}
+
+/// Pick the Library content to evaluate: pre-compiled ELM wins over CQL text.
+fn library_source(library: &Value) -> Result<LibrarySource, AppError> {
     let content = library
         .get("content")
         .and_then(|c| c.as_array())
         .ok_or_else(|| AppError::BadRequest("Library has no content".to_string()))?;
 
-    for item in content {
-        let content_type = item
-            .get("contentType")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if content_type == "application/elm+json" {
-            if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
-                let decoded = base64_decode(data).map_err(|e| {
-                    AppError::BadRequest(format!("Invalid base64 in Library content: {}", e))
-                })?;
-                let elm: Value = serde_json::from_str(&decoded).map_err(|e| {
-                    AppError::BadRequest(format!("Invalid ELM JSON in Library: {}", e))
-                })?;
-                if let Some(inner) = elm.get("library") {
-                    return Ok(inner.clone());
-                }
-                return Ok(elm);
+    let data_for = |wanted: &str| {
+        content.iter().find_map(|item| {
+            let content_type = item.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
+            if content_type == wanted {
+                item.get("data").and_then(|v| v.as_str())
+            } else {
+                None
             }
-        }
+        })
+    };
+
+    if let Some(data) = data_for("application/elm+json") {
+        let decoded = base64_decode(data).map_err(|e| {
+            AppError::BadRequest(format!("Invalid base64 in Library content: {}", e))
+        })?;
+        let elm: Value = serde_json::from_str(&decoded).map_err(|e| {
+            AppError::BadRequest(format!("Invalid ELM JSON in Library: {}", e))
+        })?;
+        return Ok(LibrarySource::Elm(unwrap_elm_library(elm)));
     }
 
-    for item in content {
-        let content_type = item
-            .get("contentType")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if content_type == "text/cql" {
-            if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
-                let cql_text = base64_decode(data).map_err(|e| {
-                    AppError::BadRequest(format!("Invalid base64 in Library CQL content: {}", e))
-                })?;
-                return translate_cql_to_elm(state, &cql_text).await;
-            }
-        }
+    if let Some(data) = data_for("text/cql") {
+        let cql_text = base64_decode(data).map_err(|e| {
+            AppError::BadRequest(format!("Invalid base64 in Library CQL content: {}", e))
+        })?;
+        return Ok(LibrarySource::Cql(cql_text));
     }
 
     Err(AppError::BadRequest(
@@ -323,47 +323,10 @@ async fn extract_elm_from_library(state: &AppState, library: &Value) -> Result<V
     ))
 }
 
-async fn translate_cql_to_elm(state: &AppState, cql_text: &str) -> Result<Value, AppError> {
-    let escaped = cql_text.replace('\'', "''");
-    let sql = format!("SELECT cql_to_elm('{}')", escaped);
-    let conn = state.new_request_conn().map_err(AppError::Internal)?;
-    match conn.execute(sql).await {
-        QueryResult::Select { rows, .. } => {
-            let elm_str = rows
-                .first()
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    AppError::Internal("CQL translation returned no result".to_string())
-                })?;
-
-            let elm: Value = serde_json::from_str(elm_str).map_err(|e| {
-                AppError::Internal(format!("Invalid ELM JSON from translator: {}", e))
-            })?;
-
-            if let Some(library) = elm.get("library") {
-                Ok(library.clone())
-            } else {
-                Ok(elm)
-            }
-        }
-        QueryResult::Error(e) if e.contains("does not exist") || e.contains("cql_to_elm") => {
-            Err(AppError::BadRequest(
-                "CQL text translation requires the cql2elm extension to be loaded. \
-                 Provide pre-compiled ELM JSON in the Library content instead."
-                    .to_string(),
-            ))
-        }
-        QueryResult::Error(e) => {
-            eprintln!("[fhir] CQL translation error: {}", e);
-            Err(AppError::BadRequest(format!(
-                "CQL translation failed: {}",
-                e
-            )))
-        }
-        _ => Err(AppError::Internal(
-            "Unexpected result from CQL translation".to_string(),
-        )),
+async fn extract_elm_from_library(state: &AppState, library: &Value) -> Result<Value, AppError> {
+    match library_source(library)? {
+        LibrarySource::Elm(elm) => Ok(elm),
+        LibrarySource::Cql(cql_text) => translate_cql_to_elm(state, &cql_text).await,
     }
 }
 
@@ -590,6 +553,52 @@ mod tests {
     fn resolve_url_falls_back_on_bad_json() {
         let url = resolve_measure_url_from_raw("not-json", "abc");
         assert_eq!(url, "Measure/abc");
+    }
+
+    fn b64(s: &str) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in s.as_bytes().chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn library_source_prefers_elm_content() {
+        let lib = json!({"content": [
+            {"contentType": "text/cql", "data": b64("library X")},
+            {"contentType": "application/elm+json", "data": b64(r#"{"library":{"identifier":{"id":"L1"}}}"#)},
+        ]});
+        match library_source(&lib).unwrap() {
+            LibrarySource::Elm(elm) => assert_eq!(elm["identifier"]["id"], "L1"),
+            other => panic!("expected Elm, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn library_source_returns_decoded_cql_text() {
+        let lib = json!({"content": [
+            {"contentType": "text/cql", "data": b64("library X version '1'")},
+        ]});
+        match library_source(&lib).unwrap() {
+            LibrarySource::Cql(text) => assert_eq!(text, "library X version '1'"),
+            other => panic!("expected Cql, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn library_source_errors_without_supported_content() {
+        let lib = json!({"content": [{"contentType": "text/plain", "data": "eA=="}]});
+        assert!(matches!(library_source(&lib), Err(AppError::BadRequest(_))));
     }
 
     #[test]

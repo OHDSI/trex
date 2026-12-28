@@ -217,6 +217,46 @@ Deno.test("maybeCompact summarizes ONLY the turns being compacted away", async (
   }
 });
 
+Deno.test("maybeCompact compacts through a turn carrying a mid-turn checkpoint", async () => {
+  // keep=3 alone would cut after turn 2, but turn 4 carries a mid-turn
+  // checkpoint that replay starts from — a boundary before it shortens nothing.
+  const turns = [
+    turn(1, "ONE"),
+    turn(2, "TWO"),
+    turn(3, "THREE"),
+    turn(4, "FOUR", [{ kind: "compaction", name: null, payload: { midTurn: true, prefix: [{ role: "user", content: "FOUR" }], summarizedToolCallIds: [] } }]),
+    turn(5, "FIVE"),
+  ];
+  let seen = "";
+  const out = await maybeCompact({
+    turns,
+    msgs: [{ role: "user", content: "irrelevant" }],
+    config: DEFAULT_CONTEXT_CONFIG, modelId: MODEL_ID,
+    observedInputTokens: 190_000,
+    callModel: (req) => {
+      seen = JSON.stringify(req.messages);
+      return Promise.resolve("summary text");
+    },
+  });
+  assertEquals((out as { replacedTurnSeqTo: number }).replacedTurnSeqTo, 4);
+  assert(seen.includes("FOUR"));
+  assert(!seen.includes("FIVE"));
+});
+
+Deno.test("flattenForSummary reads live ai messages and caps tool output when asked", () => {
+  const text = flattenForSummary([
+    { role: "user", content: [{ type: "text", text: "go" }] },
+    { role: "assistant", content: "plain string text" },
+    { role: "assistant", content: [{ type: "reasoning", text: "hidden" }, { type: "tool-call", toolCallId: "c", toolName: "Read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "c", toolName: "Read", output: { type: "text", value: "x".repeat(5000) } }] },
+  ], { maxOutputChars: 100 });
+  assert(text.includes("User: go"));
+  assert(text.includes("Assistant: plain string text"));
+  assert(!text.includes("hidden"));
+  assert(text.includes("truncated"));
+  assert(text.length < 1000);
+});
+
 Deno.test("maybeCompact sends the summarizer plain text, never tool blocks", async () => {
   const turns = [
     turn(1, "read it", [
@@ -490,4 +530,26 @@ Deno.test("onCompact fires pre then post on the drop fallback too", async () => 
   });
   assertEquals((out as { via: string }).via, "drop");
   assertEquals(phases, ["pre", "post"]);
+});
+
+Deno.test("flattenForSummary: an image tool result is rendered as its text plus a marker, never base64", () => {
+  const out = flattenForSummary([{
+    role: "tool",
+    content: [{
+      type: "tool-result",
+      toolCallId: "c",
+      toolName: "Read",
+      output: {
+        type: "content",
+        value: [{ type: "text", text: "mockup.png" }, {
+          type: "image-data",
+          data: "QUJD".repeat(5000),
+          mediaType: "image/png",
+        }],
+      },
+    }],
+  }]);
+  assert(out.includes("mockup.png"));
+  assert(out.includes("[image: image/png]"));
+  assert(!out.includes("QUJD"));
 });

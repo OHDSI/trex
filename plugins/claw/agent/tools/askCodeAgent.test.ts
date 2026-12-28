@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import askCodeAgentTool, { askCore, providerFromSettings, routeCodeTurn, type CodeTurnOutcome, type TransportDeps } from "./askCodeAgent.ts";
 import type { CodeTurnArgs } from "../lib/code-stream.ts";
-import type { TokioClient } from "../lib/code-session.ts";
+import { CODE_BASE, codeProgressOf, type TokioClient } from "../lib/code-session.ts";
 import type { MirrorDeps } from "../lib/chat-mirror.ts";
 
 function fakeSql() {
@@ -13,8 +13,14 @@ function fakeSql() {
       const r = store.get(String(params[0]));
       return Promise.resolve({ rows: r ? [r] : [] });
     }
+    // setAutoReviewSince writes only its own column.
+    if (sql.includes("auto_review_since")) {
+      store.set(String(params[0]), { ...(store.get(String(params[0])) ?? { session_id: params[0] }), auto_review_since: params[1] });
+      return Promise.resolve({ rows: [] });
+    }
     store.set(String(params[0]), {
       session_id: params[0], code_session_id: params[1], event_cursor: params[2], app_id: params[3] ?? null,
+      code_turn_id: params[4] ?? null,
     });
     return Promise.resolve({ rows: [] });
   };
@@ -467,6 +473,7 @@ function fakeSqlMerging() {
         code_session_id: params[1],
         event_cursor: params[2],
         app_id: params[3] ?? null,
+        code_turn_id: params[4] ?? null,
       });
     }
     return Promise.resolve({ rows: [] });
@@ -637,8 +644,9 @@ Deno.test("askCore tells the channel when the coder session had to be restarted"
     Deno.env.delete("DISCORD_BOT_TOKEN");
   }
   assertEquals(cap.posts.length, 1);
-  assertStringIncludes(cap.posts[0], "previous coding session is no longer available");
-  assertStringIncludes(cap.posts[0], "lost the context");
+  assertStringIncludes(cap.posts[0], "lost my working context");
+  // The team never hears about "the coder" (instructions.md, Voice).
+  assertEquals(/coder/i.test(cap.posts[0]), false);
 });
 
 Deno.test("an ordinary turn says nothing — the notice is not a generic warning", async () => {
@@ -676,4 +684,241 @@ Deno.test("a restart with no channel to post to still returns the turn", async (
     cap.restore();
   }
   assertEquals(cap.posts, []);
+});
+
+Deno.test("warnMissingTrailer logs once per coder session", async () => {
+  const { warnMissingTrailer } = await import("./askCodeAgent.ts");
+  const original = console.warn;
+  const seen: string[] = [];
+  console.warn = (msg: string) => { seen.push(msg); };
+  try {
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-a");
+    warnMissingTrailer("code-b");
+  } finally {
+    console.warn = original;
+  }
+  assertEquals(seen.length, 2);
+  assert(seen[0].includes("code-a") && seen[1].includes("code-b"));
+});
+
+Deno.test("askCore runs the coder in auto mode by default, with the team's messages", async () => {
+  const sql = fakeSql();
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "auto");
+  assert(Array.isArray(turn.seen[0].senderMessages));
+});
+
+Deno.test("askCore runs the coder in ask mode once the thread switched auto mode off", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: null, event_cursor: 0, app_id: null, auto_mode: false });
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].approvalMode, "ask");
+});
+
+Deno.test("askCore reports blocked actions and a count of approved ones, and stays quiet otherwise", async () => {
+  const sql = fakeSql();
+  const reviewed = (autoReviews: unknown[]) => (_args: CodeTurnArgs) =>
+    Promise.resolve({ chatId: "chat-1", replyText: "done", autoReviews } as CodeTurnOutcome);
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewed([
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "ExecuteSQL", decision: "deny", rationale: "drops a shared table" },
+  ]));
+  assertStringIncludes(out.reply, "approved 2 actions");
+  assertStringIncludes(out.reply, "Blocked ExecuteSQL: drops a shared table");
+  const quiet = await askCore(sql.fn, { sessionId: "s2", userId: "u1" }, { message: "go" }, reviewed([]));
+  assertEquals(quiet.reply, "done");
+});
+
+Deno.test("askCore reports the reviews made before a turn parked, alongside the gate", async () => {
+  const sql = fakeSql();
+  const parked = (_args: CodeTurnArgs) =>
+    Promise.resolve({
+      chatId: "chat-1",
+      replyText: "",
+      reason: "input-requested",
+      pending: [{ requestId: "r1", toolName: "Bash", input: { command: "npm publish" } }],
+      autoReviews: [
+        { tool: "Bash", decision: "approve", rationale: null, createdAt: "2099-12-01T10:00:01.000Z" },
+        { tool: "Write", decision: "deny", rationale: "writes outside the repo", createdAt: "2099-12-01T10:00:02.000Z" },
+      ],
+    } as CodeTurnOutcome);
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, parked);
+  assertStringIncludes(out.reply, "PAUSED");
+  assertStringIncludes(out.reply, "approved 1 action");
+  assertStringIncludes(out.reply, "Blocked Write: writes outside the repo");
+  assertEquals(sql.store.get("s1").auto_review_since, "2099-12-01T10:00:02.000Z");
+});
+
+Deno.test("askCore lists reviews from the thread's cursor and reports each one once", async () => {
+  const sql = fakeSql();
+  const seen: CodeTurnArgs[] = [];
+  const reviewedFrom = (autoReviews: unknown[]) => (args: CodeTurnArgs) => {
+    seen.push(args);
+    return Promise.resolve({ chatId: "chat-1", replyText: "done", autoReviews } as CodeTurnOutcome);
+  };
+  const before = Date.now();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewedFrom([]));
+  // No cursor yet: the turn's own start, which becomes the cursor.
+  const first = Date.parse(seen[0].autoReviewSince!);
+  assert(first >= before - 1 && first <= Date.now(), seen[0].autoReviewSince);
+  assertEquals(sql.store.get("s1").auto_review_since, seen[0].autoReviewSince);
+
+  sql.store.get("s1").auto_review_since = "2026-12-01T10:00:02.000Z";
+  // The server's `since` filter is microsecond-exact while createdAt is
+  // millisecond-rounded, so the newest review seen can come back once more.
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, reviewedFrom([
+    { tool: "Write", decision: "deny", rationale: "old", createdAt: "2026-12-01T10:00:02.000Z" },
+    { tool: "Bash", decision: "deny", rationale: "new", createdAt: "2026-12-01T10:00:03.000Z" },
+  ]));
+  assertEquals(seen[1].autoReviewSince, "2026-12-01T10:00:02.000Z");
+  assertEquals(out.reply.includes("old"), false);
+  assertStringIncludes(out.reply, "Blocked Bash: new");
+  assertEquals(sql.store.get("s1").auto_review_since, "2026-12-01T10:00:03.000Z");
+});
+
+Deno.test("askCore sends no review cursor in ask mode", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: null, event_cursor: 0, app_id: null, auto_mode: false });
+  const turn = stubTurn();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "Build X" }, turn.fn);
+  assertEquals(turn.seen[0].autoReviewSince, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// A failed coder turn must not leave the stored cursor behind: the next
+// hand-off would replay the failed turn, its end included, and (without a
+// turn id to filter by) take that end for its own reply.
+
+
+function ndjsonResponse(...events: unknown[]): Response {
+  return new Response(events.map((e) => JSON.stringify(e)).join("\n") + "\n", {
+    headers: { "content-type": "application/x-ndjson" },
+  });
+}
+
+// A scripted coder: each continue answers `turnId`, each stream GET is checked
+// against the cursor it should start from and answers the given events.
+function scriptedCoder(script: Array<{ turnId?: string; expectStartIndex: number; events: unknown[] }>) {
+  const urls: string[] = [];
+  let step = 0;
+  const client: TokioClient = {
+    req(url) {
+      urls.push(url);
+      if (url.includes("/pending-approval")) {
+        return Promise.resolve(new Response(JSON.stringify({ pending: null })));
+      }
+      const s = script[step];
+      return Promise.resolve(new Response(
+        JSON.stringify({ accepted: true, sessionId: "code-1", ...(s.turnId ? { turnId: s.turnId } : {}) }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      ));
+    },
+    stream(url) {
+      urls.push(url);
+      const s = script[step++];
+      assertStringIncludes(url, `stream?startIndex=${s.expectStartIndex}&`);
+      return Promise.resolve(ndjsonResponse(...s.events));
+    },
+  };
+  return { client, urls };
+}
+
+// askCore's real eve routing, minus the provider write and the devx mirror.
+function eveVia(client: TokioClient, sql: ReturnType<typeof fakeSql>) {
+  return async (args: CodeTurnArgs): Promise<CodeTurnOutcome> => {
+    const cursor = Number(sql.store.get("s1")?.event_cursor ?? 0);
+    const out = await routeCodeTurn(args, cursor, { ensureProvider: () => Promise.resolve(), getClient: () => client });
+    return { ...out, transport: undefined };
+  };
+}
+
+Deno.test("a failed turn stores the cursor it reached, so the next ask does not replay it", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null });
+  const coder = scriptedCoder([
+    {
+      turnId: "turn-1",
+      expectStartIndex: 4,
+      events: [
+        { type: "actions.requested", data: { turnId: "turn-1", actions: [] } },
+        { type: "action.result", data: { turnId: "turn-1" } },
+        { type: "message.completed", data: { turnId: "turn-1", message: "half done" } },
+        { type: "turn.failed", data: { turnId: "turn-1", message: "model overloaded" } },
+      ],
+    },
+    // An older server: no turn id, so only the cursor protects this read.
+    {
+      expectStartIndex: 8,
+      events: [
+        { type: "message.completed", data: { turnId: "turn-2", message: "second reply" } },
+        { type: "turn.completed", data: { turnId: "turn-2" } },
+      ],
+    },
+  ]);
+
+  // The failure reads exactly as before.
+  await assertRejects(
+    () => askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "first" }, eveVia(coder.client, sql)),
+    Error,
+    "code turn failed: model overloaded",
+  );
+  assertEquals(Number(sql.store.get("s1").event_cursor), 8);
+  assertEquals(sql.store.get("s1").code_turn_id, "turn-1");
+  assertEquals(sql.store.get("s1").code_session_id, "code-1");
+
+  const out = await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "second" }, eveVia(coder.client, sql));
+  assertEquals(out.reply, "second reply");
+  assertEquals(Number(sql.store.get("s1").event_cursor), 10);
+  assertEquals(sql.store.get("s1").code_turn_id, null);
+  assertEquals(coder.urls.filter((u) => u.includes("/stream")).length, 2);
+  assert(coder.urls.every((u) => !u.includes("/stream") || u.startsWith(`${CODE_BASE}/eve/v1/session/code-1/stream`)));
+});
+
+Deno.test("askCore stores the coder turn id it followed with the cursor", async () => {
+  const sql = fakeSql();
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, stubEveTurn({
+    replyText: "done",
+    nextCursor: 3,
+    reason: "input-requested",
+    pending: [],
+    turnId: "turn-7",
+  }).fn);
+  assertEquals(sql.store.get("s1").code_turn_id, "turn-7");
+});
+
+Deno.test("a failure that carries no stream position leaves the stored row alone", async () => {
+  const sql = fakeSql();
+  sql.store.set("s1", { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null, code_turn_id: "turn-0" });
+  const failing = () => Promise.reject(new Error("legacy transport down"));
+  await assertRejects(() => askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "go" }, failing), Error, "legacy transport down");
+  assertEquals(sql.store.get("s1"), { session_id: "s1", code_session_id: "code-1", event_cursor: 4, app_id: null, code_turn_id: "turn-0" });
+  assertEquals(codeProgressOf(new Error("x")), undefined);
+});
+
+// --- attachment author ------------------------------------------------------
+// Several people post screenshots/mockups into one task thread; the coder is
+// told whose file is whose, so each relayed entry carries its poster.
+
+Deno.test("askCore relays attachments verbatim, including who posted each one", async () => {
+  const sql = fakeSql();
+  const turn = stubTurn();
+  const attachments = [
+    { name: "mock.png", url: "https://cdn.example/mock.png", contentType: "image/png", author: "alice" },
+    { name: "bug.png", url: "https://cdn.example/bug.png", author: "bob" },
+    { name: "old.png", url: "https://cdn.example/old.png" },
+  ];
+  await askCore(sql.fn, { sessionId: "s1", userId: "u1" }, { message: "build X", app: "app-7", attachments }, turn.fn);
+  assertEquals(turn.seen[0].attachments, attachments);
+});
+
+Deno.test("askCodeAgent's attachments schema takes an optional author", () => {
+  const schema = askCodeAgentTool.inputSchema as any;
+  const items = schema.properties.attachments.items;
+  assertEquals(items.properties.author.type, "string");
+  assertEquals(items.required, ["name", "url"]);
+  assertStringIncludes(schema.properties.attachments.description, "author");
 });

@@ -17,7 +17,7 @@ By the end you'll have:
 - Semantic search via SQL.
 - A `SELECT` that pulls retrieved context into a chat completion (RAG, in
   one query).
-- Bulk classification via batch inference.
+- Bulk classification with a per-row chat call.
 
 ```mermaid
 flowchart TD
@@ -45,57 +45,68 @@ functions registered — verify with `SELECT trex_ai_status();` before
 starting.
 :::
 
+Run the SQL below over pgwire (`psql -h localhost -p 5433`). pgwire refuses
+to start without a password and the default `docker-compose.yml` sets none:
+add `"password":"trexpass"` to the `pgwire` entry's `config` in the
+`x-swarm-config` block, run `docker compose up -d`, then connect with
+`PGPASSWORD=trexpass psql -h localhost -p 5433 -U trex -d main`. In the
+default two-node compose `trex-server` forwards every pgwire session to
+`trex-data`, so the models are downloaded to and loaded on **`trex-data`**.
+
 ## 1. Get models on disk (5 min)
 
-The `ai` extension ships an HF downloader. It takes a **full URL** (the
-HuggingFace `org/repo` shorthand is not accepted) and writes the file to
-a directory **relative to the server cwd** (`/usr/src` in the container).
-The directory must already exist and be writable by the `node` user — on
-the host, run `mkdir -p models && chown 1000:1000 models` (or pick any
-writable location under the cwd) before invoking the downloader:
+The `ai` extension ships an HF downloader:
+`trex_ai_download_model(source, filename, dir)`. `source` is a full URL, or
+the HuggingFace `org/repo` shorthand (expanded to
+`https://huggingface.co/<org>/<repo>/resolve/main/<filename>`). The file is
+written to `dir` (relative paths resolve against the server's working
+directory, `/usr/src` in the container), which is created if missing and
+must be writable by the `node` user (uid 1000). To keep the models across
+container restarts, mount a host directory on `trex-data`: run
+`mkdir -p models && sudo chown 1000:1000 models` next to
+`docker-compose.yml`, add `- ./models:/usr/src/models` under the
+`trex-data` service's `volumes:`, and `docker compose up -d trex-data`.
 
 ```sql
 -- Embedding model: ~270 MB, runs on CPU happily
 SELECT trex_ai_download_model(
-  'https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf',
+  'nomic-ai/nomic-embed-text-v1.5-GGUF',
   'nomic-embed-text-v1.5.Q4_K_M.gguf',
-  'models'
+  '/usr/src/models'
 );
 
 -- Chat model: ~4 GB, faster on GPU but CPU works
 SELECT trex_ai_download_model(
   'https://huggingface.co/TheBloke/Llama-2-7B-Chat-GGUF/resolve/main/llama-2-7b-chat.Q4_K_M.gguf',
   'llama-2-7b-chat.Q4_K_M.gguf',
-  'models'
+  '/usr/src/models'
 );
-
--- Verify (path resolves to /usr/src/models inside the container)
-SELECT trex_ai_list_models('models');
 ```
+
+Each call returns JSON such as
+`{"status": "success", "filename": "...", "size": ..., "validated": true}`
+(`validated` means the file starts with the GGUF magic bytes), or
+`{"status": "already_exists", ...}` when the file is already there.
 
 ## 2. Load both, under separate aliases (1 min)
 
-The load functions take `(path, alias)` — path first, alias second.
-
-:::caution Known engine quirk
-The `alias` argument is currently **ignored**. The model is registered
-under the GGUF filename stem (e.g. `nomic-embed-text-v1.5.Q4_K_M`), and
-that's the name you must use in every subsequent `trex_ai_*` call. The
-alias parameter is preserved for forward compatibility.
-:::
+The load functions take `(path, alias)` — path first, alias second. The
+model is registered under the alias, and that's the name every subsequent
+`trex_ai_*` call uses. (Pass an empty string — or a JSON config object
+starting with `{` — instead, and the model registers under the GGUF
+filename stem, e.g. `nomic-embed-text-v1.5.Q4_K_M`.)
 
 ```sql
 SELECT trex_ai_load_model_for_embeddings(
   '/usr/src/models/nomic-embed-text-v1.5.Q4_K_M.gguf',
-  'embed'   -- alias currently ignored; model registers under filename stem
+  'embed'
 );
 SELECT trex_ai_load_model(
   '/usr/src/models/llama-2-7b-chat.Q4_K_M.gguf',
-  'chat'    -- alias currently ignored; model registers under filename stem
+  'chat'
 );
 
--- Confirm both are loaded — note the names are the filename stems,
--- not the aliases passed above.
+-- Confirm both are loaded under their aliases
 SELECT trex_ai_list_loaded();
 SELECT trex_ai_gpu_info();   -- CUDA / Vulkan / Metal / CPU
 ```
@@ -131,7 +142,7 @@ Compute and store embeddings:
 
 ```sql
 UPDATE memory.main.docs
-SET embedding = (trex_ai_embed('nomic-embed-text-v1.5.Q4_K_M', body)::JSON
+SET embedding = (trex_ai_embed('embed', body)::JSON
                    ->> 'embeddings')::FLOAT[]
 WHERE embedding IS NULL;
 
@@ -142,8 +153,8 @@ SELECT id, title, array_length(embedding, 1) AS dim
 
 (Behind the scenes `trex_ai_embed` returns a JSON object of the form
 `{"embeddings":[...]}`. Extract the array with `->> 'embeddings'` and
-cast to `FLOAT[]` to put it in a column. For very large corpora,
-[batch processing](#7-bulk-classification-5-min) is faster.)
+cast to `FLOAT[]` to put it in a column. Each call embeds one row; for very
+large corpora, embed in slices.)
 
 Add an HNSW index for fast similarity search:
 
@@ -161,7 +172,7 @@ A semantic search is just a kNN query against the index:
 
 ```sql
 WITH q AS (
-  SELECT (trex_ai_embed('nomic-embed-text-v1.5.Q4_K_M',
+  SELECT (trex_ai_embed('embed',
                         'how do I get a refund?')::JSON
             ->> 'embeddings')::FLOAT[] AS vec
 )
@@ -196,7 +207,7 @@ one statement:
 ```sql
 WITH q AS (
   SELECT 'how do I get a refund?' AS question,
-         (trex_ai_embed('nomic-embed-text-v1.5.Q4_K_M',
+         (trex_ai_embed('embed',
                         'how do I get a refund?')::JSON
             ->> 'embeddings')::FLOAT[] AS vec
 ),
@@ -216,12 +227,16 @@ prompt AS (
    GROUP BY q.question
 )
 SELECT trex_ai_chat(
-  'llama-2-7b-chat.Q4_K_M',
+  'chat',
   prompt.messages,
   '{"temperature": 0.2, "max_tokens": 200}'
-) AS answer
+)::JSON ->> 'content' AS answer
 FROM prompt;
 ```
+
+`trex_ai_chat` returns a JSON object
+`{"content": "...", "role": "assistant", "model": "chat"}`; `->> 'content'`
+extracts the generated text.
 
 Output:
 
@@ -244,75 +259,57 @@ ALTER TABLE memory.main.docs ADD COLUMN summary TEXT;
 
 UPDATE memory.main.docs
 SET summary = trex_ai_chat(
-  'llama-2-7b-chat.Q4_K_M',
+  'chat',
   json_array(
     json_object('role', 'system', 'content',
       'Summarise the following document in one sentence.'),
     json_object('role', 'user', 'content', body)
   )::TEXT,
   '{"temperature": 0.1, "max_tokens": 60}'
-)
+)::JSON ->> 'content'
 WHERE summary IS NULL;
 
 SELECT id, title, summary FROM memory.main.docs ORDER BY id;
 ```
 
-This is sequential — each call runs through one inference context. For
-large updates, batch processing is dramatically faster.
+This is sequential — each call runs through one inference context.
 
 ## 7. Bulk classification (5 min)
 
-The batch API submits many prompts and runs them through the inference
-context pool concurrently. Useful when you want to label a large
-table:
-
-```sql
--- Classify each doc as one of: pricing, security, feature, ops
-WITH batch AS (
-  SELECT trex_ai_batch_process(
-    '{
-      "model": "llama-2-7b-chat.Q4_K_M",
-      "options": {"temperature": 0.0, "max_tokens": 4},
-      "prompts": [' ||
-      string_agg(
-        '{"id":' || id || ',"prompt":"Classify this product doc as one of: pricing, security, feature, ops. Reply with only the single word.\n\n' || replace(body, '"', '\"') || '"}',
-        ','
-      ) ||
-      ']
-    }'
-  ) AS batch_id
-  FROM memory.main.docs
-)
-SELECT batch_id FROM batch;
-```
-
-Poll for results:
-
-```sql
-SELECT trex_ai_batch_result('batch-...');
-```
-
-When done, parse the JSON result and update the table:
+Classification is the same scalar call with a constrained prompt. Label
+every doc as one of four categories in a single `UPDATE`:
 
 ```sql
 ALTER TABLE memory.main.docs ADD COLUMN category TEXT;
 
-WITH r AS (
-  SELECT * FROM (
-    SELECT trex_ai_batch_result('batch-...') AS j
-  ) t,
-  LATERAL json_each(j::JSON) AS kv
-)
 UPDATE memory.main.docs
-SET category = TRIM(kv.value::TEXT, '"')
-FROM r kv
-WHERE docs.id::TEXT = kv.key;
+SET category = lower(trim(trex_ai_chat(
+  'chat',
+  json_array(
+    json_object('role', 'system', 'content',
+      'Classify this product doc as one of: pricing, security, feature, ops. Reply with only the single word.'),
+    json_object('role', 'user', 'content', body)
+  )::TEXT,
+  '{"temperature": 0.0, "max_tokens": 4}'
+)::JSON ->> 'content'))
+WHERE category IS NULL;
 
 SELECT id, title, category FROM memory.main.docs ORDER BY category, id;
 ```
 
-For 8 docs the batch is overkill — for 800k it cuts wall time by 10-50x
-depending on context-pool size and GPU.
+Like the summaries above, this runs one inference per row. For a large
+table, run it in slices (`WHERE category IS NULL AND id BETWEEN …`) so a
+long update doesn't hold one pgwire session for its whole duration.
+
+:::caution `trex_ai_batch_process` doesn't run requests yet
+The extension also registers `trex_ai_batch_process(request_json)` (one
+`{"model", "prompt", "max_tokens", "temperature", ...}` object per call,
+returning `{"request_id", "status": "queued"}`) and
+`trex_ai_batch_result(request_id)`. In the current build nothing consumes
+the batch queue, so `trex_ai_batch_result` keeps returning
+`"success": false, "error_message": "Request not found"`. Use per-row
+`trex_ai_chat` as shown above.
+:::
 
 ## 8. Operational notes
 
@@ -321,10 +318,14 @@ depending on context-pool size and GPU.
   inference contexts*. A 7B Q4 model is ~5 GB resident.
 - **Latency vs. throughput.** Single calls are fast on warm contexts
   (~50-200ms for a short generation); the cost is *cold start*
-  (`trex_ai_load_model` can take 10-30s for a 7B). Load once at boot
-  via a SQL-init script and keep models hot.
-- **Determinism.** Set `"temperature": 0.0` and `"seed": 42` for
-  reproducible outputs — useful in tests, harmful in summaries.
+  (`trex_ai_load_model` can take 10-30s for a 7B). Load once after
+  startup (for example from a script that runs the load calls over
+  pgwire) and keep models hot — loaded models live in the `trex-data`
+  process and are gone after a restart.
+- **Determinism.** Set `"temperature": 0.0` for (near-)reproducible
+  outputs — useful in tests, harmful in summaries. The options object
+  understands `max_tokens`, `temperature`, `top_p` and `top_k`; other keys
+  are ignored.
 - **Pgwire pinning.** Heavy AI calls auto-pin the underlying engine
   connection (see [Concepts → Connection Pool](../concepts/connection-pool#sessions-and-session-local-state)).
   At high concurrency this can saturate the pool — observe
@@ -344,7 +345,7 @@ LLM inference as first-class SQL:
 - Vector search composed with regular `SELECT`s and joins.
 - Retrieval-augmented generation in one query.
 - Per-row summarisation as a column transform.
-- Bulk classification scaled by the inference pool.
+- Bulk classification as a single `UPDATE`.
 
 No external API keys. No network hops. No separate model service. The
 model and the data live in the same process.
@@ -355,7 +356,7 @@ model and the data live in the same process.
   agent direction: instead of you driving an LLM through SQL, an LLM
   drives Trex through MCP.
 - [SQL Reference → ai](../sql-reference/ai) for the full function
-  surface (chat templates, sampling options, batch shape).
+  surface (chat templates, sampling options, model management).
 - [Concepts → Connection Pool](../concepts/connection-pool) for what
   happens when an inference call holds a context for seconds and other
   queries arrive.

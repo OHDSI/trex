@@ -1,7 +1,7 @@
 // @ts-nocheck - Deno edge function
 // Port of plugins/fhir/src/schema/generator.rs #[cfg(test)] mod tests
 
-import { assertEquals, assert } from "std/assert/mod.ts";
+import { assertEquals, assert, assertStringIncludes } from "std/assert/mod.ts";
 import { DefinitionRegistry } from "../functions/fhir/structure_definition.ts";
 import {
   generateDdl,
@@ -360,4 +360,33 @@ Deno.test("generateAllDdl - real registry produces DDL for all resource types", 
   for (const r of results) {
     assert(r.ddl !== null || r.error !== null, `result for ${r.resourceType} has both null`);
   }
+});
+
+Deno.test("generateDdl quotes element names and choice variants from custom definitions", () => {
+  const element = (path: string, codes: string[]) => ({ path, min: 0, max: "1", type: codes.map((code) => ({ code })) });
+  const bundle = {
+    resourceType: "Bundle",
+    entry: [{
+      resource: {
+        resourceType: "StructureDefinition",
+        kind: "resource",
+        abstract: false,
+        type: "Custom",
+        snapshot: {
+          element: [
+            { path: "Custom" },
+            element('Custom.a"b', ["string"]),
+            element("Custom.v[x]", ["string", 'c"d']),
+          ],
+        },
+      },
+    }],
+  };
+  const registry = DefinitionRegistry.loadFromJson(
+    JSON.stringify(bundle),
+    JSON.stringify({ resourceType: "Bundle", entry: [] }),
+  );
+  const ddl = generateDdl(registry, "Custom", '"db"."ds"');
+  assertStringIncludes(ddl, '"a""b" VARCHAR');
+  assertStringIncludes(ddl, '"v" UNION("vString" VARCHAR, "vC""d" VARCHAR)');
 });

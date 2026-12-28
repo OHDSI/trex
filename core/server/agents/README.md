@@ -201,6 +201,42 @@ gateways work by setting `OPENAI_BASE_URL`).
 Only the variables above are passed from the host environment into the worker — an agent's tools
 cannot read arbitrary host env vars.
 
+### Images from tools
+
+A tool's `execute` may return `{ type: "tool-media", text, media: [{ type: "image", data, mediaType, label? }] }`
+(`data` is base64; types in `eve-shim/types.ts`) to show the model an image — devx's `Read` on an image
+file and `BrowserScreenshot` do. `service/tool-media.ts` resolves it: when the model accepts image input,
+the image goes to the model as `image-data` for the rest of that turn; the stored step, the event
+stream and every later turn get only `text` plus a short note naming the image (re-`Read` it to look
+again), so base64 never lands in `agents.steps`. Models not known to take images get the text and an
+explicit "Image not shown" note instead.
+
+Every step of a turn re-sends the turn's messages, so each request keeps image content only for the
+newest `AGENTS_IMAGE_MAX_PER_REQUEST` tool images (default 4); older image results go as their text
+note ("Image not shown ... Read the file to look at it again"). Providers cap images per request
+(Bedrock Converse 20; Anthropic 100, and at most 2000px per side once a request has more than 20), so
+an image over 2000px per side is never sent — the tool result says so and how to resize it.
+
+Known image-capable by default: direct/Vertex/Foundry Anthropic, Gemini, Bedrock Anthropic and Nova
+(`nova-pro`/`lite`/`premier`, `nova-2-lite`/`pro`/`omni`), OpenAI/Azure Responses models named
+`gpt-4o`/`gpt-4.1`/`gpt-5`/`o1`/`o3`/`o4` (not the text-only `o1-mini`, `o1-preview`, `o3-mini`, nor
+audio/realtime variants). Everything else (e.g. a self-hosted OpenAI-compatible model) is text-only
+unless configured. The model id is all the gate sees, so an **Azure deployment** (whose model id is the
+deployment name) or a **Bedrock application inference profile** ARN needs `AGENTS_IMAGE_INPUT_MODELS`
+to match it (e.g. `^my-gpt4o-deployment$` or the profile id):
+
+| Env var | Values |
+|---|---|
+| `AGENTS_IMAGE_INPUT` | `auto` (default), `on`, `off` — force image input on/off for every model |
+| `AGENTS_IMAGE_INPUT_MODELS` | regex over the model id (or Azure deployment name / Bedrock profile ARN) that opts more models in, e.g. `llava\|qwen2\.5-vl` |
+| `AGENTS_IMAGE_MAX_PER_REQUEST` | how many of the turn's newest tool images one request carries (default `4`, `0` = none) |
+
+All three are forwarded into agent workers; an agent's `env` entry in `trex.agents` can set them per agent.
+A provider whose id ends in `.chat` (OpenAI/Azure chat completions, `vertex.maas.chat`,
+`@ai-sdk/openai-compatible`'s `<name>.chat`) never gets images, not even when forced on: those
+converters send a content tool result as JSON text, base64 included. A provider that rejects an image
+anyway fails the turn (an HTTP 400 is not retried); set `AGENTS_IMAGE_INPUT=off` for that model.
+
 ## Runtime hooks
 
 All of the hooks below are trex-only `AgentConfig`/`ToolContext` extensions, built and reconciled
@@ -382,6 +418,24 @@ session-API-level extension (a `decision` value plus the `agents.tool_consents` 
 automatic real-eve equivalent — porting an agent that relies on it to real eve means re-expressing
 the policy as an eve approval-policy function instead.
 
+**Auto mode** — a session created with `"approvalMode": "auto"` (or switched by its owner with
+`{"approvalMode": "auto" | "ask"}` on a follow-up POST) puts every gate that would wait for a human
+to a reviewer model first (`service/auto-review.ts`, modelled on Codex's Guardian). The reviewer sees
+the user messages and the agent's tool calls and output, never its reasoning, and answers
+allow or deny under a written risk policy. An allow runs the call, and a deny returns the reason to the agent, which is told
+not to work around it. The gate still goes to the human when the review fails or times out, when
+it is a hard-tier action without explicit authorization, when it is a medium-risk action the user
+did not authorize in substance, when it pushes to a default branch, or after 3 consecutive (or 10
+total) denials in a turn. A Bash command made only of recognised reads (`git status/log/diff/show`,
+`sed -n`, `cat`, `grep`, `find` without actions, ...; see `service/read-only-command.ts`) and in
+no escalate tier is allowed by rule without asking the reviewer. Decisions are kept in
+`agents.approvals` with `decided_by = 'auto-review'` (a rule's carry `review.rule`) and listed by
+`GET /eve/v1/session/<id>/auto-reviews?since=<iso>`.
+The reviewer uses `TREX_AUTO_REVIEW_MODEL` (`provider/model-id`) when set, else the agent's own
+model; use a capable model, not a small one. A relay can attach the people's own messages to a
+turn as `metadata.senderMessages: [{author, content}]`; the reviewer then takes authorization
+from those and treats the relayed message itself as untrusted.
+
 ## HTTP surface
 
 Routes are mounted under the plugin's scoped path, e.g. `/plugins/<scope>/<agent-name>/`. Auth
@@ -396,7 +450,8 @@ via `ToolContext.bearerToken`.
 curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session \
   -H 'content-type: application/json' \
   -d '{"message": "Use the echo tool to echo the word banana."}'
-# -> 200 {"sessionId": "...", "continuationToken": "..."}, header x-eve-session-id: <id>
+# -> 200 {"sessionId": "...", "continuationToken": "...", "deliveryId": "delivery_..."},
+#    header x-eve-session-id: <id>
 ```
 
 `continuationToken` is always equal to `sessionId` — trex has no separate channel layer to own a
@@ -409,8 +464,9 @@ not a `/message` sub-path:
 curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id> \
   -H 'content-type: application/json' \
   -d '{"message": "Now propose a card titled Ship it."}'
-# -> 202 {"accepted": true}  (fire-and-forget: the reply streams over /stream, this
-#    response does NOT carry a turnId or the reply text)
+# -> 202 {"accepted": true, "sessionId": "...", "deliveryId": "delivery_..."}
+#    (fire-and-forget: the reply streams over /stream, this response does NOT carry
+#    a turnId or the reply text)
 ```
 
 To answer a pending `needsApproval` request instead of (or in addition to) sending a message, pass
@@ -428,14 +484,18 @@ eve's `ask_question`. `"always"`/`"never"` additionally require an `x-user-id`-a
 (400 without one), and resolving any decision requires the caller to own the session, once it has a
 known owner (403 otherwise — see "Runtime hooks" above).
 
-**Stream events** (NDJSON, one JSON object per line, resumable):
+**Stream events** (NDJSON, one JSON object per line, resumable). The stream is eve's version 27
+by default (what eve 1.x clients require); add `?streamVersion=26` (or the request header
+`x-eve-stream-version: 26`) for the v26 vocabulary below, which trex's own clients use. See
+COMPAT.md, "eve 1.10 (stream version 27)":
 
 ```bash
 curl -sN https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream
 # reconnect from where you left off:
 curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?startIndex=12"
-# replay only, no live tail (trex extension, useful for tests/tooling):
-curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?replayOnly=1"
+# replay only, no live tail: eve's ?follow=false (v27), or trex's own ?replayOnly=1 (v26):
+curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?follow=false"
+curl -sN "https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/stream?replayOnly=1&streamVersion=26"
 ```
 
 **Health / info** — the routes a real eve target-check (`eve eval --url`, `eve dev <url>`) polls
@@ -463,7 +523,7 @@ curl -s -X POST https://<trex>/plugins/<scope>/<agent>/eve/v1/session/<id>/appro
   -d '{"requestId": "<request-id>", "decision": "approve"}'
 ```
 
-Stream event vocabulary: `turn.started`, `message.appended`, `message.completed`,
+v26 stream event vocabulary: `turn.started`, `message.appended`, `message.completed`,
 `actions.requested`, `action.result`, `input.requested`, `turn.completed`, `turn.failed`,
 `session.waiting`, `session.failed`. A client should end its per-turn read on
 `session.waiting`/`session.failed` (mirroring eve's own client), not on
@@ -945,9 +1005,10 @@ npx eve eval --url https://<trex>/plugins/<scope>/<agent>
 ```
 
 This has been verified end-to-end: against a live target running trex's actual
-`handler.ts`/`store.ts`/`runner.ts`/`loader.ts` code, the real `eve@0.19.0` CLI passes all three
-gates (`succeeded`, `calledTool(echo)`, `includes(banana)`) — `3/3` — with no fallback runner
-needed. `core/server/agents/eve-shim/evals.ts` only exists to make `.eval.ts` files loadable by a
+`handler.ts`/`store.ts`/`runner.ts`/`loader.ts` code, the real `eve@1.10.0` CLI passes a single
+turn (`succeeded`, `calledTool(echo)`, `includes(banana)`), a follow-up on the same session, and a
+raw POST read back with `t.target.attach(id).nextTurn()`, with no fallback runner needed. The
+`eve` CLI 1.x needs Node.js 24 or newer. `core/server/agents/eve-shim/evals.ts` only exists to make `.eval.ts` files loadable by a
 possible trex-side fallback runner in the future; it is not required for the `eve eval --url` path
 above to work. See COMPAT.md's "eve-eval verdict" section for the full run log.
 

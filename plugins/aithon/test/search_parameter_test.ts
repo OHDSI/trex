@@ -544,10 +544,10 @@ Deno.test("generateSearchSql: no params returns empty string", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Additional: Composite/Special are skipped (no error)
+// Additional: Composite/Special are rejected
 // ---------------------------------------------------------------------------
 
-Deno.test("generateSearchSql: composite and special param types are skipped", () => {
+Deno.test("generateSearchSql: composite and special param types are rejected", () => {
   const sp = SearchParamRegistry.loadFromJson(JSON.stringify({
     resourceType: "Bundle",
     entry: [
@@ -572,8 +572,16 @@ Deno.test("generateSearchSql: composite and special param types are skipped", ()
     ],
   }));
   const rr = ResourceRegistry.empty();
-  assertEquals(generateSearchSql(sp, rr, "Observation", { component: "x" }), "");
-  assertEquals(generateSearchSql(sp, rr, "Location", { near: "y" }), "");
+  assertThrows(
+    () => generateSearchSql(sp, rr, "Observation", { component: "x" }),
+    Error,
+    "Unsupported search parameter 'component'",
+  );
+  assertThrows(
+    () => generateSearchSql(sp, rr, "Location", { near: "y" }),
+    Error,
+    "Unsupported search parameter 'near'",
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -715,4 +723,98 @@ Deno.test("generateSearchSql uses the per-type path of a shared reference param"
   const reg = SearchParamRegistry.loadFromJson(JSON.stringify(bundle));
   const sql = generateSearchSql(reg, new ResourceRegistry(), "Observation", { patient: "Patient/p1" });
   assert(sql.includes("'$.subject.reference'"), sql);
+});
+
+// ---------------------------------------------------------------------------
+// Combining, common parameters and modifiers (definitions shipped with the plugin)
+// ---------------------------------------------------------------------------
+
+const defaultSearch = await SearchParamRegistry.loadDefault();
+const defaultTypes = await ResourceRegistry.loadDefault();
+const patientSql = (params: Record<string, string> | Array<[string, string]>) =>
+  generateSearchSql(defaultSearch, defaultTypes, "Patient", params);
+
+Deno.test("generateSearchSql: each condition is parenthesized when combined", () => {
+  const sql = patientSql({ gender: "male", organization: "org1" });
+  const gender = patientSql({ gender: "male" });
+  const organization = patientSql({ organization: "org1" });
+  assertEquals(sql, `(${gender}) AND (${organization})`);
+});
+
+Deno.test("generateSearchSql: repeated parameters are combined with AND", () => {
+  const expected = "(json_extract_string(_raw, '$.birthDate') >= '1980-01-01') AND " +
+    "(json_extract_string(_raw, '$.birthDate') < '1990-01-01')";
+  assertEquals(patientSql([["birthdate", "ge1980-01-01"], ["birthdate", "lt1990-01-01"]]), expected);
+  assertEquals(patientSql([["birthdate[]", "ge1980-01-01"], ["birthdate[]", "lt1990-01-01"]]), expected);
+});
+
+Deno.test("generateSearchSql: _id matches the id column", () => {
+  assertEquals(patientSql({ _id: "p1" }), "_id IN ('p1')");
+  assertEquals(patientSql({ _id: "p1,o'2" }), "_id IN ('p1', 'o''2')");
+  assertEquals(patientSql({ "_id:not": "p1" }), "_id NOT IN ('p1')");
+});
+
+Deno.test("generateSearchSql: _lastUpdated compares against the period the value covers", () => {
+  const bounds = (value: string) =>
+    [...patientSql({ _lastUpdated: value }).matchAll(/([<>]=?) TIMESTAMP '([^']+)'/g)].map((m) => `${m[1]} ${m[2]}`);
+  assertEquals(bounds("2024"), [">= 2024-01-01 00:00:00.000", "< 2025-01-01 00:00:00.000"]);
+  assertEquals(bounds("2024-12"), [">= 2024-12-01 00:00:00.000", "< 2025-01-01 00:00:00.000"]);
+  assertEquals(bounds("ge2024-02-29"), [">= 2024-02-29 00:00:00.000"]);
+  assertEquals(bounds("gt2024-02-29"), [">= 2024-03-01 00:00:00.000"]);
+  assertEquals(bounds("le2024-02-29"), ["< 2024-03-01 00:00:00.000"]);
+  assertEquals(bounds("lt2024-01-01T01:30:00+02:00"), ["< 2023-12-31 23:30:00.000"]);
+  assertEquals(bounds("2024-01-01T00:00Z"), [">= 2024-01-01 00:00:00.000", "< 2024-01-01 00:01:00.000"]);
+  for (const bad of ["2024-02-30", "2024-13", "yesterday", "2024-01-01T25:00:00Z", "2024'"]) {
+    assertThrows(() => patientSql({ _lastUpdated: bad }), Error, "Invalid date value");
+  }
+});
+
+Deno.test("generateSearchSql: _tag, _security and _profile search the meta element", () => {
+  assert(patientSql({ _tag: "http://x|t1" }).includes("json_extract(_raw, '$.meta.tag')"));
+  assert(patientSql({ _security: "R" }).includes("json_extract(_raw, '$.meta.security')"));
+  assertEquals(
+    patientSql({ _profile: "http://x/p" }),
+    "EXISTS (SELECT 1 FROM json_each(json_extract(_raw, '$.meta.profile')) AS _arr0 WHERE json_extract_string(_arr0.value, '$') = 'http://x/p')",
+  );
+});
+
+Deno.test("generateSearchSql: result parameters do not filter, other unsupported ones throw", () => {
+  assertEquals(
+    patientSql({
+      _count: "1", _offset: "2", _sort: "name", _summary: "true", _elements: "id", _format: "json",
+      _pretty: "true", _total: "none", _include: "Patient:organization", "_revinclude:iterate": "x",
+    }),
+    "",
+  );
+  for (const name of ["_text", "_content", "_has:Observation:patient:code", "_list", "_filter", "constructor"]) {
+    assertThrows(() => patientSql({ [name]: "x" }), Error, "Unknown search parameter");
+  }
+});
+
+Deno.test("generateSearchSql: token :not negates and keeps resources without the element", () => {
+  assertEquals(patientSql({ "gender:not": "male" }), `NOT COALESCE((${patientSql({ gender: "male" })}), false)`);
+});
+
+Deno.test("generateSearchSql: unsupported modifiers throw", () => {
+  for (const name of ["gender:text", "gender:missing", "family:not", "birthdate:exact", "organization:identifier"]) {
+    assertThrows(() => patientSql({ [name]: "x" }), Error, "Unsupported modifier");
+  }
+});
+
+Deno.test("generateSearchSql: a resource type modifier restricts a reference", () => {
+  assertEquals(patientSql({ "organization:Organization": "o1" }), patientSql({ organization: "Organization/o1" }));
+});
+
+Deno.test("generateSearchSql: a value that contains a column name is kept as is", () => {
+  assert(patientSql({ family: "a_raw" }).includes("LIKE 'a_raw%'"));
+});
+
+Deno.test("generateSearchSql: numbers must be finite decimals", () => {
+  for (const bad of ["Infinity", "NaN", "5abc", ""]) {
+    assertThrows(
+      () => generateSearchSql(defaultSearch, defaultTypes, "Observation", { "value-quantity": bad }),
+      Error,
+      "Invalid numeric",
+    );
+  }
 });

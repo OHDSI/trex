@@ -5,24 +5,21 @@ sidebar_position: 7
 # Build a plugin
 
 This walkthrough builds a minimal Trex plugin in 10 minutes. The plugin
-contributes one HTTP function endpoint and one navigation entry in the admin
-UI. After you finish, you'll have a working pattern to extend.
+contributes one HTTP function endpoint and one navigation entry in the
+plugin navigation JSON. After you finish, you'll have a working pattern to
+extend.
 
-It assumes [Quickstart: Deploy](../quickstarts/deploy) is running. For the
-plugin to be visible to the container, the `plugins-dev/` directory needs
-to be bind-mounted — the dev compose overlay does this:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
-```
-
-The base `docker-compose.yml` ships with the bind commented out so that the
-default deploy is image-only.
+It assumes [Quickstart: Deploy](../quickstarts/deploy) is running. The
+default `docker-compose.yml` is image-only — it doesn't mount any host
+source — so Step 5 bind-mounts the plugin directory into the `trex-server`
+service, which runs the HTTP server and the function workers.
 
 ## 1. Create the plugin directory
 
 Plugins live under `plugins-dev/` while you develop them — the loader
-scans this path on every startup. Create:
+scans `PLUGINS_DEV_PATH` (`/usr/src/plugins-dev` in the image) on every
+startup, before the installed plugins in `PLUGINS_PATH`. Create, next to
+`docker-compose.yml`:
 
 ```bash
 mkdir -p plugins-dev/@trex/hello/functions
@@ -67,36 +64,30 @@ cd plugins-dev/@trex/hello
 What's happening:
 
 - `functions.api[0].source = "/hello"` mounts the worker at
-  `${PLUGINS_BASE_PATH}<scope-prefix>/hello`. For a scoped package
-  `@trex/hello`, the scope prefix is `/trex`, so the final path is
-  `/plugins/trex/hello/`. Unscoped packages mount directly under
-  `${PLUGINS_BASE_PATH}<source>`.
+  `${PLUGINS_BASE_PATH}<scope-prefix>/hello`. For a package in a trusted
+  scope (`@trex/` or `@ohdsi/`) the scope prefix is the scope name, so
+  `@trex/hello` ends up at `/plugins/trex/hello` and is guarded by Trex's
+  own auth. Packages in any other scope are treated as D2E/legacy plugins:
+  they mount at the bare `source` path and authenticate against the D2E
+  identity provider instead, so stick to `@trex/` for this tutorial.
 - `functions.api[0].function = "/functions"` points at the worker's
   **directory** (containing `index.ts`), not at a specific file. The Deno
   EdgeRuntime resolves the entrypoint inside the directory.
 - `functions.env._shared.GREETING` exposes a configurable env var with a
   default. Override with `GREETING=Hi` on the Trex container.
-- `ui.uiplugins.sidebar.route` should match the function path so clicking
-  the nav entry hits the worker.
+- `ui.uiplugins.sidebar` adds an entry to the merged navigation JSON that
+  Trex serves at `GET /plugins/ui` (and, with `D2E_COMPAT`, at
+  `/portal/plugin.json` for the D2E portal). Its `route` should match the
+  function path so clicking the entry hits the worker. The Trex web shell's
+  own top nav doesn't read this JSON — it uses `trex.ui.nav`, which loads a
+  single-spa bundle (see [Plugins → UI Plugins](../plugins/ui-plugins)).
 
-## 3. Add `deno.json`
+No `deno.json` is needed: the runtime image's `/usr/src/deno.json` has no
+`workspace` key, so a function worker in `plugins-dev/` boots without one.
+Add one (and point `functions.api[].imports` at it) only when the function
+needs an import map.
 
-A bare `deno.json` in the plugin root marks it as its own Deno workspace.
-Without this, the EdgeRuntime worker walks up to `/usr/src/deno.json` and
-refuses to start because the plugin's `package.json` is inside the parent
-workspace tree but not registered as a member. Every working bundled
-plugin (`@trex/storage`, `@trex/pg-meta`, etc.) ships one.
-
-`deno.json`:
-
-```json
-{
-  "nodeModulesDir": "manual",
-  "unstable": ["sloppy-imports"]
-}
-```
-
-## 4. Write the function
+## 3. Write the function
 
 `functions/index.ts`:
 
@@ -116,52 +107,46 @@ Deno.serve(async (req: Request) => {
 });
 ```
 
-`x-user-id` and `x-user-role` are injected by the auth-context middleware
-(see [Concepts → Auth Model](../concepts/auth-model)). `Deno.env.get()`
-reads from the merged env block.
+`x-user-id` and `x-user-role` are set by the plugin proxy from the verified
+auth context (see [Concepts → Auth Model](../concepts/auth-model)); any
+client-supplied values are stripped. `Deno.env.get()` reads from the merged
+env block.
 
-## 5. Restart and test
+## 4. Mount, restart and test
 
-The plugin loader scans `plugins-dev/` at startup. With the dev compose
-overlay running, restart only the Trex service. The `-f` overlay flags must
-be repeated on every `docker compose` invocation, or Compose falls back to
-the base file (which has no `trex` service):
+Bind-mount the plugin into `trex-server` by adding this line under the
+service's `volumes:` in `docker-compose.yml`:
+
+```yaml
+      - ./plugins-dev/@trex/hello:/usr/src/plugins-dev/@trex/hello
+```
+
+The plugin loader scans `plugins-dev/` at startup, so recreate the service
+to apply the mount and load the plugin:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml restart trex
+docker compose up -d trex-server
 ```
 
 Watch the logs:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml logs trex --since=30s | grep hello
+docker compose logs trex-server --since=2m | grep hello
 ```
 
 You should see something like:
 
 ```
 Found plugin hello (v0.1.0) [dev] in /usr/src/plugins-dev/@trex/hello
-add fn /hello @ /usr/src/plugins-dev/@trex/hello/functions/index.ts
+add fn /hello @ /usr/src/plugins-dev/@trex/hello/functions
 Updated UI plugins JSON
 Registered plugin hello [dev]
 ```
 
-If you see `failed to bootstrap runtime: Config file must be a member of
-the workspace`, you skipped Step 3 — add the `deno.json` and restart.
-
-:::caution Known regression in the current `latest` image
-Even with `deno.json` in place, the current `latest` image has a Deno
-workspace-membership regression that can still surface as
-`worker boot error: failed to bootstrap runtime: Config file must be a
-member of the workspace`. This affects **every** function-worker plugin
-in this image, not just this tutorial — bundled plugins like
-`@trex/storage` and `@trex/pg-meta` hit it too. The fix is environmental
-(image-side); track project issues for status.
-:::
-
 Get an access token. The default deployment seeds an admin user
-(`admin@trex.local` / password `password`) and disables self-signup, so
-log in directly:
+(`admin@trex.local` / password `password`, from migration
+`V2__seed_default_admin.sql`) and the compose file enables the native login
+(`TREX_IDP_ENABLED=true`), so log in directly:
 
 ```bash
 TOKEN=$(curl -s -X POST 'http://localhost:8001/trex/auth/v1/token?grant_type=password' \
@@ -169,8 +154,8 @@ TOKEN=$(curl -s -X POST 'http://localhost:8001/trex/auth/v1/token?grant_type=pas
   -d '{"email":"admin@trex.local","password":"password"}' | jq -r .access_token)
 ```
 
-Hit the endpoint (note the trailing slash — the route is mounted as
-`hello/*` so the slash is required):
+Hit the endpoint. The route is registered for both `/plugins/trex/hello`
+and everything below it, so the trailing slash is optional:
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
@@ -187,12 +172,19 @@ Expected output:
 }
 ```
 
-Without an `Authorization` header the route returns `401 Unauthorized` —
-the auth-context middleware applies to every plugin route. To make a
-route public, register it under a path explicitly excluded from the
-middleware (advanced; see [Plugins → Function Plugins](../plugins/function-plugins)).
+Without an `Authorization` header the route returns
+`401 {"error":"Unauthorized"}` — the auth-context and plugin-authz
+middleware apply to every route of a `@trex/` function plugin. See
+[Plugins → Function Plugins](../plugins/function-plugins) for the full
+request lifecycle.
 
-## 6. Add roles and scopes (optional)
+The navigation entry is now part of the merged JSON:
+
+```bash
+curl -s http://localhost:8001/plugins/ui | jq .sidebar
+```
+
+## 5. Add roles and scopes (optional)
 
 If only certain users should hit your endpoint, add to `package.json`:
 
@@ -204,7 +196,7 @@ If only certain users should hit your endpoint, add to `package.json`:
         "hello-user": ["hello:read"]
       },
       "scopes": [
-        { "path": "/plugins/trex/hello/", "scopes": ["hello:read"] }
+        { "path": "^/plugins/trex/hello", "scopes": ["hello:read"] }
       ],
       "api": [ ... ]
     }
@@ -212,16 +204,19 @@ If only certain users should hit your endpoint, add to `package.json`:
 }
 ```
 
-After restart, the role `hello-user` is auto-created in `trexdb.role`. Admins
-still bypass the check; assign `hello-user` to non-admin users via the admin
-UI or the `user-role-assign` MCP tool.
+Each `scopes[].path` is a regular expression tested against the request
+URL, so anchor it with `^`. After restart, the role `hello-user` is
+auto-created in `trexdb.role`. Users with the platform `admin` role still
+bypass the check; other users now need a role that carries `hello:read`
+(`403 Forbidden: insufficient scopes` otherwise) — assign `hello-user` via
+the admin UI (**Admin → Users**) or the `user-role-assign` MCP tool.
 
 ## What just happened
 
-The plugin loader read your `package.json`, dispatched to the function and UI
-loaders, registered an Express route at `/plugins/trex/hello/*`, mounted the
-function inside a Deno EdgeRuntime worker, and updated the admin shell's nav
-JSON. The whole lifecycle is in [Concepts → Plugin System](../concepts/plugin-system).
+The plugin loader read your `package.json`, dispatched to the UI and
+function loaders, registered Express routes at `/plugins/trex/hello` and
+`/plugins/trex/hello/*`, mounted the function inside a Deno EdgeRuntime
+worker, and merged your entry into the navigation JSON at `/plugins/ui`. The whole lifecycle is in [Concepts → Plugin System](../concepts/plugin-system).
 
 ## Next steps
 
@@ -229,7 +224,9 @@ JSON. The whole lifecycle is in [Concepts → Plugin System](../concepts/plugin-
   Deno permissions — [Plugins → Function Plugins](../plugins/function-plugins).
 - **A real UI**: ship a built React/Vue app under `dist/` and reference it
   from `trex.ui.routes` — [Plugins → UI Plugins](../plugins/ui-plugins).
-- **Schema migrations**: call `trex_migration_run_schema()` against your
-  plugin's `migrations/` directory — [SQL Reference → migration](../sql-reference/migration).
+- **Schema migrations**: declare `trex.migrations` (`{ "schema": "..." }`)
+  and ship `V*.sql` files in a `migrations/` directory; Trex applies them
+  with `trex_migration_run_schema()` at startup — [SQL Reference → migration](../sql-reference/migration).
 - **Publish**: when stable, publish to your npm registry and install via
-  `trex_plugin_install_with_deps()` — [SQL Reference → tpm](../sql-reference/tpm).
+  `trex_plugin_install_with_deps()` — [Tutorial: Publish a Plugin](publish-a-plugin)
+  and [SQL Reference → tpm](../sql-reference/tpm).

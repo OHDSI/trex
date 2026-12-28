@@ -14,7 +14,8 @@
 // Runs once, guarded by the `d2e_compat.legacyDbMigrated` setting.
 
 import { pool } from "../db.ts";
-import { upsertDatabaseCredential } from "./db-credential.ts";
+import { type CredentialInput, saveDatabaseCredentials } from "../lib/database-credential.ts";
+import { readD2eCredential } from "./db-credential.ts";
 
 const MIGRATED_SETTING_KEY = "d2e_compat.legacyDbMigrated";
 
@@ -62,18 +63,30 @@ export async function migrateLegacyDatabaseRegistry(): Promise<void> {
         ],
       );
 
+      const creds: CredentialInput[] = [];
+      let complete = true;
+      for (const cred of Array.isArray(row.credentials) ? row.credentials : []) {
+        if (!cred?.username) continue;
+        try {
+          creds.push(await readD2eCredential(cred));
+        } catch (e) {
+          // One unreadable credential must not hold back the other databases.
+          complete = false;
+          console.error(
+            `[d2e-compat] [db-migrate] ${row.id}: ${(e as Error).message} — skipped, enter it again in the database setup`,
+          );
+        }
+      }
       // Replace the credential set from the legacy row so a stale username left
       // by a partial re-register can't shadow the migrated Admin credential
       // during boot-attach.
-      await client.query(
-        `DELETE FROM trexdb.database_credential WHERE "databaseId" = $1`,
-        [row.id],
-      );
-      const creds = Array.isArray(row.credentials) ? row.credentials : [];
-      for (const cred of creds) {
-        if (!cred?.username) continue;
-        await upsertDatabaseCredential(client, row.id, cred);
+      if (complete) {
+        await client.query(
+          `DELETE FROM trexdb.database_credential WHERE "databaseId" = $1`,
+          [row.id],
+        );
       }
+      await saveDatabaseCredentials(client, row.id, creds, { replace: true });
       migrated++;
     }
 

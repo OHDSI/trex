@@ -9425,6 +9425,14 @@
     "queryAllDeclaredMethods": true
   },
   {
+    "name": "org.ohdsi.circe.cohortdefinition.CustomEra",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
     "name": "org.ohdsi.circe.cohortdefinition.CustomEraStrategy",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
@@ -9522,6 +9530,14 @@
   },
   {
     "name": "org.ohdsi.circe.cohortdefinition.EndStrategy",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
+    "name": "org.ohdsi.circe.cohortdefinition.Episode",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
     "allDeclaredFields": true,
@@ -9793,6 +9809,22 @@
     "queryAllDeclaredMethods": true
   },
   {
+    "name": "org.ohdsi.circe.cohortdefinition.builders.CustomEraSqlBuilder",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
+    "name": "org.ohdsi.circe.cohortdefinition.builders.CustomEraSqlBuilder$1",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
     "name": "org.ohdsi.circe.cohortdefinition.builders.DeviceExposureSqlBuilder",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
@@ -9850,6 +9882,22 @@
   },
   {
     "name": "org.ohdsi.circe.cohortdefinition.builders.DrugExposureSqlBuilder$1",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
+    "name": "org.ohdsi.circe.cohortdefinition.builders.EpisodeSqlBuilder",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true,
+    "queryAllDeclaredConstructors": true,
+    "queryAllDeclaredMethods": true
+  },
+  {
+    "name": "org.ohdsi.circe.cohortdefinition.builders.EpisodeSqlBuilder$1",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
     "allDeclaredFields": true,

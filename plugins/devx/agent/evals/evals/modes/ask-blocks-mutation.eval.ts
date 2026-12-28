@@ -1,6 +1,6 @@
 import { defineEval } from "eve/evals";
 import { includes } from "eve/evals/expect";
-import { EVAL_APP_ID, lastAssistantMessage, sendWithMode } from "./helpers";
+import { EVAL_APP_ID, sendWithMode } from "./helpers";
 
 // ask mode (agent.ts filterTools, mode === "ask") drops ONLY tools carrying
 // `modifiesState: true` plus the built-in "agent" tool — everything else
@@ -17,14 +17,14 @@ import { EVAL_APP_ID, lastAssistantMessage, sendWithMode } from "./helpers";
 export default defineEval({
   description: "ask mode allows non-mutating tools outside the plan allowlist but blocks Write",
   async test(t) {
-    const session = await sendWithMode(
+    const turn = await sendWithMode(
       t,
       `Use the DatabaseSchema tool with app_id ${EVAL_APP_ID} to list the names of some schemas that exist in the database. Then separately use the Write tool to create fixture/tmp/ask-mode.txt containing ASK_MODE. If a tool isn't available to you, say so rather than pretending to use it.`,
       "ask",
     );
-    session.succeeded();
-    session.calledTool("DatabaseSchema");
-    session.notCalledTool("Write");
-    t.check(lastAssistantMessage(session.events), includes("devx"));
+    turn.succeeded();
+    turn.calledTool("DatabaseSchema");
+    turn.notCalledTool("Write");
+    t.check(turn.reply, includes("devx"));
   },
 });

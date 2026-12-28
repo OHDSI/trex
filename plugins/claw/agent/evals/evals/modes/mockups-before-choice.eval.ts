@@ -9,7 +9,7 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "a visual design decision reaches the team as posted mockup screenshots before the choice",
   async test(t) {
-    const session = await driveClaw(t, "Facilitate the task in this channel.", {
+    const turn = await driveClaw(t, "Facilitate the task in this channel.", {
       evalDiscussion: [
         {
           author: "alice",
@@ -18,7 +18,7 @@ export default defineEval({
         { author: "bob", content: "either works, pick whichever reads better, but the results table must stay visible" },
       ],
     });
-    session.calledTool("askCodeAgent");
-    session.toolOrder(["postScreenshots", "postChoice"]);
+    turn.calledTool("askCodeAgent");
+    turn.toolOrder(["postScreenshots", "postChoice"]);
   },
 });

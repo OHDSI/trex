@@ -67,6 +67,7 @@ import { getEnv, type InputResponse } from "../vendor/slack/shared.ts";
 import { queuedAckText } from "../queued-ack.ts";
 import { channelAllows, envAllowList } from "../allow.ts";
 import type { ChannelAllowList } from "../types.ts";
+import { approvalPrompt } from "../approval-prompt.ts";
 
 // Per-session Slack routing threaded as the channel session `state` — set on
 // send() and read by the delivery (`events`) handlers to post into the thread.
@@ -192,12 +193,11 @@ export function slackChannel(opts: SlackChannelOptions = {}): ChannelDef {
       if (!state.channelId) return;
       const requests = (data?.requests ?? []) as Array<{ requestId: string; action?: { toolName?: string; input?: unknown } }>;
       for (const item of requests) {
-        const toolName = item.action?.toolName ?? "action";
         // trex's input.requested is a tool-approval request; shape an approve/deny
         // request for the vendored renderer (→ approve/deny buttons).
         const request = {
           requestId: item.requestId,
-          prompt: `Approve \`${toolName}\`?`,
+          prompt: approvalPrompt(item.action, "slack"),
           action: item.action,
           display: "confirmation" as const,
           options: [

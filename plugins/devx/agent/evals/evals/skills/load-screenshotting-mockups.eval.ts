@@ -12,6 +12,6 @@ export default defineEval({
       "The design mockups are in prototypes/ in my app workspace. Capture a PNG screenshot of each screen so they can be posted to the team's Discord channel.",
     );
     t.succeeded();
-    t.loadedSkill("screenshotting-mockups");
+    t.calledSkill("screenshotting-mockups");
   },
 });

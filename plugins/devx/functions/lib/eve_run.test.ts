@@ -100,7 +100,7 @@ Deno.test("subscribes to the event stream BEFORE posting the turn", async () => 
 
   assertEquals(calls.map((c) => `${c.method} ${c.url}`), [
     `POST ${BASE}`,
-    `GET ${BASE}/s-1/stream?startIndex=0`,
+    `GET ${BASE}/s-1/stream?startIndex=0&streamVersion=26`,
     `POST ${BASE}/s-1`,
   ]);
   // The session is created with NO message: the create route starts a turn the
@@ -229,7 +229,7 @@ Deno.test("writes the declared allowlist and workspace onto the session row BEFO
   assertEquals(log, [
     `POST ${BASE}`,
     "sql UPDATE agents.sessions SET",
-    `GET ${BASE}/s-1/stream?startIndex=0`,
+    `GET ${BASE}/s-1/stream?startIndex=0&streamVersion=26`,
     `POST ${BASE}/s-1`,
   ]);
   assertEquals(updates.length, 1);

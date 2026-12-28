@@ -1,7 +1,7 @@
 // plugins/claw/agent/lib/code-session.test.ts
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert";
 import { FakeTime } from "jsr:@std/testing/time";
-import { attachCodeStream, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
+import { attachCodeStream, cancelCodeTurn, codeProgressOf, listAutoReviews, CODE_BASE, openEventStream, reattachCodeTurn, resolveCodeApproval, runCodeTurn, type TokioClient } from "./code-session.ts";
 
 function ndjson(...events: unknown[]): Response {
   const body = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
@@ -49,11 +49,21 @@ function openStream() {
 // code-session.ts — and the vast majority of existing tests here have nothing
 // to do with that query. Defaults to "nothing pending"; pass `pendingApproval`
 // to simulate a gate the query itself discovers.
-function fakeClient(responses: Response[], opts: { pendingApproval?: { requestId: string; tool: string } } = {}) {
+function fakeClient(
+  responses: Response[],
+  opts: { pendingApproval?: { requestId: string; tool: string }; autoReviews?: unknown[] } = {},
+) {
   const reqs: { url: string; init: any }[] = [];
   const client: TokioClient = {
     req(url, init) {
       reqs.push({ url, init });
+      if (url.includes("/auto-reviews")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ reviews: opts.autoReviews ?? [] }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
       if (url.includes("/pending-approval")) {
         return Promise.resolve(
           new Response(JSON.stringify({ pending: opts.pendingApproval ?? null }), {
@@ -100,10 +110,12 @@ Deno.test("runCodeTurn creates a session then streams the reply (no mode = full 
   assertEquals(body.message, "build X");
   // No devx mode is sent — an unset mode means the Code agent gets its full
   // toolset (the only mode its superpowers skills/subagents are available in).
-  assertEquals(body.metadata, undefined);
+  // profile "channel" selects devx's channel coder profile (reply contract,
+  // no preview tools, no blocking question tool).
+  assertEquals(body.metadata, { profile: "channel" });
   assertEquals(reqs[0].init.headers["x-user-id"], "u1");
   // stream GET from startIndex 0
-  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0`);
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=0&streamVersion=26`);
   assertEquals(reqs[1].init.method, "GET");
 });
 
@@ -117,7 +129,7 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client, reqs } = fakeClient([create, stream1]);
   await runCodeTurn(client, { codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7" });
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -126,11 +138,15 @@ Deno.test("runCodeTurn sends metadata.appId on create AND continue when an app i
   );
   const { client: client2, reqs: reqs2 } = fakeClient([cont, stream2]);
   await runCodeTurn(client2, { codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7" });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7" });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7" });
 });
 
 Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's expected shape, on create AND continue", async () => {
-  const attachments = [{ name: "shot.png", url: "https://cdn.example/shot.png", contentType: "image/png" }];
+  // `author` (who posted it in the thread) is optional and rides along as is.
+  const attachments = [
+    { name: "shot.png", url: "https://cdn.example/shot.png", contentType: "image/png", author: "alice" },
+    { name: "old.png", url: "https://cdn.example/old.png" },
+  ];
 
   const create = new Response(JSON.stringify({ sessionId: "code-1" }), {
     headers: { "content-type": "application/json" },
@@ -144,7 +160,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
     codeSessionId: null, message: "build X", startCursor: 0, appId: "app-7", attachments,
   });
   // appId must still ride the turn alongside attachments, not be displaced by it.
-  assertEquals(JSON.parse(reqs[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 
   const cont = new Response(JSON.stringify({ accepted: true }), { status: 202 });
   const stream2 = ndjson(
@@ -155,7 +171,7 @@ Deno.test("runCodeTurn relays attachments as metadata.attachments, in devx's exp
   await runCodeTurn(client2, {
     codeSessionId: "code-1", message: "continue", startCursor: 2, appId: "app-7", attachments,
   });
-  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { appId: "app-7", attachments });
+  assertEquals(JSON.parse(reqs2[0].init.body).metadata, { profile: "channel", appId: "app-7", attachments });
 });
 
 Deno.test("runCodeTurn sends no attachments key at all when there are none", async () => {
@@ -190,7 +206,7 @@ Deno.test("runCodeTurn continues an existing session with startCursor", async ()
   assertEquals(res.replyText, "done: 0 checks failing");
   assertEquals(res.nextCursor, 6); // 5 + the one replayable event (message.completed)
   assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-1`);
-  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=5`);
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=5&streamVersion=26`);
 });
 
 Deno.test("runCodeTurn throws on turn.failed", async () => {
@@ -434,7 +450,7 @@ Deno.test("a parked turn's cursor carries into the re-attach: monotonic, and onl
   const { client: c2, reqs: reqs2 } = fakeClient([restStream]);
   const rest = await reattachCodeTurn(c2, { codeSessionId: parked.codeSessionId, startCursor: parked.nextCursor });
 
-  assertEquals(reqs2[0].url, `${CODE_BASE}/eve/v1/session/code-10/stream?startIndex=1`);
+  assertEquals(reqs2[0].url, `${CODE_BASE}/eve/v1/session/code-10/stream?startIndex=1&streamVersion=26`);
   assertEquals(reqs2[0].init.method, "GET");
   // No fresh message: a re-attach must never start a second turn. The second
   // request is consumeStream's own pending-approval query (resultOrPendingGate),
@@ -448,7 +464,7 @@ Deno.test("a parked turn's cursor carries into the re-attach: monotonic, and onl
   assertEquals(rest.nextCursor, parked.nextCursor + 3);
   // The first attach really did start at 0, so the re-attach skipped it rather
   // than replaying it.
-  assertEquals(reqs[1].url.endsWith("startIndex=0"), true);
+  assertEquals(reqs[1].url.endsWith("startIndex=0&streamVersion=26"), true);
 });
 
 Deno.test("a re-attach that finds the turn still parked returns rather than spinning", async () => {
@@ -484,6 +500,13 @@ Deno.test("a re-attach to a turn parked on a gate it never saw live renders that
   assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-20/pending-approval`);
 });
 
+Deno.test("a gate found by the pending-approval query carries its arguments when the server reports them", async () => {
+  const { response: stream } = openStream();
+  const { client } = fakeClient([stream], { pendingApproval: { requestId: "req-9", tool: "Bash", input: { command: "ls" } } });
+  const res = await reattachCodeTurn(client, { codeSessionId: "code-22", startCursor: 0 });
+  assertEquals(res.pending, [{ requestId: "req-9", toolName: "Bash", input: { command: "ls" } }]);
+});
+
 // The dedup guarantee: a gate that is BOTH sitting live on the stream AND
 // visible to the pending-approval query must still surface exactly once.
 // resultOrPendingGate runs before the first read, so when it finds something
@@ -502,6 +525,61 @@ Deno.test("a gate visible on the stream AND via the pending-approval query still
   assertEquals(res.reason, "input-requested");
   assertEquals(res.pending.length, 1);
   assertEquals(res.pending[0].requestId, "req-9");
+});
+
+// A message steered into the coder's running turn is a stored step on the
+// server (a `user-message` row), so it occupies a stream position like any
+// other replayable event — not counting it would leave the cursor one behind.
+Deno.test("a steered message counts toward the cursor", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson(
+    { type: "message.steered", data: { turnId: "t", text: "use staging" } },
+    { type: "message.completed", data: { message: "done" } },
+    { type: "session.waiting", data: { wait: "next-user-message" } },
+  );
+  const { client } = fakeClient([cont, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 5 });
+  assertEquals(res.nextCursor, 7);
+});
+
+// A turn the team cancelled ends the read like any failure (the coder stops).
+Deno.test("a cancelled coder turn ends the read as a failure", async () => {
+  const cont = new Response(JSON.stringify({ accepted: true }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+  const stream = ndjson({ type: "turn.failed", data: { turnId: "t", message: "turn cancelled by user", cancelled: true } });
+  const { client } = fakeClient([cont, stream]);
+  await assertRejects(
+    () => runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 }),
+    Error,
+    "turn cancelled by user",
+  );
+});
+
+Deno.test("cancelCodeTurn posts the cancel route with the usual headers and reports what it stopped", async () => {
+  const { client, reqs } = fakeClient([new Response(JSON.stringify({ cancelled: true }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u1" }), { cancelled: true });
+  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-12/cancel`);
+  assertEquals(reqs[0].init.method, "POST");
+  assertEquals(reqs[0].init.headers["x-user-id"], "u1");
+  assertEquals(reqs[0].init.headers["content-type"], "application/json");
+});
+
+Deno.test("cancelCodeTurn reports an idle coder as not cancelled", async () => {
+  const { client } = fakeClient([new Response(JSON.stringify({ cancelled: false }), { status: 200 })]);
+  assertEquals(await cancelCodeTurn(client, { codeSessionId: "code-12" }), { cancelled: false });
+});
+
+Deno.test("cancelCodeTurn reports a refusal instead of throwing", async () => {
+  const { client } = fakeClient([
+    new Response(JSON.stringify({ error: "a turn can only be cancelled by the session owner" }), { status: 403 }),
+  ]);
+  const out = await cancelCodeTurn(client, { codeSessionId: "code-12", userId: "u2" });
+  assertEquals(out.cancelled, false);
+  assertStringIncludes(out.error ?? "", "403");
+  assertStringIncludes(out.error ?? "", "session owner");
 });
 
 Deno.test("resolveCodeApproval posts the decision to the approval route and reports success", async () => {
@@ -594,7 +672,7 @@ Deno.test("attachCodeStream issues the stream GET before collect() is ever calle
   const attached = await attachCodeStream(client, { codeSessionId: "code-15", startCursor: 4 });
   // Subscribed already — nothing has been read yet.
   assertEquals(reqs.length, 1);
-  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-15/stream?startIndex=4`);
+  assertEquals(reqs[0].url, `${CODE_BASE}/eve/v1/session/code-15/stream?startIndex=4&streamVersion=26`);
   assertEquals(reqs[0].init.method, "GET");
 
   const res = await attached.collect();
@@ -801,4 +879,273 @@ Deno.test("openEventStream mints nothing when there is no user id", async () => 
   assertEquals(minted, 0, "no user id means there is nothing to mint for");
   // The mount's rejection is reported by the caller rather than masked here.
   assertEquals(res.status, 401);
+});
+
+Deno.test("runCodeTurn sends the approval mode on create and on continue, and team messages as metadata", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const senderMessages = [{ author: "alice", content: "go with B" }];
+  const { client, reqs } = fakeClient([created, stream]);
+  await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto", senderMessages });
+  const createBody = JSON.parse(reqs[0].init.body);
+  assertEquals(createBody.approvalMode, "auto");
+  assertEquals(createBody.metadata.senderMessages, senderMessages);
+
+  const accepted = new Response(JSON.stringify({ accepted: true }), { status: 202, headers: { "content-type": "application/json" } });
+  const stream2 = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client: c2, reqs: reqs2 } = fakeClient([accepted, stream2]);
+  await runCodeTurn(c2, { codeSessionId: "code-1", message: "next", startCursor: 1, approvalMode: "ask" });
+  assertEquals(JSON.parse(reqs2[0].init.body).approvalMode, "ask");
+});
+
+Deno.test("runCodeTurn in auto mode reports what the reviewer decided during the turn", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const reviews = [
+    { tool: "Bash", decision: "approve", rationale: null },
+    { tool: "Bash", decision: "deny", rationale: "would delete the shared database" },
+  ];
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: reviews });
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0, approvalMode: "auto" });
+  assertEquals(res.autoReviews, reviews);
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get && /\/eve\/v1\/session\/code-1\/auto-reviews\?since=\d{4}-/.test(get.url), get?.url);
+});
+
+Deno.test("runCodeTurn lists reviews from the caller's cursor when it has one", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream], { autoReviews: [] });
+  await runCodeTurn(client, {
+    codeSessionId: null,
+    message: "build",
+    startCursor: 0,
+    approvalMode: "auto",
+    autoReviewSince: "2026-12-01T10:00:00.123Z",
+  });
+  const get = reqs.find((r) => r.url.includes("/auto-reviews"));
+  assert(get?.url.endsWith(`since=${encodeURIComponent("2026-12-01T10:00:00.123Z")}`), get?.url);
+});
+
+Deno.test("listAutoReviews is best effort", async () => {
+  const failing: TokioClient = { req: () => Promise.reject(new Error("down")) };
+  assertEquals(await listAutoReviews(failing, "code-1", "2026-12-01T10:00:00.000Z"), undefined);
+});
+
+Deno.test("runCodeTurn in ask mode does not ask for reviews", async () => {
+  const created = new Response(JSON.stringify({ sessionId: "code-1" }), { headers: { "content-type": "application/json" } });
+  const stream = ndjson({ type: "message.completed", data: { text: "ok" } }, { type: "session.waiting", data: {} });
+  const { client, reqs } = fakeClient([created, stream]);
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "build", startCursor: 0 });
+  assertEquals(res.autoReviews, undefined);
+  assert(!reqs.some((r) => r.url.includes("/auto-reviews")));
+});
+
+// ---------------------------------------------------------------------------
+// Stale replay. The stream is attached from the stored cursor; when that cursor
+// lags the server's event index, the replay opens with the PREVIOUS turn's
+// message.completed + turn.completed. The session routes now say which turn
+// the message started (handler.ts's TurnStart) and every event carries
+// data.turnId, so only that turn's end may end the read.
+
+function accepted(body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify({ accepted: true, sessionId: "code-1", ...body }), {
+    status: 202, headers: { "content-type": "application/json" },
+  });
+}
+
+// What a lagging cursor gets: the previous turn's end, replayed, then the new
+// turn's own events.
+function staleThenNew(newTurnId: string) {
+  return ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply", finishReason: "stop" } },
+    { type: "turn.completed", data: { turnId: "turn-prev", finishReason: "stop" } },
+    { type: "turn.started", data: { turnId: newTurnId, sequence: 7 } },
+    { type: "actions.requested", data: { turnId: newTurnId, actions: [{ kind: "tool-call", callId: "c1", toolName: "Bash", input: {} }] } },
+    { type: "action.result", data: { turnId: newTurnId, callId: "c1" } },
+    { type: "message.completed", data: { turnId: newTurnId, message: "new reply", finishReason: "stop" } },
+    { type: "turn.completed", data: { turnId: newTurnId, finishReason: "stop" } },
+    { type: "session.waiting", data: { wait: "next-user-message" } },
+  );
+}
+
+Deno.test("a stale replay of the previous turn's end is skipped: the new turn's reply is returned", async () => {
+  const { client, reqs } = fakeClient([accepted({ turnId: "turn-new" }), staleThenNew("turn-new")]);
+
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "next step", startCursor: 10 });
+
+  assertEquals(res.replyText, "new reply");
+  assertEquals(res.reason, "completed");
+  // Skipped events still count: the cursor follows the server's index, which
+  // counts the previous turn's rows too. 2 stale + 4 of the new turn.
+  assertEquals(res.nextCursor, 16);
+  // The turn id also rides the attach, for the server's cross-worker fallback.
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=10&streamVersion=26&turnId=turn-new`);
+});
+
+Deno.test("without a turn id from the server, the first terminal event still ends the read (older server)", async () => {
+  const { client, reqs } = fakeClient([accepted({}), staleThenNew("turn-new")]);
+
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "next step", startCursor: 10 });
+
+  assertEquals(res.replyText, "previous reply");
+  assertEquals(res.nextCursor, 12);
+  assertEquals(reqs[1].url, `${CODE_BASE}/eve/v1/session/code-1/stream?startIndex=10&streamVersion=26`);
+});
+
+Deno.test("a continue whose body is not JSON keeps the old behaviour", async () => {
+  const cont = new Response("accepted", { status: 202 });
+  const { client } = fakeClient([cont, staleThenNew("turn-new")]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "next step", startCursor: 10 });
+  assertEquals(res.replyText, "previous reply");
+});
+
+Deno.test("the turn id from session create is honoured too", async () => {
+  const create = new Response(JSON.stringify({ sessionId: "code-9", continuationToken: "code-9", turnId: "turn-new" }), {
+    headers: { "content-type": "application/json" },
+  });
+  const { client } = fakeClient([create, staleThenNew("turn-new")]);
+  const res = await runCodeTurn(client, { codeSessionId: null, message: "start", startCursor: 0 });
+  assertEquals(res.codeSessionId, "code-9");
+  assertEquals(res.replyText, "new reply");
+});
+
+Deno.test("a stale turn.failed of the previous turn does not fail the new turn", async () => {
+  const stream = ndjson(
+    { type: "turn.failed", data: { turnId: "turn-prev", message: "old failure" } },
+    { type: "message.completed", data: { turnId: "turn-new", message: "new reply" } },
+    { type: "turn.completed", data: { turnId: "turn-new" } },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 3 });
+  assertEquals(res.replyText, "new reply");
+  assertEquals(res.nextCursor, 6);
+});
+
+Deno.test("a message queued behind a running turn waits for THAT turn, not an older one replayed", async () => {
+  const stream = ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply" } },
+    { type: "turn.completed", data: { turnId: "turn-prev" } },
+    { type: "message.steered", data: { turnId: "turn-running", text: "next step" } },
+    { type: "message.completed", data: { turnId: "turn-running", message: "running turn's reply" } },
+    { type: "turn.completed", data: { turnId: "turn-running" } },
+  );
+  const { client, reqs } = fakeClient([accepted({ queued: true, runningTurnId: "turn-running" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "next step", startCursor: 0 });
+  assertEquals(res.replyText, "running turn's reply");
+  assertEquals(res.nextCursor, 5);
+  assertStringIncludes(reqs[1].url, "&turnId=turn-running");
+});
+
+Deno.test("with a turn id, an untagged session.waiting is not taken for the turn's end; a tagged one for our turn is", async () => {
+  const stream = ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply" } },
+    // The server's cross-worker fallback, reporting the previous turn because
+    // we attached before ours existed (an older server sends it untagged).
+    { type: "session.waiting", data: { wait: "next-user-message" } },
+    { type: "session.waiting", data: { wait: "next-user-message", turnId: "turn-prev" } },
+    { type: "message.completed", data: { turnId: "turn-new", message: "new reply" } },
+    { type: "session.waiting", data: { wait: "next-user-message", turnId: "turn-new" } },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 });
+  assertEquals(res.replyText, "new reply");
+  assertEquals(res.reason, "waiting");
+  assertEquals(res.nextCursor, 2);
+});
+
+Deno.test("a stale session.failed for another turn does not fail the read", async () => {
+  const stream = ndjson(
+    { type: "session.failed", data: { sessionId: "code-1", message: "old", turnId: "turn-prev" } },
+    { type: "message.completed", data: { turnId: "turn-new", message: "new reply" } },
+    { type: "turn.completed", data: { turnId: "turn-new" } },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 });
+  assertEquals(res.replyText, "new reply");
+});
+
+Deno.test("if another turn starts before any sign of ours, the read follows that turn instead of waiting forever", async () => {
+  // The reserved turn lost the start race; the server requeued the message
+  // and a different turn ran instead.
+  const stream = ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply" } },
+    { type: "turn.completed", data: { turnId: "turn-prev" } },
+    { type: "turn.started", data: { turnId: "turn-winner", sequence: 8 } },
+    { type: "message.completed", data: { turnId: "turn-winner", message: "winner's reply" } },
+    { type: "turn.completed", data: { turnId: "turn-winner" } },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-reserved" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 });
+  assertEquals(res.replyText, "winner's reply");
+  assertEquals(res.reason, "completed");
+});
+
+Deno.test("an approval gate still parks the read when a turn id is known", async () => {
+  const stream = ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply" } },
+    { type: "turn.completed", data: { turnId: "turn-prev" } },
+    { type: "actions.requested", data: { turnId: "turn-new", actions: [] } },
+    {
+      type: "input.requested",
+      data: { requests: [{ requestId: "r-1", action: { kind: "tool-call", callId: "c1", toolName: "Bash", input: { command: "git push" } } }] },
+    },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), stream]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "ship it", startCursor: 4 });
+  assertEquals(res.reason, "input-requested");
+  assertEquals(res.pending.map((p) => p.requestId), ["r-1"]);
+  assertEquals(res.replyText, "");
+  assertEquals(res.nextCursor, 7);
+});
+
+// A failed read reports how far it got (codeProgressOf), so the caller can
+// store that cursor instead of replaying the failed turn next time.
+Deno.test("a turn.failed carries the cursor and turn the read reached, with the error message unchanged", async () => {
+  const stream = ndjson(
+    { type: "message.completed", data: { turnId: "turn-prev", message: "previous reply" } },
+    { type: "actions.requested", data: { turnId: "turn-new", actions: [] } },
+    { type: "turn.failed", data: { turnId: "turn-new", message: "boom" } },
+  );
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), stream]);
+  const err = await assertRejects(
+    () => runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 5 }),
+    Error,
+    "code turn failed: boom",
+  );
+  assertEquals((err as Error).message, "code turn failed: boom");
+  assertEquals(codeProgressOf(err), { codeSessionId: "code-1", nextCursor: 8, turnId: "turn-new" });
+});
+
+Deno.test("a failed stream attach reports the starting cursor — of the NEW session after a 404 restart", async () => {
+  const gone = new Response("{}", { status: 404 });
+  const create = new Response(JSON.stringify({ sessionId: "code-2", turnId: "turn-a" }), {
+    headers: { "content-type": "application/json" },
+  });
+  const badStream = new Response("nope", { status: 500 });
+  const { client } = fakeClient([gone, create, badStream]);
+  const err = await assertRejects(() => runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 40 }));
+  assertEquals(codeProgressOf(err), { codeSessionId: "code-2", nextCursor: 0, turnId: "turn-a" });
+});
+
+Deno.test("a timed-out read reports the events it had counted", async () => {
+  using time = new FakeTime();
+  const s = openStream();
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), s.response]);
+  const p = runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 2, timeoutMs: 1_000 });
+  await time.tickAsync(0);
+  s.controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "action.result", data: { turnId: "turn-new" } }) + "\n"));
+  await time.tickAsync(0);
+  const rejected = assertRejects(() => p, Error, "timed out");
+  await time.tickAsync(1_001);
+  const err = await rejected;
+  assertEquals(codeProgressOf(err), { codeSessionId: "code-1", nextCursor: 3, turnId: "turn-new" });
+});
+
+Deno.test("a completed read reports the turn it followed", async () => {
+  const { client } = fakeClient([accepted({ turnId: "turn-new" }), staleThenNew("turn-new")]);
+  const res = await runCodeTurn(client, { codeSessionId: "code-1", message: "go", startCursor: 0 });
+  assertEquals(res.turnId, "turn-new");
+  const old = fakeClient([accepted({}), staleThenNew("turn-new")]);
+  assertEquals((await runCodeTurn(old.client, { codeSessionId: "code-1", message: "go", startCursor: 0 })).turnId, undefined);
 });

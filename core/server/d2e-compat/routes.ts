@@ -37,12 +37,15 @@
 
 import type { Express } from "express";
 import express from "express";
+import { webApiHeaders } from "./lib/webapi-headers.ts";
+import { recordWebApiMetric } from "./lib/token-exchange.ts";
 import { logtoAuthn, requireAdmin } from "./auth.ts";
 import { pool } from "../db.ts";
 import { getPluginsJson } from "../plugin/ui.ts";
-import { getTrexPublications, syncTrexDatabaseManager } from "./dbm-sync.ts";
-import { syncPrefectDatabaseCredentials } from "./prefect-sync.ts";
-import { upsertDatabaseCredential } from "./db-credential.ts";
+import { getTrexPublications } from "./dbm-sync.ts";
+import { publishRegistry } from "./credential-sync.ts";
+import { CredentialInputError, inTransaction, saveDatabaseCredentials } from "../lib/database-credential.ts";
+import { CredentialDecryptError, readD2eCredential } from "./db-credential.ts";
 import { decryptSecret } from "../auth/crypto.ts";
 import { type IdpConfig, resolveIdpConfig } from "./idp.ts";
 import { postToIdpToken } from "./lib/idp-token.ts";
@@ -64,6 +67,7 @@ import {
   type ExecFn,
   type SourceCredential,
 } from "./lib/attach.ts";
+import { sessionIdleTimeoutMinutesForClient } from "../auth/session-timeout.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -318,17 +322,11 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     const target = `http://localhost:8080${safePath}`;
-    const headers = new Headers();
-    for (const [k, v] of Object.entries((req as any).headers as Record<string, string | string[]>)) {
-      // Drop host and length/encoding headers: when the body was already parsed we
-      // re-serialize it below, so the original content-length no longer matches —
-      // let fetch recompute it (a stale content-length truncates/drops the body).
-      const lk = k.toLowerCase();
-      if (!v || lk === "host" || lk === "content-length" || lk === "transfer-encoding" || lk === "accept-encoding") continue;
-      headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+    const headers = webApiHeaders(req);
+    if (!headers) {
+      res.status(401).json({ error: "Missing WebAPI credential" });
+      return;
     }
-    const tok = (req as any).webApiToken;
-    if (tok) headers.set("Authorization", `Bearer ${tok}`);
     let body: BodyInit | undefined;
     if ((req as any).method !== "GET" && (req as any).method !== "HEAD") {
       // A body-parsing middleware populates req.body and consumes the raw request
@@ -346,13 +344,16 @@ export function mountD2eRoutes(app: Express): void {
         if (chunks.length) body = await new Blob(chunks as BlobPart[]).arrayBuffer();
       }
     }
+    const started = performance.now();
     try {
       const r = await fetch(target, { method: (req as any).method, headers, body: body as BodyInit | undefined, redirect: "manual" });
       (res as any).status(r.status);
       r.headers.forEach((val, key) => { if (key.toLowerCase() !== "transfer-encoding") (res as any).setHeader(key, val); });
       (res as any).send(Buffer.from(await r.arrayBuffer()));
-    } catch (e) {
-      console.error(`[d2e-compat] WebAPI proxy error: ${e}`);
+      recordWebApiMetric("proxy", r.status, started);
+    } catch {
+      recordWebApiMetric("proxy", 502, started);
+      console.error("[d2e-compat] WebAPI proxy error");
       (res as any).status(502).json({ error: "WebAPI proxy error" });
     }
   });
@@ -553,7 +554,8 @@ export function mountD2eRoutes(app: Express): void {
   //   GATEWAY__WO_PROTOCOL_FQDN, APP_LOCALE, GIT_COMMIT, IDP__RELYING_PARTY,
   //   IDP__REQUIRED_CLAIM, DB_CREDENTIALS__PUBLIC_KEYS,
   //   PORTAL__LOG_DISCLAIMER, USE_PUBLIC_WEBAPI_PROXY,
-  //   PUBLIC_WEBAPI_PROXY_URL, PUBLIC_WEBAPI_DATASOURCE
+  //   PUBLIC_WEBAPI_PROXY_URL, PUBLIC_WEBAPI_DATASOURCE,
+  //   SESSION_IDLE_TIMEOUT_MINUTES
   // ─────────────────────────────────────────────────────────────────────────
   app.get("/portal/env.js", (_req: any, res: any) => {
     const gatewayHost = envGet("GATEWAY__WO_PROTOCOL_FQDN") || "localhost";
@@ -589,6 +591,7 @@ export function mountD2eRoutes(app: Express): void {
       REACT_APP_USE_PUBLIC_WEBAPI_PROXY: envGet("USE_PUBLIC_WEBAPI_PROXY"),
       REACT_APP_PUBLIC_WEBAPI_PROXY_URL: envGet("PUBLIC_WEBAPI_PROXY_URL"),
       REACT_APP_PUBLIC_WEBAPI_DATASOURCE: envGet("PUBLIC_WEBAPI_DATASOURCE"),
+      REACT_APP_SESSION_IDLE_TIMEOUT_MINUTES: sessionIdleTimeoutMinutesForClient(),
     };
 
     (res as any).setHeader("Content-Type", "application/javascript");
@@ -824,8 +827,10 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
+      const credentials = await Promise.all(
+        (Array.isArray(body.credentials) ? body.credentials : []).map(readD2eCredential),
+      );
+      await inTransaction(pool, async (client) => {
         await client.query(
           `INSERT INTO trexdb.database
              (id, host, port, "databaseName", dialect, "vocabSchemas", extra, description)
@@ -850,22 +855,19 @@ export function mountD2eRoutes(app: Express): void {
             body.description ?? null,
           ]
         );
-        if (Array.isArray(body.credentials)) {
-          for (const cred of body.credentials) {
-            await upsertDatabaseCredential(client, code, cred);
-          }
-        }
-        // Push the updated registry into the trex-native DatabaseManager so the
-        // source DB is attached/queryable (the d2e main did this on every write).
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so flows can resolve this
-        // database by code (the d2e main did this too; the port had skipped it).
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: code });
-      } finally {
-        client.release();
+        await saveDatabaseCredentials(client, code, credentials, { replace: true });
+      });
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: code, saved: true, message: "Database saved, synchronization pending" });
+        return;
       }
+      (res as any).json({ id: code });
     } catch (e) {
+      if (e instanceof CredentialDecryptError || e instanceof CredentialInputError) {
+        console.error(`[d2e-compat] POST /trex/db/ ${code}: ${e.message}`);
+        (res as any).status(400).json({ error: e.message, message: e.message });
+        return;
+      }
       console.error(`[d2e-compat] POST /trex/db/: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });
     }
@@ -880,8 +882,10 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
+      const credentials = await Promise.all(
+        (Array.isArray(body.credentials) ? body.credentials : []).map(readD2eCredential),
+      );
+      await inTransaction(pool, async (client) => {
         await client.query(
           `UPDATE trexdb.database SET
              host = COALESCE($2, host),
@@ -904,22 +908,19 @@ export function mountD2eRoutes(app: Express): void {
             body.description ?? null,
           ]
         );
-        if (Array.isArray(body.credentials)) {
-          for (const cred of body.credentials) {
-            await upsertDatabaseCredential(client, code, cred);
-          }
-        }
-        // Push the updated registry into the trex-native DatabaseManager so the
-        // source DB is attached/queryable (the d2e main did this on every write).
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so flows can resolve this
-        // database by code (the d2e main did this too; the port had skipped it).
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: code });
-      } finally {
-        client.release();
+        await saveDatabaseCredentials(client, code, credentials, { replace: true });
+      });
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: code, saved: true, message: "Database saved, synchronization pending" });
+        return;
       }
+      (res as any).json({ id: code });
     } catch (e) {
+      if (e instanceof CredentialDecryptError || e instanceof CredentialInputError) {
+        console.error(`[d2e-compat] PUT /trex/db/ ${code}: ${e.message}`);
+        (res as any).status(400).json({ error: e.message, message: e.message });
+        return;
+      }
       console.error(`[d2e-compat] PUT /trex/db/: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });
     }
@@ -933,17 +934,12 @@ export function mountD2eRoutes(app: Express): void {
       return;
     }
     try {
-      const client = await pool.connect();
-      try {
-        await client.query("DELETE FROM trexdb.database WHERE id = $1", [name]);
-        await syncTrexDatabaseManager();
-        // Re-seed the Prefect `database-credentials` block so the removed database is
-        // dropped from what flows resolve.
-        await syncPrefectDatabaseCredentials();
-        (res as any).json({ id: name });
-      } finally {
-        client.release();
+      await pool.query("DELETE FROM trexdb.database WHERE id = $1", [name]);
+      if (!await publishRegistry()) {
+        res.status(503).json({ id: name, saved: true, message: "Database removed, synchronization pending" });
+        return;
       }
+      (res as any).json({ id: name });
     } catch (e) {
       console.error(`[d2e-compat] DELETE /trex/db/${name}: ${e}`);
       (res as any).status(500).json({ error: "Internal server error" });

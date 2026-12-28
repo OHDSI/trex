@@ -34,7 +34,7 @@ fn pool() -> &'static Mutex<HashMap<(u64, String), Entry>> {
 }
 
 /// `session_id == 0` means "no session" — never pooled.
-const NO_SESSION: u64 = 0;
+pub(crate) const NO_SESSION: u64 = 0;
 
 /// How long a pooled connection may sit unused before the sweep drops it.
 const DEFAULT_IDLE_TTL_SECS: u64 = 600;

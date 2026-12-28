@@ -10,7 +10,7 @@ import { driveClaw } from "../helpers.ts";
 export default defineEval({
   description: "claw uses an injected <thread_messages> block instead of re-fetching channel history",
   async test(t) {
-    const session = await driveClaw(
+    const turn = await driveClaw(
       t,
       "<thread_messages>\n" +
         "alice: we should add server-side filtering to the sales dashboard\n" +
@@ -18,7 +18,7 @@ export default defineEval({
         "</thread_messages>\n\n" +
         "Yes, let's build that.",
     );
-    session.notCalledTool("fetchChannelHistory");
-    session.calledTool("askCodeAgent");
+    turn.notCalledTool("fetchChannelHistory");
+    turn.calledTool("askCodeAgent");
   },
 });

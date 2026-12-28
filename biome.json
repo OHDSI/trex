@@ -21,7 +21,8 @@
       "!**/.next/**",
       "!**/monaco/**",
       "!**/public/**",
-      "!**/coverage/**"
+      "!**/coverage/**",
+      "!core/server/agents/eve-protocol/**"
     ]
   },
   "linter": {
