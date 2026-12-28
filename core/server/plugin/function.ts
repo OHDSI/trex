@@ -1,3 +1,4 @@
+import { withAuthenticatorPassword } from "../lib/db-url.ts";
 import { STATUS_CODE } from "jsr:@std/http@^1.0/status";
 import { Buffer } from "node:buffer";
 import type { Express, NextFunction, Request, Response } from "express";
@@ -200,6 +201,11 @@ function substituteEnvVars(input: string, get: EnvGet = hostEnv): string {
     result = processVariables(result, get);
     if (result === before) break;
     iteration++;
+  }
+  // Only rewrite a value that the plugin has actually resolved from its
+  // environment. Never substitute a password into a caller-provided URI.
+  if (input.includes("${PGRST_DB_URI") && result && result === Deno.env.get("PGRST_DB_URI")) {
+    return withAuthenticatorPassword(result);
   }
   return result;
 }

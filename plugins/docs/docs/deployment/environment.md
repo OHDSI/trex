@@ -34,6 +34,7 @@ service (`docker/trex-init-entrypoint.sh`).
 | `TREX_ROOT_KEY` | — | Required. The entrypoint refuses to start when it is unset or shorter than 40 characters (skipped with `--check`). Normally supplied by `./secrets/root.env`. |
 | `TREX_DX_ENABLED` | — | When exactly `true`, exposes the devx plugin and the `devx_ext` extension baked into the image in gated folders (appends `/usr/src/plugins-dx` to `PLUGINS_DEV_PATH` and copies `devx_ext.trex` into the extensions dir). |
 | `TREX_SECRETS_DIR` | `/shared` | `trex-init` only: where `root.env` and `derived.env` are written. |
+| `TREX_DERIVE_AUTHENTICATOR_PASSWORD` | — | `trex-init` only: when `true`, also derives `TREX_AUTHENTICATOR_PASSWORD`. Set in the shipped compose files. |
 | `TREX_EXTENSIONS` | `none` in the image | Set by the image so the engine does not auto-install trex extensions; the image already ships them. |
 | `DUCKDB_EXTENSION_DIRECTORY` | `/usr/share/trexsql/extensions` | Where the prebuilt official DuckDB extensions (`postgres_scanner`, `httpfs`, `iceberg`, `snowflake`, …) live, so `LOAD` works offline. |
 
@@ -64,7 +65,7 @@ plugin loaders.
 | `BETTER_AUTH_SECRET` | — | **Deprecated / removed.** No longer read. The JWT signing key now derives from `TREX_ROOT_KEY` via HKDF — see [Secret Rotation](../operations/secret-rotation). |
 | `BETTER_AUTH_TRUSTED_ORIGINS` | empty | Comma-separated trusted origins. Used for CORS **and** as the allow-list for every outbound OIDC fetch made by federation — see [Upstream federation](#upstream-federation). |
 | `TREX_CONSOLE_ENABLED` | `true` | When `false`, `/` no longer redirects to the web UI (`/plugins/trex/web/`), so another app can own the root path. |
-| `TREX_TRUST_PROXY` | `1` | Express `trust proxy` setting: a hop count, `true` / `false`, or a CIDR / IP list. Decides which client IP the rate limiters key on. |
+| `TREX_TRUST_PROXY` | `1` | Express `trust proxy` setting: a hop count, `true` / `false`, or a CIDR / IP list. Decides which client IP the rate limiters key on. The shipped compose files set `0`, since they publish the server directly; set the number of proxies when running behind one. |
 | `TREX_API_RATE_LIMIT_MAX` | `5000` | Requests per IP per 15 minutes for the general API (static assets excluded). |
 | `TREX_AUTH_RATE_LIMIT_MAX` | `600` | Requests per IP per 15 minutes for the authentication endpoints. |
 | `TREX_WORKER_MEMORY_LIMIT_MB` | `512` | Memory ceiling for a user (function) worker. The runtime retires a worker once it passes half of this. |
@@ -81,7 +82,9 @@ plugin loaders.
 | `DB_TLS_CA_PATH` | — | PEM CA bundle for Postgres TLS (sets `ssl.ca`). |
 | `DB_TLS_INSECURE` | `false` | When `true`, sets `rejectUnauthorized: false` on the Postgres TLS connection. |
 | `PG_SCHEMA` | `trexdb` | Comma-separated list of schemas exposed via PostGraphile. |
-| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role; set it when that role has a different password. |
+| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role with `TREX_AUTHENTICATOR_PASSWORD`; set it when GraphQL connects elsewhere. |
+| `TREX_AUTHENTICATOR_PASSWORD` | — | On first configuration set the Postgres authenticator password. GraphQL and REST use this value for default authenticator URLs. Keep this password and its version together through restarts and rollback. |
+| `TREX_AUTHENTICATOR_VERSION` | 1 | Increment this positive integer only for an intentional change. Drain old connections first, deploy the new password and version to all replicas, then confirm both GraphQL and REST connect. Older generations fail startup. For a rollback use the latest credentials. |
 | `ENABLE_GRAPHIQL` | `false` | Enables `${BASE_PATH}/graphiql`. |
 | `FUNCTIONS_DIR` | `./functions` | Directory scanned for built-in edge functions. |
 | `TREX_FUNCTIONS_ENV` | — | Comma-separated names of server variables to pass on to `/functions/v1` workers, which otherwise receive only a [fixed set](../apis/functions.md#environment-injection). |
