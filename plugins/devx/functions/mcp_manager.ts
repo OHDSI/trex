@@ -95,6 +95,13 @@ class McpManager {
           const { client, transport } = await this.connectClient(config);
           entry = { client, transport, lastUsed: Date.now() };
           this.clients.set(k, entry);
+          // A server that exits must be reconnected on its next use.
+          const connected = entry;
+          client.onclose = () => {
+            if (this.clients.get(k) !== connected) return;
+            this.clients.delete(k);
+            this.toolCaches.delete(k);
+          };
         }
 
         const result = await entry.client.listTools();
@@ -109,6 +116,7 @@ class McpManager {
         allTools.push(...tools);
       } catch (err) {
         console.error(`MCP connect error (${config.name}):`, err.message);
+        this.disconnect(userId, config.name);
         // Skip this server, don't block other tools
       }
     }

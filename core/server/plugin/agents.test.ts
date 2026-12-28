@@ -469,6 +469,7 @@ Deno.test("buildAgentWorkerConfig defaults to the declared-pack registry, honori
 });
 
 import { _clearAgentMountsForTest, AGENT_MOUNTS, rebuildAgentMount } from "./agents.ts";
+import { SERVICE_USER_ROLES } from "./function.ts";
 
 // Route-registering app stub: _addFunction's app.all(...) must succeed but
 // nothing is served — these tests exercise mount bookkeeping, not HTTP.
@@ -658,4 +659,36 @@ Deno.test("manifest: the claw trex.agents entry forwards CLAW_REVIEW_MIN_CONFIDE
     const cfg = await buildAgentWorkerConfig(clawPlugin, entry, "@trex/claw", []);
     assertEquals(cfg.env.CLAW_REVIEW_MIN_CONFIDENCE, "0.8");
   });
+});
+
+Deno.test("manifest: devx, claw and d2esupport require the devx role on every authenticated mount", async () => {
+  for (const [plugin, serviceUser] of [["devx"], ["claw", "${CLAW_CODE_USER_ID:-}"], ["d2esupport", "${D2ESUPPORT_USER_ID:-}"]]) {
+    const pkg = JSON.parse(await Deno.readTextFile(new URL(`../../../plugins/${plugin}/package.json`, import.meta.url)));
+    for (const entry of normalizeAgentsValue(pkg.trex.agents)) {
+      assertEquals([entry.requiredRole, entry.serviceUser], ["devx", serviceUser]);
+    }
+    for (const fn of pkg.trex.functions?.api ?? []) assertEquals(fn.requiredRole, "devx");
+  }
+});
+
+Deno.test("an agent's service user is granted its required role, unless registered at runtime", async () => {
+  const toyPlugin = new URL("../agents/testdata/toy-agent", import.meta.url).pathname;
+  const saved = SERVICE_USER_ROLES.splice(0);
+  const entry = { name: "toy", dir: "agent", requiredRole: "devx", serviceUser: "${TOY_SERVICE_USER:-}" };
+  try {
+    await withHostEnv({ TOY_SERVICE_USER: "bot-1", TREX_ROOT_KEY: "root-key" }, async () => {
+      await addAgentsPlugin(stubApp, entry, toyPlugin, "@trex/toy-agent", new Set(), true);
+      assertEquals(SERVICE_USER_ROLES, []);
+      const shared = (AGENT_MOUNTS.get("@trex/toy-agent/toy")!.live.xenv as { _shared: Record<string, string> })._shared;
+      assertEquals(shared.TREX_ROOT_KEY, undefined);
+
+      await addAgentsPlugin(stubApp, entry, toyPlugin, "@trex/toy-agent");
+      assertEquals(SERVICE_USER_ROLES, [{ userId: "bot-1", role: "devx" }]);
+    });
+    await withHostEnv({ TOY_SERVICE_USER: "" }, () => addAgentsPlugin(stubApp, entry, toyPlugin, "@trex/toy-agent"));
+    assertEquals(SERVICE_USER_ROLES.length, 1);
+  } finally {
+    SERVICE_USER_ROLES.splice(0, SERVICE_USER_ROLES.length, ...saved);
+    _clearAgentMountsForTest();
+  }
 });

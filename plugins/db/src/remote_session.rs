@@ -45,6 +45,41 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// The data node expires sessions that sit idle, but one held here belongs to a
+/// client that is still connected, so tell it the session is alive.
+fn start_keepalive() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let interval = (crate::flight_sessions::session_ttl() / 3)
+            .max(std::time::Duration::from_secs(1));
+        runtime().spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let live: Vec<(String, String)> = sessions()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|e| (e.endpoint.clone(), e.token.clone()))
+                    .collect();
+                let mut unreachable = std::collections::HashSet::new();
+                for (endpoint, token) in live {
+                    if unreachable.contains(&endpoint) {
+                        continue;
+                    }
+                    let kept = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        flight_client::keep_session_on(&endpoint, &token),
+                    )
+                    .await;
+                    if kept.is_err() {
+                        unreachable.insert(endpoint);
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// Lease a remote session. Resolves the data-node Flight endpoint via gossip,
 /// generates a UUID token, performs the create_session action, and stores the
 /// pairing.
@@ -57,6 +92,7 @@ pub fn create_remote_session() -> Result<u64, String> {
         .lock()
         .expect("remote sessions poisoned")
         .insert(id, RemoteEntry { endpoint, token });
+    start_keepalive();
     Ok(id)
 }
 

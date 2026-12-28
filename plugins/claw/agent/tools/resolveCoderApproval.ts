@@ -19,8 +19,8 @@ import {
   type TokioClient,
 } from "../lib/code-session.ts";
 import { tokioClientFromGlobal } from "../lib/tokio.ts";
-import { parkedReply, postApprovalGates } from "../lib/coder-approval.ts";
-import { readOrchestration, upsertOrchestration, type QueryFn } from "../lib/state.ts";
+import { parkedReply, postApprovalGates, teamDecision } from "../lib/coder-approval.ts";
+import { channelEntriesSince, readCoderGate, readOrchestration, upsertOrchestration, type QueryFn } from "../lib/state.ts";
 import { parseTrailer, type HandoffTrailer } from "../lib/handoff-trailer.ts";
 import { effectiveUserId, reportAutoReviews, storeFailedTurnProgress, withAutoReviews } from "./askCodeAgent.ts";
 
@@ -74,6 +74,23 @@ export async function resolveCore(
   const codeSessionId = prior?.codeSessionId;
   if (!codeSessionId) {
     return { resolved: false, error: "no coder session on this thread — nothing is waiting for approval" };
+  }
+
+  // Approving is the team's call, so it is read from what they did in the
+  // channel, not from this tool's input. A deny needs no such proof.
+  if (input.decision !== "deny") {
+    const gate = await readCoderGate(sql, codeSessionId, input.requestId);
+    if (!gate) return { resolved: false, error: `the coder has no approval request ${input.requestId}` };
+    if (!gate.decided) {
+      const entries = await channelEntriesSince(sql, ctx.sessionId, gate.createdAt);
+      if (teamDecision(entries, input.requestId, gate) !== "approve") {
+        return {
+          resolved: false,
+          error: "Not approved: nobody on the team has approved this request yet. It is still waiting. Ask them to " +
+            `press Approve on its card, or to reply "approve ${input.requestId}", then end your turn.`,
+        };
+      }
+    }
   }
 
   // SUBSCRIBE FIRST, decide second. The coder's approval poll wakes within
@@ -160,7 +177,8 @@ export default defineTool({
     "Relay the channel's Approve/Deny decision to the coding agent's PAUSED turn and return " +
     "what it did next. Call this — and only this — right after you are resumed with " +
     "\"The team selected: approve <requestId>\" (or deny), passing that exact requestId and " +
-    "decision. NEVER answer a paused coder with askCodeAgent: that starts a second turn on top " +
+    "decision. A teammate typing \"approve\" or \"deny\" after the gate was posted counts the same. " +
+    "An approval is refused unless a teammate really gave it. NEVER answer a paused coder with askCodeAgent: that starts a second turn on top " +
     "of the paused one. If the reply says the coder is paused again, relay the new gate and " +
     "wait for the next decision.",
   inputSchema: {

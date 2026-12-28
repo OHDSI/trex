@@ -34,6 +34,7 @@ service (`docker/trex-init-entrypoint.sh`).
 | `TREX_ROOT_KEY` | — | Required. The entrypoint refuses to start when it is unset or shorter than 40 characters (skipped with `--check`). Normally supplied by `./secrets/root.env`. |
 | `TREX_DX_ENABLED` | — | When exactly `true`, exposes the devx plugin and the `devx_ext` extension baked into the image in gated folders (appends `/usr/src/plugins-dx` to `PLUGINS_DEV_PATH` and copies `devx_ext.trex` into the extensions dir). |
 | `TREX_SECRETS_DIR` | `/shared` | `trex-init` only: where `root.env` and `derived.env` are written. |
+| `TREX_DERIVE_AUTHENTICATOR_PASSWORD` | — | `trex-init` only: when `true`, also derives `TREX_AUTHENTICATOR_PASSWORD`. Set in the shipped compose files. |
 | `TREX_EXTENSIONS` | `none` in the image | Set by the image so the engine does not auto-install trex extensions; the image already ships them. |
 | `DUCKDB_EXTENSION_DIRECTORY` | `/usr/share/trexsql/extensions` | Where the prebuilt official DuckDB extensions (`postgres_scanner`, `httpfs`, `iceberg`, `snowflake`, …) live, so `LOAD` works offline. |
 
@@ -49,6 +50,7 @@ sessions.
 |----------|---------|-------------|
 | `TREX_POOL_SIZE` | `1024` | Shared DuckDB session pool size (pgwire + the function runtime's `sql()`). Must not exceed `TREX_PG_CONNECTION_LIMIT`. |
 | `TREX_POOL_LEASE_TIMEOUT_MS` | `30000` | Bounds the lease wait so an exhausted pool fails the request instead of blocking forever. Zero or a non-number falls back to the default. |
+| `TREX_PGWIRE_MAX_UNAUTHENTICATED` | `512` | Number of pgwire connections that may be open without having logged in yet. Further connections wait until one logs in or closes. |
 | `TREX_HANA_PUSHDOWN` | `on` | `off`, `on` or `strict`. Any other value turns pushdown off. See [SAP HANA → Query pushdown](../sql-reference/hana#query-pushdown). |
 
 ## Core Server
@@ -64,7 +66,7 @@ plugin loaders.
 | `BETTER_AUTH_SECRET` | — | **Deprecated / removed.** No longer read. The JWT signing key now derives from `TREX_ROOT_KEY` via HKDF — see [Secret Rotation](../operations/secret-rotation). |
 | `BETTER_AUTH_TRUSTED_ORIGINS` | empty | Comma-separated trusted origins. Used for CORS **and** as the allow-list for every outbound OIDC fetch made by federation — see [Upstream federation](#upstream-federation). |
 | `TREX_CONSOLE_ENABLED` | `true` | When `false`, `/` no longer redirects to the web UI (`/plugins/trex/web/`), so another app can own the root path. |
-| `TREX_TRUST_PROXY` | `1` | Express `trust proxy` setting: a hop count, `true` / `false`, or a CIDR / IP list. Decides which client IP the rate limiters key on. |
+| `TREX_TRUST_PROXY` | `1` | Express `trust proxy` setting: a hop count, `true` / `false`, or a CIDR / IP list. Decides which client IP the rate limiters key on. The shipped compose files set `0`, since they publish the server directly; set the number of proxies when running behind one. |
 | `TREX_API_RATE_LIMIT_MAX` | `5000` | Requests per IP per 15 minutes for the general API (static assets excluded). |
 | `TREX_AUTH_RATE_LIMIT_MAX` | `600` | Requests per IP per 15 minutes for the authentication endpoints. |
 | `TREX_WORKER_MEMORY_LIMIT_MB` | `512` | Memory ceiling for a user (function) worker. The runtime retires a worker once it passes half of this. |
@@ -81,13 +83,16 @@ plugin loaders.
 | `DB_TLS_CA_PATH` | — | PEM CA bundle for Postgres TLS (sets `ssl.ca`). |
 | `DB_TLS_INSECURE` | `false` | When `true`, sets `rejectUnauthorized: false` on the Postgres TLS connection. |
 | `PG_SCHEMA` | `trexdb` | Comma-separated list of schemas exposed via PostGraphile. |
-| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role; set it when that role has a different password. |
+| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role with `TREX_AUTHENTICATOR_PASSWORD`; set it when GraphQL connects elsewhere. |
+| `TREX_AUTHENTICATOR_PASSWORD` | — | On first configuration set the Postgres authenticator password. GraphQL and REST use this value for default authenticator URLs. Keep this password and its version together through restarts and rollback. |
+| `TREX_AUTHENTICATOR_VERSION` | 1 | Increment this positive integer only for an intentional change. Drain old connections first, deploy the new password and version to all replicas, then confirm both GraphQL and REST connect. Older generations fail startup. For a rollback use the latest credentials. |
 | `ENABLE_GRAPHIQL` | `false` | Enables `${BASE_PATH}/graphiql`. |
 | `FUNCTIONS_DIR` | `./functions` | Directory scanned for built-in edge functions. |
 | `TREX_FUNCTIONS_ENV` | — | Comma-separated names of server variables to pass on to `/functions/v1` workers, which otherwise receive only a [fixed set](../apis/functions.md#environment-injection). |
 | `DEVX_WORKSPACE_DIR` | `/tmp/devx-workspaces` | Workspace root for the devx plugin. |
+| `DEVX_APP_ENV_ALLOWLIST` | — | Comma-separated host variables that plugins registered at runtime (devx apps) may read through `${VAR}`, besides a few non-secret defaults. |
 | `DEVX_HOT_RELOAD` | — | Dev stacks only; never set in production. When `true`, plugin functions served from under `DEVX_WORKSPACE_DIR` get a fresh, uncached worker per request, and an authenticated request may send `x-devx-serve-from: <abs path to a copy of the plugin root under DEVX_WORKSPACE_DIR>` to run that one request against the copy (same route, same package name required; `400` on any mismatch, `403` if unauthenticated). Overridden responses carry `x-devx-served-from`. Unset, the header is ignored and stripped. See `core/server/plugin/serve-from.ts`. |
-| `DEVX_ENCRYPTION_KEY` | — | AES-256 key (64 hex chars) encrypting stored devx integration tokens (e.g. GitHub). Derived from `TREX_ROOT_KEY` under the `trex.devx.token.aes.v1` label and written to `./secrets/derived.env` by `trex-init`. `docker-compose.dx.yml` also sets it in `environment:` from `./.env`, which takes precedence over the `env_file:` value. |
+| `DEVX_ENCRYPTION_KEY` | — | AES-256 key (64 hex chars) encrypting stored devx integration tokens (e.g. GitHub). Derived from `TREX_ROOT_KEY` under the `trex.devx.token.aes.v1` label and written to `./secrets/derived.env` by `trex-init`. In `docker-compose.dx.yml` a value in `./.env` takes precedence (through `docker/devx-encryption-key.env`); keep it there if you already set one, and do not leave the variable there empty, which turns encryption off. A stack that ran without a key stored provider keys as plain text: they keep working, and each user encrypts their own from devx Settings or with `POST /plugins/trex/devx-api/provider-configs/encrypt-existing`. |
 | `TREX_WEB_NAV_EXTRA` | — | JSON array of extra nav entries (`{path,label,plugin}`) for the web UI, merged on top of the entries plugins declare themselves via `trex.ui.nav`. An entry with the same `path` overrides the declared one. |
 | `ADMIN_EMAIL` | — | Email auto-promoted to `admin` on registration. |
 | `TREX_INITIAL_API_KEY_NAME` | — | When set and no API key exists yet, issues a `trex_` key with this name for the first admin user on start. Only a redacted prefix is logged, so this guarantees a key exists but does not hand it to you; create keys you need to use through `POST ${BASE_PATH}/api/api-keys`. |
@@ -319,7 +324,7 @@ Other variables read by the `db` extension:
 | `SWARM_LOG_LEVEL` | `INFO` | `ERROR`, `WARN`, `INFO`, `DEBUG` or `TRACE`. |
 | `SWARM_CATALOG_INTERVAL` | `30` | Seconds between catalog refreshes on data nodes. |
 | `SWARM_BROADCAST_THRESHOLD` | `100000` | Row-count threshold below which the shuffle optimizer broadcasts a join side instead of shuffling it. |
-| `TREX_FLIGHT_SESSION_TTL_SECS` | `900` | Idle lifetime of a remote Flight session before the sweeper drops it. |
+| `TREX_FLIGHT_SESSION_TTL_SECS` | `900` | Idle lifetime of a remote Flight session. A running query is not idle, and server-only nodes keep the sessions of connected clients alive (set the same value on all nodes). A request on an expired session is an error. |
 
 ## Flows (Prefect)
 

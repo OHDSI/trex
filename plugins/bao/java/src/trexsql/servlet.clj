@@ -157,6 +157,7 @@
      (webapi/set-source-repository! source-repo)
      (webapi/set-config! config-map)
      (identity/set-authorizer! (when config (get config "authorizer")))
+     (identity/set-security-disabled! (when config (get config "security-disabled")))
      (reset! (:handler state) (create-app (:db state) (:config state)))
      (log/info "TrexServlet initialized successfully"))))
 

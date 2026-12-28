@@ -104,11 +104,12 @@ from the web UI login works — so as the admin you should see your admin user.
 ## 4. Connect to the analytical engine via psql
 
 The pgwire endpoint is published on host port `5433`, but pgwire refuses to
-start without a password and the shipped `SWARM_CONFIG` sets none. Add one to
+start without a password and the shipped `SWARM_CONFIG` sets none. Choose one,
+set it as `PGWIRE_PASSWORD` in `.env`, and refer to it in
 the `pgwire` entry of the `server` node in `docker-compose.yml`:
 
 ```json
-{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"change-me"}}
+{"name":"pgwire","config":{"host":"0.0.0.0","port":5432,"password":"${PGWIRE_PASSWORD}"}}
 ```
 
 and recreate both nodes (they share the `x-swarm-config` anchor):
@@ -120,7 +121,7 @@ docker compose up -d trex-data trex-server
 Then connect — the password is the one you set; the user name is not checked:
 
 ```bash
-PGPASSWORD=change-me psql -h localhost -p 5433 -U trex -d main
+PGPASSWORD='<PGWIRE_PASSWORD>' psql -h localhost -p 5433 -U trex -d main
 ```
 
 Once connected, try a federated query:

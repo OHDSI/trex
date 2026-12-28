@@ -130,8 +130,8 @@ impl DuckDBFlightService {
 
     /// Execute `sql` on the session associated with `token`. If `token` is None,
     /// run as a one-shot (matches legacy behaviour for the cluster-internal
-    /// coordinator). If a token is given but no entry exists, create the
-    /// session and store it.
+    /// coordinator). A token used for the first time gets a new session; one
+    /// whose session expired is an error, since its state is gone.
     fn execute_with_session(
         token: Option<&str>,
         sql: &str,
@@ -151,22 +151,27 @@ impl DuckDBFlightService {
             }
             Some(tok) => {
                 let registry = SessionRegistry::instance();
-                let sid = match registry.resolve(tok) {
+                let session = match registry.acquire(tok) {
                     Some(s) => s,
+                    None if registry.is_expired(tok) => {
+                        return Err(Status::failed_precondition(
+                            crate::flight_sessions::SESSION_EXPIRED,
+                        ))
+                    }
                     None => {
                         let new_sid = trex_pool_client::create_session()
                             .map_err(|e| Status::internal(format!("pool create_session: {e}")))?;
-                        match registry.put_if_absent(tok, new_sid) {
-                            None => new_sid,
-                            Some(existing) => {
-                                // Lost the race: another thread created and stored a
-                                // session for this token first. Release ours.
-                                let _ = trex_pool_client::destroy_session(new_sid);
-                                existing
-                            }
+                        if registry.put_if_absent(tok, new_sid).is_some() {
+                            // Lost the race: another thread created and stored a
+                            // session for this token first. Release ours.
+                            let _ = trex_pool_client::destroy_session(new_sid);
                         }
+                        registry
+                            .acquire(tok)
+                            .ok_or_else(|| Status::aborted("session was destroyed"))?
                     }
                 };
+                let sid = session.pool_session_id;
                 // On the data node the session is local, so both the plain and
                 // parameterised pool paths bind here directly.
                 if params.is_empty() {
@@ -185,6 +190,7 @@ impl DuckDBFlightService {
             "query".into(),
             "create_session".into(),
             "destroy_session".into(),
+            "keep_session".into(),
             "refresh_catalog".into(),
         ]
     }
@@ -545,6 +551,16 @@ impl FlightService for DuckDBFlightService {
 
                 let body = r#"{"status":"ok"}"#.as_bytes().to_vec();
                 let result = arrow_flight::Result { body: body.into() };
+                Ok(Response::new(stream::once(async { Ok(result) }).boxed()))
+            }
+            // Restarts the idle time of an existing session; never creates one,
+            // so it cannot revive a session its client is destroying.
+            "keep_session" => {
+                let tok = token.ok_or_else(|| {
+                    Status::invalid_argument("keep_session requires x-trex-session metadata header")
+                })?;
+                let _ = crate::flight_sessions::SessionRegistry::instance().resolve(&tok);
+                let result = arrow_flight::Result { body: r#"{"status":"ok"}"#.as_bytes().to_vec().into() };
                 Ok(Response::new(stream::once(async { Ok(result) }).boxed()))
             }
             "refresh_catalog" => {

@@ -441,9 +441,10 @@ ENV DUCKDB_OPTIONAL_EXTENSIONS="${DUCKDB_OPTIONAL_EXTENSIONS}"
 # The image already ships its extensions; stop the engine auto-installing trex ones.
 ENV TREX_EXTENSIONS=none
 
-# Ensure config directories exist for OAuth token persistence
-RUN mkdir -p /home/node/.claude /home/node/.config/gh && \
-    chown -R node:node /home/node/.claude /home/node/.config/gh && \
+# Ensure config directories exist for OAuth token persistence, and the storage
+# directory for uploads: a new named volume takes over their ownership.
+RUN mkdir -p /home/node/.claude /home/node/.config/gh /usr/src/data/storage && \
+    chown -R node:node /home/node/.claude /home/node/.config/gh /usr/src/data && \
     chown node:node /usr/src
 
 # Derivation CLI + trex-init entrypoint. The trex-init compose service runs

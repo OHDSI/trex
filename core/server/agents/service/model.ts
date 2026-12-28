@@ -37,7 +37,8 @@ export function resolveModel(modelString?: string, env: EnvFn = defaultEnv): any
 }
 
 // Same provider constructors as resolveModel, but credentials come from the
-// spec when present, env otherwise. Used by the resolveModel hook's
+// spec when present, env otherwise (a spec with its own baseURL must bring its
+// own key, see apiKeyFor). Used by the resolveModel hook's
 // ModelSpec-returning path (see resolveModelForTurn below) — kept separate
 // from resolveModel because a ModelSpec is already parsed (no "provider/id"
 // string to split) and never falls back to TREX_AGENTS_DEFAULT_MODEL.
@@ -56,12 +57,12 @@ function buildModel(provider: string, modelId: string, creds: Creds, env: EnvFn)
   switch (provider) {
     case "anthropic":
       return createAnthropic({
-        apiKey: creds.apiKey ?? env("ANTHROPIC_API_KEY"),
+        apiKey: apiKeyFor(provider, creds, env, "ANTHROPIC_API_KEY"),
         ...(creds.baseURL ? { baseURL: creds.baseURL } : {}),
       })(modelId);
     case "google":
       return createGoogleGenerativeAI({
-        apiKey: creds.apiKey ?? env("GOOGLE_GENERATIVE_AI_API_KEY"),
+        apiKey: apiKeyFor(provider, creds, env, "GOOGLE_GENERATIVE_AI_API_KEY"),
         ...(creds.baseURL ? { baseURL: creds.baseURL } : {}),
       })(modelId);
     case "bedrock":
@@ -75,7 +76,7 @@ function buildModel(provider: string, modelId: string, creds: Creds, env: EnvFn)
       // openai/ free for the direct OpenAI API.
       const region = env("AWS_REGION") || "us-east-1";
       return createOpenAI({
-        apiKey: creds.apiKey ?? env("AWS_BEARER_TOKEN_BEDROCK"),
+        apiKey: apiKeyFor(provider, creds, env, "AWS_BEARER_TOKEN_BEDROCK"),
         baseURL: creds.baseURL ?? env("BEDROCK_OPENAI_BASE_URL") ??
           `https://bedrock-mantle.${region}.api.aws/openai/v1`,
       })(modelId);
@@ -85,7 +86,7 @@ function buildModel(provider: string, modelId: string, creds: Creds, env: EnvFn)
       const baseURL = creds.baseURL ?? env("AZURE_BASE_URL");
       const apiVersion = env("AZURE_API_VERSION");
       return createAzure({
-        apiKey: creds.apiKey ?? env("AZURE_API_KEY"),
+        apiKey: apiKeyFor(provider, creds, env, "AZURE_API_KEY"),
         ...(baseURL ? { baseURL } : { resourceName: env("AZURE_RESOURCE_NAME") }),
         ...(apiVersion ? { apiVersion } : {}),
       })(modelId);
@@ -96,7 +97,7 @@ function buildModel(provider: string, modelId: string, creds: Creds, env: EnvFn)
       // is the deployment name.
       const resource = env("ANTHROPIC_FOUNDRY_RESOURCE");
       return createAnthropic({
-        apiKey: creds.apiKey ?? env("ANTHROPIC_FOUNDRY_API_KEY"),
+        apiKey: apiKeyFor(provider, creds, env, "ANTHROPIC_FOUNDRY_API_KEY"),
         baseURL: creds.baseURL ?? env("ANTHROPIC_FOUNDRY_BASE_URL") ??
           `https://${resource}.services.ai.azure.com/anthropic/v1`,
       })(modelId);
@@ -104,22 +105,50 @@ function buildModel(provider: string, modelId: string, creds: Creds, env: EnvFn)
     case "vertex": {
       // Gemini on Vertex AI: an express-mode API key, or project + location
       // with a service account (see vertexSettings).
-      const apiKey = creds.apiKey ?? env("GOOGLE_VERTEX_API_KEY");
+      const apiKey = apiKeyFor(provider, creds, env, "GOOGLE_VERTEX_API_KEY");
       return createVertex(apiKey ? { apiKey, ...baseURLOf(creds) } : vertexSettings(env, creds))(modelId);
     }
+    // These two authenticate with the environment's service account only, so
+    // they take no base URL from a spec.
     case "vertex-anthropic":
+      if (creds.baseURL) throw new Error(ownKeyRequired(provider));
       return createVertexAnthropic(vertexSettings(env, creds))(modelId);
     case "vertex-maas":
       // Partner and open models served by Vertex AI as an OpenAI-compatible
       // endpoint, e.g. OpenAI's gpt-oss.
+      if (creds.baseURL) throw new Error(ownKeyRequired(provider));
       return createVertexMaas(vertexSettings(env, creds))(modelId);
     case "openai":
     default: {
       // openai and openai-compatible (custom base url)
       const baseURL = creds.baseURL ?? env("OPENAI_BASE_URL");
-      return createOpenAI({ apiKey: creds.apiKey ?? env("OPENAI_API_KEY"), ...(baseURL ? { baseURL } : {}) })(modelId);
+      const apiKey = !creds.apiKey && isLocalServer(creds.baseURL)
+        ? "not-needed"
+        : apiKeyFor(provider, creds, env, "OPENAI_API_KEY");
+      return createOpenAI({ apiKey, ...(baseURL ? { baseURL } : {}) })(modelId);
     }
   }
+}
+
+// The environment's keys belong to the endpoints the environment names. A base
+// URL that comes with the spec is only ever sent the spec's own key.
+function apiKeyFor(provider: string, creds: Creds, env: EnvFn, envKey: string): string | undefined {
+  if (creds.baseURL && !creds.apiKey) throw new Error(ownKeyRequired(provider));
+  return creds.apiKey ?? env(envKey);
+}
+
+function ownKeyRequired(provider: string): string {
+  return `agents: the "${provider}" provider has a custom base URL but no API key of its own — ` +
+    "add an API key to that provider config (any value will do for a server that does not check it), or remove its base URL";
+}
+
+// Ollama, vLLM and the like usually run without a key on the same machine,
+// container network or LAN.
+function isLocalServer(baseURL: string | undefined): boolean {
+  if (!baseURL || !URL.canParse(baseURL)) return false;
+  const host = new URL(baseURL).hostname;
+  return host === "[::1]" || host === "host.docker.internal" || /^[^.:[\]]+$/.test(host) ||
+    /^(127|10)(\.\d+){3}$|^192\.168(\.\d+){2}$|^172\.(1[6-9]|2\d|3[01])(\.\d+){2}$/.test(host);
 }
 
 function baseURLOf(creds: Creds): { baseURL?: string } {

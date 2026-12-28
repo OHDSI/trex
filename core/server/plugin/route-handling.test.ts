@@ -43,6 +43,23 @@ Deno.test("canonicalUrl leaves data in paths and queries alone", () => {
   ) assertEquals(canonicalUrl(url), url);
 });
 
+Deno.test("a plugin's PGRST_DB_URI carries TREX_AUTHENTICATOR_PASSWORD", async () => {
+  const { substituteEnvVarsInObject } = await import("./function.ts");
+  const names = ["PGRST_DB_URI", "TREX_AUTHENTICATOR_PASSWORD"];
+  const before = names.map((n) => Deno.env.get(n));
+  const declared = { _shared: { PGRST_DB_URI: "${PGRST_DB_URI}", OTHER: "${PGRST_DB_URI:-none}" } };
+  const uri = (password: string) => `postgres://authenticator:${password}@db:5432/x`;
+  try {
+    Deno.env.set("PGRST_DB_URI", uri("authenticator_pass"));
+    Deno.env.delete("TREX_AUTHENTICATOR_PASSWORD");
+    assertEquals(substituteEnvVarsInObject(declared)._shared.PGRST_DB_URI, uri("authenticator_pass"));
+    Deno.env.set("TREX_AUTHENTICATOR_PASSWORD", "configured");
+    assertEquals(substituteEnvVarsInObject(declared)._shared, { PGRST_DB_URI: uri("configured"), OTHER: uri("configured") });
+  } finally {
+    names.forEach((n, i) => before[i] === undefined ? Deno.env.delete(n) : Deno.env.set(n, before[i]!));
+  }
+});
+
 Deno.test("isStudioApiPath", () => {
   const s = "/plugins/trex/studio";
   for (const p of ["/api", "/api/x", "//api/x", "/API/x", "/a/..%2fapi/x", "/%2561pi/x", "/.//api/x", "/%5capi/x", "/%zz"]) {
@@ -96,6 +113,7 @@ Deno.test({
     const mount = (source: string, cfg: Record<string, unknown>) =>
       _addFunction(app, source, `/tmp${source}`, null, { function: source, ...cfg }, "/tmp", "@trex/route-fixture", {}, false);
     mount("/internal", { adminOnly: true });
+    mount("/tools", { requiredRole: "route-fixture-role", authExemptPattern: /^\/plugins\/trex\/tools\/hook\// });
     mount("/hooks", { authExemptPattern: /^\/plugins\/trex\/hooks\/open\// });
     // deno-lint-ignore no-explicit-any
     let server: any;
@@ -110,6 +128,14 @@ Deno.test({
       assertEquals((await send(port, `${base}/internal/x`, user)).status, 403);
       assertEquals(await send(port, `${base}/internal/x`, admin), { status: 200, body: `${base}/internal/x` });
 
+      assertEquals("route-fixture-role" in ROLE_SCOPES, true);
+      for (const p of ["tools", "tools/x", "TOOLS/x"]) {
+        assertEquals((await send(port, `${base}/${p}`)).status, 401);
+        assertEquals((await send(port, `${base}/${p}`, user)).status, 403);
+        assertEquals((await send(port, `${base}/${p}`, admin)).status, 200);
+      }
+      assertEquals((await send(port, `${base}/tools/hook/x`)).status, 200);
+
       assertEquals((await send(port, `${base}/hooks/open/x`)).status, 200);
       assertEquals((await send(port, `${base}/hooks/closed`)).status, 401);
       assertEquals((await send(port, `${base}/hooks/open/../closed`)).status, 401);
@@ -123,6 +149,7 @@ Deno.test({
     } finally {
       await new Promise<void>((r) => server ? server.close(() => r()) : r());
       g.EdgeRuntime = savedRuntime;
+      delete ROLE_SCOPES["route-fixture-role"];
       for (const k of Object.keys(fnmap)) if (k.includes("route-fixture")) delete fnmap[k];
     }
   },

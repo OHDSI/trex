@@ -4,12 +4,68 @@ import { decodeFrame, encodeFrame, reply, type PhoenixMessage } from "./protocol
 import type { Channel } from "./channel.ts";
 
 const HEARTBEAT_TIMEOUT_MS = 90_000;
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Milliseconds until the credential expires; sb_ keys carry no expiry. */
+function msUntilExpiry(claims: ResolvedCredential): number {
+  return "exp" in claims && typeof claims.exp === "number" ? claims.exp * 1000 - Date.now() : Infinity;
+}
+
+export function tokenExpired(claims: ResolvedCredential): boolean {
+  return msUntilExpiry(claims) <= 0;
+}
 
 export class RealtimeSocket {
   id = crypto.randomUUID();
   channels = new Map<string, Channel>(); // key: topic
   lastSeen = Date.now();
-  constructor(private ws: WebSocket, public claims: ResolvedCredential) {}
+  closed = false;
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private tokenUpdate: Promise<void> = Promise.resolve();
+  constructor(private ws: WebSocket, public claims: ResolvedCredential, public token = "") {
+    this.watchExpiry();
+  }
+
+  /**
+   * Replace the socket's credential and re-evaluate every joined channel with it.
+   * Rejects, changing nothing, when the token does not verify. Updates run one at a
+   * time so the channels always end up judged by the latest token.
+   */
+  setToken(token: string): Promise<void> {
+    const update = this.tokenUpdate.then(async () => {
+      // Fail closed: a throw (e.g. key-derivation failure) counts as an invalid token.
+      const claims = await resolveApiCredential(token).catch(() => null);
+      if (!claims) throw new Error("invalid or expired access token");
+      this.claims = claims;
+      this.token = token;
+      this.watchExpiry();
+      await Promise.all([...this.channels.values()].map((ch) =>
+        ch.refresh().catch((e) => ch.close(e instanceof Error ? e.message : String(e)))
+      ));
+    });
+    this.tokenUpdate = update.catch(() => {});
+    return update;
+  }
+
+  /** Close all channels once the token expires. The socket stays open for a new token. */
+  private watchExpiry(): void {
+    clearTimeout(this.expiryTimer);
+    const ms = msUntilExpiry(this.claims);
+    if (this.closed || ms === Infinity) return;
+    if (ms <= 0) {
+      for (const ch of [...this.channels.values()]) ch.close("access token has expired");
+      return;
+    }
+    this.expiryTimer = setTimeout(() => this.watchExpiry(), Math.min(ms, MAX_TIMER_MS));
+  }
+
+  /** Release everything held for a closed connection. */
+  dispose(): void {
+    this.closed = true;
+    clearTimeout(this.expiryTimer);
+    for (const ch of [...this.channels.values()]) ch.teardown();
+  }
+
   send(msg: PhoenixMessage): void {
     if (this.ws.readyState !== 1) return;
     // Slow-client guard: kill rather than buffer unboundedly (spec: no backpressure into WAL pipeline)
@@ -47,29 +103,29 @@ export function handleUpgrade(req: any, socket: any, head: any, wsPath: string):
         reject();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => onConnection(ws, claims));
+      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => onConnection(ws, claims, token));
     })
     // Fail closed: any throw (e.g. key-derivation failure) also rejects, never crashes.
     .catch(reject);
   return true;
 }
 
-function onConnection(ws: WebSocket, claims: ResolvedCredential): void {
-  const sock = new RealtimeSocket(ws, claims);
+function onConnection(ws: WebSocket, claims: ResolvedCredential, token: string): void {
+  const sock = new RealtimeSocket(ws, claims, token);
   sockets.add(sock);
   const idleTimer = setInterval(() => {
     if (Date.now() - sock.lastSeen > HEARTBEAT_TIMEOUT_MS) sock.close(1001, "heartbeat timeout");
   }, 30_000);
-  ws.on("message", (data: unknown) => void onMessage(sock, String(data)));
+  ws.on("message", (data: unknown) => void _onMessage(sock, String(data)));
   ws.on("close", () => {
     clearInterval(idleTimer);
     sockets.delete(sock);
-    for (const ch of sock.channels.values()) ch.teardown(); // Channel.teardown defined in Task 4
+    sock.dispose();
   });
   ws.on("error", () => sock.close());
 }
 
-async function onMessage(sock: RealtimeSocket, raw: string): Promise<void> {
+export async function _onMessage(sock: RealtimeSocket, raw: string): Promise<void> {
   sock.lastSeen = Date.now();
   const msg = decodeFrame(raw);
   if (!msg) return;
@@ -78,22 +134,17 @@ async function onMessage(sock: RealtimeSocket, raw: string): Promise<void> {
     return;
   }
   if (msg.event === "access_token") {
-    // Fail closed: resolveApiCredential can throw (e.g. key-derivation failure);
-    // treat a throw exactly like an invalid token so it never escapes the
-    // uncaught `void onMessage(...)` call and crashes the process.
-    let claims: ResolvedCredential | null = null;
     try {
-      claims = await resolveApiCredential(msg.payload?.access_token ?? "");
-    } catch {
-      claims = null;
+      await sock.setToken(msg.payload?.access_token ?? "");
+    } catch (e) {
+      const message = (e as Error).message;
+      const ch = sock.channels.get(msg.topic);
+      if (ch) ch.close(message);
+      else {
+        sock.send({ topic: msg.topic, event: "system", ref: null,
+          payload: { status: "error", extension: "system", message } });
+      }
     }
-    if (!claims) {
-      sock.send({ topic: msg.topic, event: "system", ref: null,
-        payload: { status: "error", extension: "system", message: "invalid or expired access token" } });
-      sock.channels.get(msg.topic)?.teardown();
-      return;
-    }
-    sock.claims = claims;
     return;
   }
   const h = handlers.get(msg.event);

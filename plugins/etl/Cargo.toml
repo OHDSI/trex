@@ -29,7 +29,9 @@ etl-lib = { git = "https://github.com/supabase/etl", rev = "e692ead6e5f5818b2d90
 etl-config = { git = "https://github.com/supabase/etl", rev = "e692ead6e5f5818b2d905ff5c8598246c4c1302b" }
 etl-postgres = { git = "https://github.com/supabase/etl", rev = "e692ead6e5f5818b2d905ff5c8598246c4c1302b" }
 
-tokio = { version = "1", features = ["rt", "sync"] }
+# Same version and features as etl-lib uses.
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 # Pinned to control feature set: rustls 0.23+ requires explicit CryptoProvider
 # selection when multiple providers are pulled in transitively. Both `ring` and
 # `aws-lc-rs` are enabled by upstream deps (reqwest, etl-lib), so we install
@@ -52,8 +54,10 @@ uuid = { version = "1", features = ["v4"] }
 # and GHSA-3gjw-f78c-vvpw (DataRow panic). Redirect it to supabase's fork — the one
 # upstream etl now uses — which descends from c4b473b and carries postgres-protocol
 # 0.6.12 / tokio-postgres 0.7.18. Drop this once the etl rev is bumped past the switch.
+# postgres-replication is a local copy of that rev which also reports the columns an
+# UPDATE did not send; see vendor/postgres-replication/Cargo.toml.
 [patch."https://github.com/MaterializeInc/rust-postgres"]
 postgres-protocol = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
-postgres-replication = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
+postgres-replication = { path = "vendor/postgres-replication" }
 postgres-types = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }
 tokio-postgres = { git = "https://github.com/supabase/rust-postgres", rev = "ce3e70c0599b017e879a13e9ec2d3aad3e7bcf5b" }

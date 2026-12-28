@@ -45,7 +45,7 @@ const payload = {
   iss: "http://localhost:9001/trex/auth/v1",
   exp: now + 10 * 365 * 24 * 3600, iat: now,
   email: "devx-eval@example.com",
-  app_metadata: { provider: "email", providers: ["email"], trex_role: "user" },
+  app_metadata: { provider: "email", providers: ["email"], trex_role: "admin" },
   user_metadata: {}, session_id: "devx-eval-session",
 };
 const data = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" })) + "." + b64url(JSON.stringify(payload));

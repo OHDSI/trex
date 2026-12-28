@@ -48,6 +48,8 @@ Declare agents under `trex.agents` in `package.json`:
 | `name` | string | Agent name: an alphanumeric first character, then `[a-zA-Z0-9_-]`. Mounted at `${PLUGINS_BASE_PATH}/<scope>/<name>`. |
 | `dir` | string | Agent directory relative to the plugin, containing `instructions.md` and friends. Default `agent`. Registration fails if neither `instructions.md` nor `instructions.edn` exists. |
 | `env` | object | Per-agent env vars (with `${VAR}` substitution, same syntax as function plugins). Overrides passthrough vars; **cannot** override reserved keys. |
+| `requiredRole` | string | Application role a caller needs for the session, chat, info and health routes. Admins always pass; channel webhooks are unaffected. Trex creates the role at boot. |
+| `serviceUser` | string | User id the agent mints tokens for when it calls other plugins (with `${VAR}` substitution). Trex grants it `requiredRole` at every boot. |
 | `memory` | array | Links to declared [memory plugin](./memory-plugins) brains: `[{ "name": "handbook", "mode": "read" \| "readwrite" }]`. Each link generates namespaced `<name>_search` / `<name>_recall` / `<name>_get_page` (and `<name>_capture` for `readwrite`) tools plus a usage skill at boot. A link to an undeclared memory skips this agent. |
 
 `trex.agents` may be a single object or an array of them.

@@ -291,6 +291,7 @@ async function* runSidecarTurn(
       return { behavior: "deny", message: `${req.toolName} is not in this session's tool allowlist` };
     }
     const mapped = toDevxToolInput(req.toolName, req.input);
+    let updatedInput = req.input;
     const refusal = await runApprovalGate({
       toolName: mapped.tool,
       input: mapped.input,
@@ -314,11 +315,15 @@ async function* runSidecarTurn(
       approvalPollMs: deps.approvalPollMs,
       approvalTimeoutMs: deps.approvalTimeoutMs,
       signal: turn.signal,
+      // Bash only, whose `command` field the SDK names the same way.
+      onRuleAllowed: ({ command }) => {
+        updatedInput = { ...req.input, command };
+      },
     });
     // The sidecar re-runs the tool with updatedInput, so it must get the
     // SDK's own shape back — the devx mapping above exists only to scope the
     // consent, never to rewrite the call.
-    return refusal ? { behavior: "deny", message: refusal.error } : { behavior: "allow", updatedInput: req.input };
+    return refusal ? { behavior: "deny", message: refusal.error } : { behavior: "allow", updatedInput };
   };
 
   // Do not silently degrade: a tool this path cannot provide is never CALLED,

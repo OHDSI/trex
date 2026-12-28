@@ -6,6 +6,8 @@ and trex_db_partitions across multi-node clusters.
 
 import json
 
+import pytest
+
 from conftest import wait_for
 import logging
 
@@ -401,3 +403,140 @@ def _flight_count(node, table_name):
         return int(result[0][0])
     except RuntimeError:
         return 0
+
+
+# ---------------------------------------------------------------------------
+# A failed (re)partitioning leaves the table as it was
+# ---------------------------------------------------------------------------
+
+def _config(**overrides):
+    return json.dumps(
+        {"strategy": "hash", "column": "customer_id", "partitions": 2, **overrides}
+    )
+
+
+def _call(node, function, table, config):
+    """Return the outcome as text, whether it was returned or raised."""
+    try:
+        return str(node.execute(f"SELECT {function}('{table}', '{config}')")[0][0])
+    except Exception as e:
+        return f"Error: {e}"
+
+
+def _rows(node, table="orders"):
+    exists = node.execute(
+        f"SELECT count(*) FROM duckdb_tables() WHERE table_name = '{table}'"
+    )
+    if exists[0][0] == 0:
+        return None
+    return node.execute(f"SELECT id, customer_id FROM {table} ORDER BY id")
+
+
+def _internal_tables(*nodes):
+    sql = "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, '_trex_part_')"
+    return [row for node in nodes for row in node.execute(sql)]
+
+
+ORDERS = (
+    "CREATE TABLE orders AS SELECT i AS id, i % 10 AS customer_id FROM range(100) t(i)"
+)
+
+BAD_CONFIGS = [
+    "not json",
+    _config(column="no_such_column"),
+    _config(strategy="no_such_strategy"),
+    _config(partitions=0),
+    _config(nodes=["no_such_node"]),
+    json.dumps({"strategy": "range", "column": "customer_id"}),
+]
+
+
+@pytest.mark.parametrize(
+    "function", ["trex_db_partition_table", "trex_db_repartition_table"]
+)
+def test_invalid_config_leaves_the_table_unchanged(node_factory, function):
+    node_a, node_b = _setup_two_node_cluster(node_factory, tables_a=[ORDERS])
+    before = _rows(node_a)
+    for config in BAD_CONFIGS:
+        assert "rror" in _call(node_a, function, "orders", config), config
+        assert _rows(node_a) == before, config
+        assert _rows(node_b) is None, config
+    assert _internal_tables(node_a, node_b) == []
+
+
+def test_failure_on_one_node_restores_all_nodes(node_factory):
+    """The second node cannot take its shard: a view already has the name."""
+    node_a, node_b = _setup_two_node_cluster(
+        node_factory, tables_a=[ORDERS], tables_b=["CREATE VIEW orders AS SELECT 1 AS id"]
+    )
+    before = _rows(node_a)
+    result = _call(node_a, "trex_db_partition_table", "orders", _config())
+    assert "Failed to replace table" in result
+    assert _rows(node_a) == before
+
+    # The view is listed as a shard, but does not have the table's columns.
+    result = _call(node_a, "trex_db_repartition_table", "orders", _config())
+    assert "has different columns" in result
+    assert _rows(node_a) == before
+    assert node_b.execute("SELECT * FROM orders") == [(1,)]
+    assert _internal_tables(node_a, node_b) == []
+
+
+def test_repartition_indexed_table(node_factory):
+    """Tables that cannot be renamed because of an index are replaced as well."""
+    node_a, node_b = _setup_two_node_cluster(
+        node_factory, tables_a=[ORDERS, "CREATE INDEX orders_id ON orders (id)"]
+    )
+    expected = _rows(node_a)
+    result = _call(node_a, "trex_db_repartition_table", "orders", _config())
+    assert "100 rows" in result, result
+    assert sorted(_rows(node_a) + _rows(node_b)) == expected
+    assert _internal_tables(node_a, node_b) == []
+
+
+def test_repartition_moves_all_rows_to_one_node(node_factory):
+    """Nodes that are no longer targets lose the table, also in the catalog."""
+    node_a, node_b = _setup_two_node_cluster(node_factory, tables_a=[ORDERS])
+    expected = _rows(node_a)
+    _call(node_a, "trex_db_partition_table", "orders", _config())
+    node_name = node_a.execute("SELECT node_name FROM trex_db_partitions()")[0][0]
+    result = _call(
+        node_a, "trex_db_repartition_table", "orders", _config(nodes=[node_name])
+    )
+    assert "100 rows" in result, result
+    shards = [rows for rows in (_rows(node_a), _rows(node_b)) if rows is not None]
+    assert shards == [expected]
+    wait_for(
+        node_a,
+        "SELECT * FROM trex_db_tables()",
+        lambda rows: len([r for r in rows if r[1] == "orders"]) == 1,
+        timeout=15,
+    )
+    count = node_a.execute("SELECT * FROM trex_db_query('SELECT count(*) AS n FROM orders')")
+    assert int(count[0][0]) == 100
+
+
+def test_joins_of_partitioned_tables(node_factory):
+    """Joins on the partition columns match a single node; others are an error."""
+    customers = "CREATE TABLE customers AS SELECT i AS id, 'c' || i AS name FROM range(10) t(i)"
+    node, _ = _setup_two_node_cluster(node_factory, tables_a=[ORDERS, customers])
+    join = (
+        "SELECT c.name, count(*) AS n, median(o.id) AS m FROM customers c "
+        "JOIN orders o ON o.customer_id = c.id GROUP BY c.name, c.id ORDER BY c.name"
+    )
+    expected = [tuple(map(str, row)) for row in node.execute(join)]
+    _call(node, "trex_db_partition_table", "orders", _config())
+    _call(node, "trex_db_partition_table", "customers", _config(column="id"))
+
+    rows = wait_for(
+        node,
+        f"SELECT * FROM trex_db_query('{join}')",
+        lambda rows: len(rows) == 10,
+        timeout=15,
+    )
+    assert [tuple(map(str, row)) for row in rows] == expected
+    with pytest.raises(Exception, match="cannot be combined across shards"):
+        node.execute(
+            "SELECT * FROM trex_db_query("
+            "'SELECT count(*) FROM customers c JOIN orders o ON o.id = c.id')"
+        )

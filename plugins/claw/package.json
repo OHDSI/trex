@@ -5,6 +5,8 @@
     "agents": [
       {
         "name": "claw",
+        "requiredRole": "devx",
+        "serviceUser": "${CLAW_CODE_USER_ID:-}",
         "dir": "agent",
         "env": {
           "CLAW_MODEL_PROVIDER": "${CLAW_MODEL_PROVIDER:-anthropic}",
