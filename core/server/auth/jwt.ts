@@ -1,5 +1,6 @@
 import { BASE_PATH } from "../config.ts";
 import { deriveSubkeyBase64, LABELS } from "./keys.ts";
+import { accessTokenTtlSeconds } from "./session-timeout.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -119,7 +120,7 @@ export async function signAccessToken(
     role: "authenticated",
     aud: "authenticated",
     iss: `${issOrigin}${BASE_PATH}/auth/v1`,
-    exp: Math.min(now + 3600, expiresAt ?? Infinity),
+    exp: Math.min(now + accessTokenTtlSeconds(), expiresAt ?? Infinity),
     iat: now,
     email: user.email,
     app_metadata: {
