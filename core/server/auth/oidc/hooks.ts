@@ -82,7 +82,10 @@ async function refuseRefreshPastMaxLifetime(body: Record<string, unknown>) {
   if (sessionMaxLifetimeSeconds() === null || !isRefreshGrant(body)) return;
   // Fails closed: the plugin refuses an unknown token anyway.
   const found = await refreshGrantSession(body);
-  if (!found || isPastMaxLifetime(found.signedInAt)) {
+  if (!found) {
+    throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "invalid refresh token" });
+  }
+  if (isPastMaxLifetime(found.signedInAt)) {
     throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "session expired" });
   }
 }
