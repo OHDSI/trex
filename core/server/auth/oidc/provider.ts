@@ -6,6 +6,8 @@ import { accessTokenClaims, idTokenClaims, userInfoClaims } from "./custom-claim
 import { OIDC_RATE_LIMIT_WINDOW, oidcIssuer, oidcRateLimitMax, SERVICE_SCOPE } from "./config.ts";
 import { accessTokenTtlSeconds, oidcRefreshTokenTtlSeconds } from "../session-timeout.ts";
 
+export const REFRESH_TOKEN_REUSE_INTERVAL_SECONDS = 30;
+
 export function trexOAuthProvider() {
   return oauthProvider({
     // idp_groups is trex's own scope and has to be declared before a client may
@@ -43,6 +45,10 @@ export function trexOAuthProvider() {
     // documented. Capped at SESSION_IDLE_TIMEOUT_MINUTES, which the rolling
     // window then enforces.
     refreshTokenExpiresIn: oidcRefreshTokenTtlSeconds(),
+    // Two tabs of one browser share a refresh token and can send it together.
+    // At the plugin's default of 0 the second is a replay, and a replay deletes
+    // every refresh token the user holds for that client, on every device.
+    refreshTokenReuseInterval: REFRESH_TOKEN_REUSE_INTERVAL_SECONDS,
     // Required options with no defaults. The login page is d2e's; consent is
     // never reached because the seeded client carries skipConsent, but a string
     // is still mandatory.

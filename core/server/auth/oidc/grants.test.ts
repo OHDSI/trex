@@ -498,6 +498,36 @@ test("an engine session past SESSION_MAX_LIFETIME_HOURS no longer authorizes", a
   });
 });
 
+const refresh = (flow: Flow, token: string) =>
+  postToken(flow, { grant_type: "refresh_token", refresh_token: token, resource: flow.server.issuer });
+
+test("a refresh token sent again soon after gets the same answer", async (_m, flow) => {
+  const first = await exchange(flow, "openid offline_access");
+  const renewed = await refresh(flow, first.body.refresh_token);
+  assertEquals(renewed.status, 200);
+  const again = await refresh(flow, first.body.refresh_token);
+  assertEquals(again.status, 200);
+  assertEquals(again.body.refresh_token, renewed.body.refresh_token);
+  assertEquals((await refresh(flow, renewed.body.refresh_token)).status, 200);
+});
+
+test("a second tab sending the token just rotated does not end the user's other sessions", async (_m, flow) => {
+  const tabs = await exchange(flow, "openid offline_access");
+  const otherDevice = await exchange(flow, "openid offline_access");
+  assertEquals((await refresh(flow, tabs.body.refresh_token)).status, 200);
+  await refresh(flow, tabs.body.refresh_token);
+  assertEquals((await refresh(flow, otherDevice.body.refresh_token)).status, 200);
+});
+
+test("an unknown refresh token is refused as invalid, not as an expired session", async (_m, flow) => {
+  await withEnv({ SESSION_MAX_LIFETIME_HOURS: "12" }, async () => {
+    const refused = await refresh(flow, "not-a-refresh-token");
+    assertEquals(refused.status, 400);
+    assertEquals(refused.body.error, "invalid_grant");
+    assertEquals(refused.body.error_description, "invalid refresh token");
+  });
+});
+
 // ── client_credentials ──────────────────────────────────────────────────────
 
 test("a client_credentials token names the client as its own subject", async (_m, flow) => {
