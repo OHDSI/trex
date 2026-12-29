@@ -5,6 +5,8 @@ import express, { Router } from "express";
 import { pool } from "../../db.ts";
 import { adminLimiter } from "../../middleware/rate-limit.ts";
 import { requireAdmin } from "../require-admin.ts";
+import { isServiceRoleBearer } from "../../middleware/service-role-skip.ts";
+import { checkPhysioNetAccess, isDatasetRequest } from "./physionet.ts";
 import { parseLinkRequest, parseProviderUpsert } from "./admin-policy.ts";
 import { linkIdentity, setProviderEnabled, upsertProvider } from "./admin-store.ts";
 
@@ -87,5 +89,35 @@ federationAdminRouter.put("/links", adminLimiter, express.json(), async (req, re
     res.status(500).json({ error: "server_error" });
   } finally {
     client.release(queryErr);
+  }
+});
+
+// POST /trex/admin/federation/physionet/dataset-access. Only the D2E
+// backend needs this decision. Never return upstream tokens or error bodies.
+federationAdminRouter.post("/physionet/dataset-access", adminLimiter, express.json(), async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!(await isServiceRoleBearer(req.headers.authorization))) {
+    res.status(403).json({ error: "forbidden" });
+    return;
+  }
+  if (!isDatasetRequest(req.body)) {
+    res.status(400).json({ error: "invalid_request" });
+    return;
+  }
+  const issuer = Deno.env.get("TREX_PHYSIONET_ISSUER");
+  if (!issuer) {
+    res.status(503).json({ error: "physionet_disabled" });
+    return;
+  }
+  const client = await pool.connect();
+  let failed = false;
+  try {
+    const allowed = await checkPhysioNetAccess(client, req.body, issuer);
+    res.json({ has_access: allowed });
+  } catch {
+    failed = true;
+    res.status(502).json({ error: "physionet_unavailable" });
+  } finally {
+    client.release(failed);
   }
 });

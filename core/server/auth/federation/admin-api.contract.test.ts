@@ -838,3 +838,16 @@ contractTest("PUT /links is 500 server_error when the write fails", async (c) =>
   assertEquals(ok.status, 200);
   await ok.body?.cancel();
 });
+
+contractTest("PhysioNet decisions require the service role even for administrators", async (c) => {
+  const url = `${c.url}/physionet/dataset-access`;
+  const admin = await signAccessToken({ id: "ct-admin", email: "a@x.test", role: "admin" }, "sess");
+  for (const token of [null, admin]) {
+    const res = await call(url, "POST", {}, token);
+    assertEquals(res.status, 403);
+    assertEquals(await res.json(), { error: "forbidden" });
+  }
+  const invalid = await call(url, "POST", { userId: "x" }, c.serviceRole);
+  assertEquals(invalid.status, 400);
+  assertEquals(await invalid.json(), { error: "invalid_request" });
+});
