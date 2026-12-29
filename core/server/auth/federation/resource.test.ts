@@ -5,12 +5,25 @@ import {
   decryptWithDek,
   encryptWithDek,
 } from "../dek.ts";
-import { checkPhysioNetAccess, isDatasetRequest } from "./physionet.ts";
+import {
+  fetchResource,
+  isResourceRequest,
+  resourceConfig,
+} from "./resource.ts";
 
-const request = { userId: "user-1", slug: "demowave", version: "1.0" };
+const request = {
+  userId: "user-1",
+  providerId: "physionet",
+  query: "slug=demowave&version=1.0",
+};
 const origin = "https://physionet.org";
 
-async function fixture() {
+const config = {
+  issuer: origin,
+  endpoint: origin + "/oauth/dataset-access/",
+  tokenEndpoint: origin + "/oauth/token/",
+};
+async function fixture(providerId = request.providerId, issuer = origin) {
   _setDekForTests(crypto.getRandomValues(new Uint8Array(32)));
   const link = {
     accountId: "account",
@@ -28,11 +41,11 @@ async function fixture() {
   const client = {
     query(sql: string, args: string[] = []) {
       if (sql.includes("FOR UPDATE")) {
-        assertEquals(args, [request.userId, origin]);
+        assertEquals(args, [request.userId, issuer, providerId]);
         return Promise.resolve({ rows: links });
       }
       if (sql.includes("SELECT")) {
-        assertEquals(args, ["physionet", link.accountId]);
+        assertEquals(args, [providerId, link.accountId]);
         return Promise.resolve({ rows: [account] });
       }
       if (sql.includes("INSERT")) writes.push(args);
@@ -43,9 +56,11 @@ async function fixture() {
 }
 
 Deno.test("a service can ask for a dataset decision, never supply a destination", () => {
-  assertEquals(isDatasetRequest(request), true);
-  for (const slug of ["", null, "https://example.org", "a&version=b", 1]) {
-    assertEquals(isDatasetRequest({ ...request, slug }), false);
+  assertEquals(isResourceRequest(request), true);
+  for (
+    const providerId of ["", null, "https://example.org", "a&version=b", 1]
+  ) {
+    assertEquals(isResourceRequest({ ...request, providerId }), false);
   }
 });
 
@@ -53,10 +68,10 @@ Deno.test("PhysioNet denies a missing dataset and distinguishes outages from den
   const { client, links } = await fixture();
   try {
     for (const allowed of [true, false]) {
-      const result = await checkPhysioNetAccess(
+      const result = await fetchResource(
         client,
         request,
-        origin,
+        config,
         (url, opts) => {
           assertEquals(
             String(url),
@@ -68,22 +83,25 @@ Deno.test("PhysioNet denies a missing dataset and distinguishes outages from den
             "Bearer access",
           );
           return Promise.resolve(
-            Response.json({ has_access: allowed, private: "discard" }),
+            Response.json({ has_access: allowed }),
           );
         },
       );
-      assertEquals(result, allowed);
+      assertEquals(result, { status: 200, data: { has_access: allowed } });
     }
     const run = (response: Response) =>
-      checkPhysioNetAccess(
+      fetchResource(
         client,
         request,
-        origin,
+        config,
         () => Promise.resolve(response),
       );
-    assertEquals(await run(new Response(null, { status: 404 })), false);
+    assertEquals(await run(new Response(null, { status: 404 })), {
+      status: 404,
+      data: null,
+    });
     await assertRejects(() => run(new Response(null, { status: 503 })));
-    await assertRejects(() => run(Response.json({ has_access: "false" })));
+    await assertRejects(() => run(new Response("invalid")));
     links.push(links[0]);
     await assertRejects(
       () => run(Response.json({ has_access: true })),
@@ -105,10 +123,10 @@ Deno.test("401 rotates encrypted tokens once and preserves the upstream ID token
   const { client, writes } = await fixture();
   let calls = 0;
   try {
-    const result = await checkPhysioNetAccess(
+    const result = await fetchResource(
       client,
       request,
-      origin,
+      config,
       (url, opts) => {
         calls++;
         if (calls === 1) {
@@ -132,12 +150,64 @@ Deno.test("401 rotates encrypted tokens once and preserves the upstream ID token
         return Promise.resolve(Response.json({ has_access: true }));
       },
     );
-    assertEquals(result, true);
+    assertEquals(result, { status: 200, data: { has_access: true } });
     assertEquals(calls, 3);
     assertEquals(writes.length, 1);
     assertEquals(await decryptWithDek(writes[0][4]), "a2");
     assertEquals(await decryptWithDek(writes[0][5]), "r2");
     assertEquals(await decryptWithDek(writes[0][8]), "id");
+  } finally {
+    _resetDekCache();
+  }
+});
+
+Deno.test("resources require explicit, secure per-provider configuration", () => {
+  const raw = JSON.stringify({ example: config });
+  assertEquals(resourceConfig(raw, "example"), config);
+  for (const key of ["other", "constructor", "__proto__"]) {
+    assertEquals(resourceConfig(raw, key), undefined);
+  }
+  for (
+    const endpoint of [
+      "http://example.org",
+      "https://user@evil.invalid",
+      "invalid",
+    ]
+  ) {
+    assertEquals(
+      resourceConfig(
+        JSON.stringify({ example: { ...config, endpoint } }),
+        "example",
+      ),
+      undefined,
+    );
+  }
+  assertEquals(
+    isResourceRequest({ ...request, url: "https://example.org" }),
+    false,
+  );
+});
+
+Deno.test("Graph continuation query stays on the configured endpoint", async () => {
+  const issuer = "https://login.microsoftonline.com/tenant/v2.0";
+  const endpoint = "https://graph.microsoft.com/v1.0/me/memberOf";
+  const { client } = await fixture("entra", issuer);
+  try {
+    const query = "$skiptoken=a%2Bb%3D";
+    const result = await fetchResource(client, {
+      userId: request.userId,
+      providerId: "entra",
+      query,
+    }, {
+      issuer,
+      endpoint,
+      tokenEndpoint:
+        "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+    }, (url) => {
+      assertEquals(String(url), endpoint + "?" + query);
+      return Promise.resolve(Response.json({ value: [] }));
+    });
+    assertEquals(result, { status: 200, data: { value: [] } });
   } finally {
     _resetDekCache();
   }

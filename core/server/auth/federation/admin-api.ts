@@ -6,7 +6,7 @@ import { pool } from "../../db.ts";
 import { adminLimiter } from "../../middleware/rate-limit.ts";
 import { requireAdmin } from "../require-admin.ts";
 import { isServiceRoleBearer } from "../../middleware/service-role-skip.ts";
-import { checkPhysioNetAccess, isDatasetRequest } from "./physionet.ts";
+import { fetchResource, isResourceRequest, resourceConfig } from "./resource.ts";
 import { parseLinkRequest, parseProviderUpsert } from "./admin-policy.ts";
 import { linkIdentity, setProviderEnabled, upsertProvider } from "./admin-store.ts";
 
@@ -92,31 +92,29 @@ federationAdminRouter.put("/links", adminLimiter, express.json(), async (req, re
   }
 });
 
-// POST /trex/admin/federation/physionet/dataset-access. Only the D2E
-// backend needs this decision. Never return upstream tokens or error bodies.
-federationAdminRouter.post("/physionet/dataset-access", adminLimiter, express.json(), async (req, res) => {
+// POST /trex/admin/federation/resource. Restricted to backend services.
+federationAdminRouter.post("/resource", adminLimiter, express.json(), async (req, res) => {
   res.set("Cache-Control", "no-store");
   if (!(await isServiceRoleBearer(req.headers.authorization))) {
     res.status(403).json({ error: "forbidden" });
     return;
   }
-  if (!isDatasetRequest(req.body)) {
+  if (!isResourceRequest(req.body)) {
     res.status(400).json({ error: "invalid_request" });
     return;
   }
-  const issuer = Deno.env.get("TREX_PHYSIONET_ISSUER");
-  if (!issuer) {
-    res.status(503).json({ error: "physionet_disabled" });
+  const config = resourceConfig(Deno.env.get("TREX_FEDERATION_RESOURCES"), req.body.providerId);
+  if (!config) {
+    res.status(503).json({ error: "resource_disabled" });
     return;
   }
   const client = await pool.connect();
   let failed = false;
   try {
-    const allowed = await checkPhysioNetAccess(client, req.body, issuer);
-    res.json({ has_access: allowed });
+    res.json(await fetchResource(client, req.body, config));
   } catch {
     failed = true;
-    res.status(502).json({ error: "physionet_unavailable" });
+    res.status(502).json({ error: "resource_unavailable" });
   } finally {
     client.release(failed);
   }

@@ -7,39 +7,62 @@ interface Client {
   ): Promise<{ rows: Record<string, string>[] }>;
 }
 
-export interface DatasetRequest {
+export interface ResourceRequest {
   userId: string;
-  slug: string;
-  version: string;
+  providerId: string;
+  query: string;
 }
 
-export function isDatasetRequest(value: unknown): value is DatasetRequest {
+export function isResourceRequest(value: unknown): value is ResourceRequest {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
-  return [v.userId, v.slug, v.version].every((s) =>
-    typeof s === "string" && s.length <= 255 && /^[A-Za-z0-9._-]+$/.test(s)
-  );
+  return Object.keys(v).length === 3 &&
+    [v.userId, v.providerId].every((s) =>
+      typeof s === "string" && s.length <= 255 && /^[A-Za-z0-9._-]+$/.test(s)
+    ) && typeof v.query === "string" && v.query.length <= 16384;
 }
 
-// Only the configured PhysioNet server ever receives upstream credentials.
-// The caller supplies dataset identifiers, never URLs, tokens or provider IDs.
-export async function checkPhysioNetAccess(
-  client: Client,
-  request: DatasetRequest,
-  issuer: string,
-  send: typeof fetch = fetch,
-): Promise<boolean> {
-  const origin = new URL(issuer);
-  if (
-    origin.origin !== issuer ||
-    (origin.protocol !== "https:" &&
-      issuer !== "http://host.docker.internal:8000")
-  ) {
-    throw new Error("Invalid PhysioNet origin");
+interface Resource {
+  issuer: string;
+  endpoint: string;
+  tokenEndpoint: string;
+}
+
+export function resourceConfig(
+  raw: string | undefined,
+  provider: string,
+): Resource | undefined {
+  if (!raw) return;
+  try {
+    const resources = JSON.parse(raw);
+    if (!Object.hasOwn(resources, provider)) return;
+    const { issuer, endpoint, tokenEndpoint } = resources[provider];
+    for (const value of [issuer, endpoint, tokenEndpoint]) {
+      if (typeof value !== "string") return;
+      const url = new URL(value);
+      if (
+        url.username || url.password || url.hash || url.search ||
+        (url.protocol !== "https:" &&
+          url.origin !== "http://host.docker.internal:8000")
+      ) return;
+    }
+    return { issuer, endpoint, tokenEndpoint };
+  } catch {
+    return;
   }
-  const url = new URL("/oauth/dataset-access/", issuer);
-  url.searchParams.set("slug", request.slug);
-  url.searchParams.set("version", request.version);
+}
+
+// Only deployment configuration selects the destination. The caller may
+// supply query parameters for pagination, never a path or authorization.
+export async function fetchResource(
+  client: Client,
+  request: ResourceRequest,
+  config: Resource,
+  send: typeof fetch = fetch,
+) {
+  const { issuer, endpoint, tokenEndpoint } = config;
+  const url = new URL(endpoint);
+  url.search = request.query;
   const signal = AbortSignal.timeout(8000);
   const check = async (token: string) => {
     const response = await send(url, {
@@ -50,18 +73,14 @@ export async function checkPhysioNetAccess(
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 401) return null;
-      if (response.status === 404) return false;
-      throw new Error("PhysioNet unavailable");
+      if (response.status === 404) return { status: 404, data: null };
+      throw new Error("Provider unavailable");
     }
-    const data = await response.json();
-    if (typeof data?.has_access !== "boolean") {
-      throw new Error("Invalid PhysioNet decision");
-    }
-    return data.has_access;
+    return { status: 200, data: await response.json() };
   };
 
   // Serialize refreshes against each other and new sign-ins. Never discard a
-  // rotated refresh token because the subsequent dataset request failed.
+  // rotated refresh token because the subsequent resource request failed.
   let accessToken: string;
   await client.query("BEGIN");
   try {
@@ -69,15 +88,19 @@ export async function checkPhysioNetAccess(
     const { rows } = await client.query(
       `SELECT a."accountId", p."clientId", p."clientSecret"
        FROM trexdb.account a JOIN trexdb.sso_provider p ON p.id = a."providerId"
-       WHERE a."userId" = $1 AND p.id = 'physionet' AND p.enabled AND p.issuer = $2
+       WHERE a."userId" = $1 AND p.id = $3 AND p.enabled AND p.issuer = $2
        ORDER BY a."updatedAt" DESC NULLS LAST LIMIT 2 FOR UPDATE OF a`,
-      [request.userId, issuer],
+      [request.userId, issuer, request.providerId],
     );
     if (rows.length !== 1) {
-      throw new Error("Missing or ambiguous PhysioNet identity");
+      throw new Error("Missing or ambiguous Provider identity");
     }
     const { accountId, clientId, clientSecret } = rows[0];
-    const tokens = await readAccountTokens(client, "physionet", accountId);
+    const tokens = await readAccountTokens(
+      client,
+      request.providerId,
+      accountId,
+    );
     if (!tokens || tokens.userId !== request.userId) {
       throw new Error("Identity mismatch");
     }
@@ -92,8 +115,8 @@ export async function checkPhysioNetAccess(
         return decision;
       }
     }
-    if (!tokens.refreshToken) throw new Error("PhysioNet sign-in required");
-    const response = await send(issuer + "/oauth/token/", {
+    if (!tokens.refreshToken) throw new Error("Provider sign-in required");
+    const response = await send(tokenEndpoint, {
       method: "POST",
       redirect: "error",
       signal,
@@ -106,7 +129,7 @@ export async function checkPhysioNetAccess(
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error("PhysioNet refresh failed");
+      throw new Error("Provider refresh failed");
     }
     const data = await response.json();
     if (typeof data?.access_token !== "string" || !data.access_token) {
@@ -114,7 +137,7 @@ export async function checkPhysioNetAccess(
     }
     accessToken = data.access_token;
     await upsertAccount(client, {
-      providerId: "physionet",
+      providerId: request.providerId,
       accountId,
       userId: request.userId,
       accessToken,
@@ -132,7 +155,7 @@ export async function checkPhysioNetAccess(
   }
   const decision = await check(accessToken);
   if (decision === null) {
-    throw new Error("PhysioNet rejected refreshed credentials");
+    throw new Error("Provider rejected refreshed credentials");
   }
   return decision;
 }
