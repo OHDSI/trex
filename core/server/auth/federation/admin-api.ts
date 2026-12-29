@@ -5,6 +5,8 @@ import express, { Router } from "express";
 import { pool } from "../../db.ts";
 import { adminLimiter } from "../../middleware/rate-limit.ts";
 import { requireAdmin } from "../require-admin.ts";
+import { isServiceRoleBearer } from "../../middleware/service-role-skip.ts";
+import { fetchResource, isResourceRequest, resourceConfig } from "./resource.ts";
 import { parseLinkRequest, parseProviderUpsert } from "./admin-policy.ts";
 import { linkIdentity, setProviderEnabled, upsertProvider } from "./admin-store.ts";
 
@@ -87,5 +89,33 @@ federationAdminRouter.put("/links", adminLimiter, express.json(), async (req, re
     res.status(500).json({ error: "server_error" });
   } finally {
     client.release(queryErr);
+  }
+});
+
+// POST /trex/admin/federation/resource. Restricted to backend services.
+federationAdminRouter.post("/resource", adminLimiter, express.json(), async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!(await isServiceRoleBearer(req.headers.authorization))) {
+    res.status(403).json({ error: "forbidden" });
+    return;
+  }
+  if (!isResourceRequest(req.body)) {
+    res.status(400).json({ error: "invalid_request" });
+    return;
+  }
+  const config = resourceConfig(Deno.env.get("TREX_FEDERATION_RESOURCES"), req.body.providerId);
+  if (!config) {
+    res.status(503).json({ error: "resource_disabled" });
+    return;
+  }
+  const client = await pool.connect();
+  let failed = false;
+  try {
+    res.json(await fetchResource(client, req.body, config));
+  } catch {
+    failed = true;
+    res.status(502).json({ error: "resource_unavailable" });
+  } finally {
+    client.release(failed);
   }
 });
