@@ -1,9 +1,21 @@
 // The password core/schema/V1 gives the role.
 const BUILT_IN_PASSWORD = "authenticator_pass";
 
-/** TREX_AUTHENTICATOR_PASSWORD, or undefined when unset or empty: the role then keeps V1's password. */
+// Set at boot by resolveAuthenticatorPassword when TREX_AUTHENTICATOR_PASSWORD is unset.
+let resolvedPassword: string | undefined;
+
+/**
+ * The password the role gets in place of V1's, which is public: an unset or
+ * empty TREX_AUTHENTICATOR_PASSWORD falls back to the one trex derived at boot.
+ * Undefined when there is neither, and the role keeps V1's password.
+ */
 export function authenticatorPassword(): string | undefined {
-  return Deno.env.get("TREX_AUTHENTICATOR_PASSWORD") || undefined;
+  return Deno.env.get("TREX_AUTHENTICATOR_PASSWORD") || resolvedPassword;
+}
+
+/** Record the password trex derived for itself; undefined clears it. */
+export function setResolvedAuthenticatorPassword(password: string | undefined): void {
+  resolvedPassword = password || undefined;
 }
 
 /**

@@ -83,8 +83,8 @@ plugin loaders.
 | `DB_TLS_CA_PATH` | — | PEM CA bundle for Postgres TLS (sets `ssl.ca`). |
 | `DB_TLS_INSECURE` | `false` | When `true`, sets `rejectUnauthorized: false` on the Postgres TLS connection. |
 | `PG_SCHEMA` | `trexdb` | Comma-separated list of schemas exposed via PostGraphile. |
-| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role with `TREX_AUTHENTICATOR_PASSWORD`; set it when GraphQL connects elsewhere. |
-| `TREX_AUTHENTICATOR_PASSWORD` | — | On first configuration set the Postgres authenticator password. GraphQL and REST use this value for default authenticator URLs. Keep this password and its version together through restarts and rollback. |
+| `GRAPHQL_DATABASE_URL` | derived | Connection string PostGraphile uses. By default `DATABASE_URL` rewritten to the `authenticator` role with its password (`TREX_AUTHENTICATOR_PASSWORD` or the derived one); set it when GraphQL connects elsewhere. |
+| `TREX_AUTHENTICATOR_PASSWORD` | derived | Password of the Postgres `authenticator` role, which GraphQL and REST connect as. Unset, trex derives one from `TREX_ROOT_KEY` and gives it to the role, so no installation keeps the built-in `authenticator_pass`; if the `DATABASE_URL` user may not change the role (it needs `GRANT authenticator TO <user> WITH ADMIN OPTION`), the role keeps the built-in password and trex logs a warning. Set it to choose the password yourself, and keep it and `TREX_AUTHENTICATOR_VERSION` together through restarts and rollback. Once set, it cannot simply be removed again: the role keeps that password. |
 | `TREX_AUTHENTICATOR_VERSION` | 1 | Increment this positive integer only for an intentional change. Drain old connections first, deploy the new password and version to all replicas, then confirm both GraphQL and REST connect. Older generations fail startup. For a rollback use the latest credentials. |
 | `ENABLE_GRAPHIQL` | `false` | Enables `${BASE_PATH}/graphiql`. |
 | `FUNCTIONS_DIR` | `./functions` | Directory scanned for built-in edge functions. |

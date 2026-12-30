@@ -137,7 +137,7 @@ Precedence, lowest to highest: built-in defaults, `PGRST_*` env vars,
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PGRST_DB_URI` | (required) | Postgres connection string. With `TREX_AUTHENTICATOR_PASSWORD` set, the server replaces the built-in `authenticator` password in it. |
+| `PGRST_DB_URI` | (required) | Postgres connection string. The server replaces the built-in `authenticator` password in it with the role's actual one (`TREX_AUTHENTICATOR_PASSWORD`, or the password derived from `TREX_ROOT_KEY`). |
 | `PGRST_DB_SCHEMAS` | `public` | Comma-separated exposed schemas; the first is the default. |
 | `PGRST_DB_ANON_ROLE` | `anon` | Role for unauthenticated requests. |
 | `PGRST_JWT_SECRET` | — | JWT secret / JWK / JWKS for verification. |
