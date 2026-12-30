@@ -73,19 +73,25 @@ export async function applyAuthenticatorPassword(
     await client.query("BEGIN");
     // Nodes booting together would otherwise fail with "tuple concurrently updated".
     await client.query("SELECT pg_advisory_xact_lock(hashtext('trex.authenticator_password'))");
-    // Store only a monotonic generation on the role itself. The marker and
-    // password commit together. A replica with old configuration cannot undo it.
+    // Store only a monotonic generation on the role itself, in its comment: the
+    // marker and password commit together, and a replica with old configuration
+    // cannot undo it. A comment needs no more than the password change does;
+    // a role setting (ALTER ROLE ... SET) needs a superuser, which managed
+    // Postgres such as Azure does not give. Installations that stored the
+    // version as that setting keep it as a floor.
     const { rows } = await client.query(`
-      SELECT split_part(setting, '=', 2) AS version
-        FROM pg_roles CROSS JOIN LATERAL unnest(rolconfig) AS setting
-       WHERE rolname = 'authenticator' AND split_part(setting, '=', 1) = 'trex.authenticator_version'
+      SELECT shobj_description(r.oid, 'pg_authid') AS comment,
+             (SELECT split_part(setting, '=', 2) FROM unnest(r.rolconfig) AS setting
+               WHERE split_part(setting, '=', 1) = 'trex.authenticator_version') AS setting
+        FROM pg_roles r WHERE r.rolname = 'authenticator'
     `);
-    const previous = Number(rows[0]?.version ?? 0);
+    const fromComment = /^trex\.authenticator_version=(\d+)$/.exec(rows[0]?.comment ?? "")?.[1];
+    const previous = Math.max(Number(fromComment ?? 0), Number(rows[0]?.setting ?? 0));
     if (!Number.isSafeInteger(previous) || version < previous) throw new Error("Stale authenticator version");
     if (version > previous) {
       // ALTER ROLE takes no bind parameters.
       await client.query(`ALTER ROLE authenticator PASSWORD ${client.escapeLiteral(password)}`);
-      await client.query(`ALTER ROLE authenticator SET trex.authenticator_version = '${version}'`);
+      await client.query(`COMMENT ON ROLE authenticator IS 'trex.authenticator_version=${version}'`);
     } else {
       // Reject a changed password supplied without a version bump.
       const connectionString = toAuthenticatorUrl(Deno.env.get("DATABASE_URL")!, password);
@@ -99,10 +105,12 @@ export async function applyAuthenticatorPassword(
     await client.query("COMMIT");
     failed = false;
   } catch (err) {
-    const { code } = err as { code?: string };
+    const { code, message } = err as { code?: string; message?: string };
+    // Postgres's own message says which statement was refused; it never holds the password.
     throw new Error(
-      `could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role (${code ?? "verify version and configuration"})` +
-        (code === "42501"
+      `could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role (${code ?? "verify version and configuration"}` +
+        `${message ? `: ${message}` : ""})` +
+        (code === "42501" && /alter role|comment|role "?authenticator/i.test(message ?? "")
           ? ". The DATABASE_URL user needs the ADMIN option on that role (GRANT authenticator TO <user> " +
             "WITH ADMIN OPTION); or leave TREX_AUTHENTICATOR_PASSWORD unset to keep the role as it is."
           : !Deno.env.get("TREX_AUTHENTICATOR_PASSWORD")

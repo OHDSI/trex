@@ -21,6 +21,7 @@ function dbTest(name: string, fn: (pool: pg.Pool) => Promise<void>) {
       } finally {
         setResolvedAuthenticatorPassword(undefined);
         await pool.query("ALTER ROLE authenticator RESET trex.authenticator_version");
+        await pool.query("COMMENT ON ROLE authenticator IS NULL");
         await pool.query("ALTER ROLE authenticator PASSWORD 'authenticator_pass'");
         await pool.end();
       }
@@ -75,11 +76,14 @@ dbTest("a database user that may not alter the role gets a clear error", async (
   const plain = new pg.Pool({ connectionString: url.href });
   try {
     const before = await verifier(pool);
-    await assertRejects(
+    const err = await assertRejects(
       () => applyAuthenticatorPassword(plain, "configured"),
       Error,
       "could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role",
     );
+    // Postgres's own reason, and the hint that applies to it.
+    assert(err.message.includes("permission denied"), err.message);
+    assert(err.message.includes("WITH ADMIN OPTION"), err.message);
     assertEquals(await verifier(pool), before);
   } finally {
     await plain.end();
@@ -173,5 +177,66 @@ dbTest("a database user that may not alter the role keeps the built-in password 
     console.warn = warn;
     await plain.end();
     await pool.query(`DROP ROLE ${role}`);
+  }
+});
+
+/** Run fn with a pool for a fresh role of these attributes, as managed Postgres gives its admin. */
+async function withRole(pool: pg.Pool, attributes: string, setup: (role: string) => Promise<void>, fn: (p: pg.Pool) => Promise<void>) {
+  const role = `managed_${crypto.randomUUID().slice(0, 8)}`;
+  await pool.query(`CREATE ROLE ${role} LOGIN ${attributes} PASSWORD 'managed'`);
+  const url = new URL(DATABASE_URL!);
+  url.username = role;
+  url.password = "managed";
+  const managed = new pg.Pool({ connectionString: url.href });
+  try {
+    await setup(role);
+    await fn(managed);
+  } finally {
+    await managed.end();
+    await pool.query(`DROP ROLE ${role}`);
+  }
+}
+
+dbTest("an admin without superuser, as on Azure, can set and rotate the password", async (pool) => {
+  await withRole(pool, "CREATEROLE", (role) => pool.query(`GRANT authenticator TO ${role} WITH ADMIN OPTION`).then(() => {}), async (managed) => {
+    const key = "TREX_AUTHENTICATOR_VERSION";
+    const previous = Deno.env.get(key);
+    try {
+      Deno.env.set(key, "1");
+      await applyAuthenticatorPassword(managed, "initial");
+      assertEquals(await login("initial"), null);
+      Deno.env.set(key, "2");
+      await applyAuthenticatorPassword(managed, "changed");
+      assertEquals(await login("changed"), null);
+      Deno.env.set(key, "1");
+      await assertRejects(() => applyAuthenticatorPassword(managed, "initial"));
+      // The version lives in the role's comment, not in a role setting.
+      const { rows } = await pool.query(
+        "SELECT shobj_description(oid, 'pg_authid') AS comment, rolconfig FROM pg_roles WHERE rolname = 'authenticator'",
+      );
+      assertEquals([rows[0].comment, rows[0].rolconfig], ["trex.authenticator_version=2", null]);
+    } finally {
+      if (previous === undefined) Deno.env.delete(key);
+      else Deno.env.set(key, previous);
+    }
+  });
+});
+
+dbTest("a version stored as a role setting by an earlier trex still counts", async (pool) => {
+  const key = "TREX_AUTHENTICATOR_VERSION";
+  const previous = Deno.env.get(key);
+  try {
+    await pool.query("ALTER ROLE authenticator PASSWORD 'second'");
+    await pool.query("ALTER ROLE authenticator SET trex.authenticator_version = '2'");
+    Deno.env.set(key, "1");
+    await assertRejects(() => applyAuthenticatorPassword(pool, "first"), Error, "Stale authenticator version");
+    Deno.env.set(key, "2");
+    await applyAuthenticatorPassword(pool, "second");
+    Deno.env.set(key, "3");
+    await applyAuthenticatorPassword(pool, "third");
+    assertEquals(await login("third"), null);
+  } finally {
+    if (previous === undefined) Deno.env.delete(key);
+    else Deno.env.set(key, previous);
   }
 });
