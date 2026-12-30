@@ -1,7 +1,8 @@
-import { assertEquals, assertRejects } from "jsr:@std/assert";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import pg from "pg";
-import { applyAuthenticatorPassword } from "./authenticator-role.ts";
-import { toAuthenticatorUrl } from "../lib/db-url.ts";
+import { applyAuthenticatorPassword, resolveAuthenticatorPassword } from "./authenticator-role.ts";
+import { authenticatorPassword, setResolvedAuthenticatorPassword, toAuthenticatorUrl } from "../lib/db-url.ts";
+import { _resetRootKeyCache } from "./keys.ts";
 
 // Roles belong to the whole server, so the password is restored after each test.
 const DATABASE_URL = Deno.env.get("DATABASE_URL");
@@ -18,6 +19,7 @@ function dbTest(name: string, fn: (pool: pg.Pool) => Promise<void>) {
       try {
         await fn(pool);
       } finally {
+        setResolvedAuthenticatorPassword(undefined);
         await pool.query("ALTER ROLE authenticator RESET trex.authenticator_version");
         await pool.query("ALTER ROLE authenticator PASSWORD 'authenticator_pass'");
         await pool.end();
@@ -104,5 +106,72 @@ dbTest("rotation survives restarts and rejects stale replicas", async (pool) => 
   } finally {
     if (previous === undefined) Deno.env.delete(key);
     else Deno.env.set(key, previous);
+  }
+});
+
+/** Run with these variables set (undefined deletes one), restoring them afterwards. */
+async function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>) {
+  const before = Object.fromEntries(Object.keys(vars).map((k) => [k, Deno.env.get(k)]));
+  const apply = (v: Record<string, string | undefined>) => {
+    for (const [k, value] of Object.entries(v)) value === undefined ? Deno.env.delete(k) : Deno.env.set(k, value);
+    _resetRootKeyCache();
+  };
+  apply(vars);
+  try {
+    await fn();
+  } finally {
+    apply(before);
+  }
+}
+
+const ROOT_KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+const UNCONFIGURED = { TREX_AUTHENTICATOR_PASSWORD: undefined, TREX_AUTHENTICATOR_VERSION: undefined };
+
+dbTest("without a configured password the role gets one derived from the root key", async (pool) => {
+  await withEnv({ ...UNCONFIGURED, TREX_ROOT_KEY: ROOT_KEY }, async () => {
+    await resolveAuthenticatorPassword(pool);
+    const derived = authenticatorPassword();
+    assert(/^[0-9a-f]{64}$/.test(derived ?? ""), `unexpected derived password: ${derived}`);
+    await applyAuthenticatorPassword(pool);
+    assertEquals(await login(derived!), null);
+    assertEquals(await login(BUILT_IN), "28P01");
+    // Every node and every restart derives the same password.
+    await resolveAuthenticatorPassword(pool);
+    assertEquals(authenticatorPassword(), derived);
+    await applyAuthenticatorPassword(pool);
+    assertEquals(await login(derived!), null);
+  });
+});
+
+dbTest("a configured password is used instead of the derived one", async (pool) => {
+  await withEnv({ TREX_AUTHENTICATOR_PASSWORD: "configured", TREX_AUTHENTICATOR_VERSION: undefined, TREX_ROOT_KEY: ROOT_KEY }, async () => {
+    await resolveAuthenticatorPassword(pool);
+    assertEquals(authenticatorPassword(), "configured");
+  });
+});
+
+dbTest("a database user that may not alter the role keeps the built-in password instead of failing", async (pool) => {
+  const role = `plain_${crypto.randomUUID().slice(0, 8)}`;
+  await pool.query(`CREATE ROLE ${role} LOGIN PASSWORD 'plain'`);
+  const url = new URL(DATABASE_URL!);
+  url.username = role;
+  url.password = "plain";
+  const plain = new pg.Pool({ connectionString: url.href });
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => warnings.push(args.join(" "));
+  try {
+    await withEnv({ ...UNCONFIGURED, TREX_ROOT_KEY: ROOT_KEY }, async () => {
+      const before = await verifier(pool);
+      await resolveAuthenticatorPassword(plain);
+      assertEquals(authenticatorPassword(), undefined);
+      await applyAuthenticatorPassword(plain);
+      assertEquals(await verifier(pool), before);
+      assert(warnings.some((w) => w.includes("keeps its built-in password")), warnings.join("\n"));
+    });
+  } finally {
+    console.warn = warn;
+    await plain.end();
+    await pool.query(`DROP ROLE ${role}`);
   }
 });

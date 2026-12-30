@@ -20,7 +20,7 @@ import {
 } from "./auth/sb-keys.ts";
 import { verifyAccessToken } from "./auth/jwt.ts";
 import { initDek } from "./auth/dek.ts";
-import { applyAuthenticatorPassword } from "./auth/authenticator-role.ts";
+import { applyAuthenticatorPassword, resolveAuthenticatorPassword } from "./auth/authenticator-role.ts";
 import { getJwtSecret } from "./auth/jwt.ts";
 import { createPostGraphile } from "./postgraphile.ts";
 import { canonicalRequest, isStudioApiPath, requireAdmin } from "./middleware/canonical-url.ts";
@@ -605,6 +605,9 @@ if (D2E_COMPAT) {
   const readyPort = parseReadyPort(Deno.env.get("D2E_BOOTSTRAP_READY_PORT"));
   if (readyPort !== null) startBootstrapReadySignal(readyPort);
 }
+
+// Before the plugins register: they capture the authenticator URL (PGRST_DB_URI) then.
+await resolveAuthenticatorPassword(pool);
 
 try {
 // The studio SPA is served entirely by the Studio Node sidecar via the

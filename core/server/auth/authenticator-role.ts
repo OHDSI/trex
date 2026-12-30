@@ -1,9 +1,60 @@
 import { Client, type Pool } from "pg";
 import { poolSsl } from "../lib/db-ssl.ts";
-import { toAuthenticatorUrl, authenticatorPassword } from "../lib/db-url.ts";
+import { toAuthenticatorUrl, authenticatorPassword, setResolvedAuthenticatorPassword } from "../lib/db-url.ts";
+import { deriveSubkey, LABELS } from "./keys.ts";
 
 /**
- * Give the `authenticator` role the configured password. No-op without one.
+ * Whether the DATABASE_URL user may set the role's password: a superuser, or
+ * CREATEROLE plus, from PostgreSQL 16, the ADMIN option on the role. Before
+ * V1 has created the role, CREATEROLE is enough: its creator holds that option.
+ */
+const CAN_ALTER_AUTHENTICATOR = `
+  SELECT r.rolsuper OR (r.rolcreaterole AND (
+           current_setting('server_version_num')::int < 160000
+           OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticator')
+           OR pg_has_role(current_user, 'authenticator', 'MEMBER WITH ADMIN OPTION')
+         )) AS can_alter
+    FROM pg_roles r WHERE r.rolname = current_user`;
+
+/**
+ * Settle the password before anything builds an authenticator URL: plugins
+ * capture theirs (PGRST_DB_URI) when they register. A configured
+ * TREX_AUTHENTICATOR_PASSWORD is used as is. Without one, trex derives a
+ * per-installation password from TREX_ROOT_KEY, so no installation keeps V1's
+ * public one, unless the DATABASE_URL user may not change it: the role then
+ * keeps V1's password, with a warning instead of a failed boot.
+ */
+export async function resolveAuthenticatorPassword(
+  pool: Pool,
+  options: { attempts?: number; delayMs?: number } = {},
+): Promise<void> {
+  setResolvedAuthenticatorPassword(undefined);
+  if (Deno.env.get("TREX_AUTHENTICATOR_PASSWORD")) return;
+  const { attempts = 30, delayMs = 2000 } = options;
+  let canAlter: boolean | undefined;
+  // Postgres may still be starting next to trex.
+  for (let attempt = 1; canAlter === undefined; attempt++) {
+    try {
+      canAlter = (await pool.query(CAN_ALTER_AUTHENTICATOR)).rows[0]?.can_alter === true;
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  if (!canAlter) {
+    console.warn(
+      "[boot] the authenticator role keeps its built-in password: the DATABASE_URL user may not change it. " +
+        "Grant it the ADMIN option (GRANT authenticator TO <user> WITH ADMIN OPTION) or set TREX_AUTHENTICATOR_PASSWORD.",
+    );
+    return;
+  }
+  // Same value as derive-secrets.ts writes for TREX_DERIVE_AUTHENTICATOR_PASSWORD.
+  const bytes = await deriveSubkey(LABELS.authenticatorPassword);
+  setResolvedAuthenticatorPassword(Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""));
+}
+
+/**
+ * Give the `authenticator` role the configured or derived password. No-op without one.
  * Call after the core migrations, since V1 creates the role and sets its
  * password, and before anything connects as it.
  */
@@ -53,7 +104,9 @@ export async function applyAuthenticatorPassword(
       `could not apply TREX_AUTHENTICATOR_PASSWORD to the authenticator role (${code ?? "verify version and configuration"})` +
         (code === "42501"
           ? ". The DATABASE_URL user needs the ADMIN option on that role (GRANT authenticator TO <user> " +
-            "WITH ADMIN OPTION); or set TREX_AUTHENTICATOR_PASSWORD to an empty value to keep the role as it is."
+            "WITH ADMIN OPTION); or leave TREX_AUTHENTICATOR_PASSWORD unset to keep the role as it is."
+          : !Deno.env.get("TREX_AUTHENTICATOR_PASSWORD")
+          ? ". If TREX_AUTHENTICATOR_PASSWORD was set before, set it again with its version."
           : ""),
     );
   } finally {

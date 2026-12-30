@@ -1,5 +1,5 @@
 import { assertEquals } from "jsr:@std/assert";
-import { toAuthenticatorUrl, withAuthenticatorPassword } from "./db-url.ts";
+import { setResolvedAuthenticatorPassword, toAuthenticatorUrl, withAuthenticatorPassword } from "./db-url.ts";
 
 Deno.test("toAuthenticatorUrl swaps user and password to authenticator", () => {
   assertEquals(
@@ -75,5 +75,23 @@ Deno.test("an unset or empty TREX_AUTHENTICATOR_PASSWORD changes no URL", () => 
       assertEquals(withAuthenticatorPassword(builtIn), builtIn);
       assertEquals(toAuthenticatorUrl("postgres://postgres:secret@db:5432/x"), builtIn);
     });
+  }
+});
+
+Deno.test("without TREX_AUTHENTICATOR_PASSWORD the password trex derived is used, and a configured one wins", () => {
+  setResolvedAuthenticatorPassword("derived");
+  try {
+    withPasswordEnv(undefined, () => {
+      assertEquals(
+        withAuthenticatorPassword("postgres://authenticator:authenticator_pass@db:5432/x"),
+        "postgres://authenticator:derived@db:5432/x",
+      );
+      assertEquals(toAuthenticatorUrl("postgres://postgres:secret@db:5432/x"), "postgres://authenticator:derived@db:5432/x");
+    });
+    withPasswordEnv("configured", () => {
+      assertEquals(toAuthenticatorUrl("postgres://postgres:secret@db:5432/x"), "postgres://authenticator:configured@db:5432/x");
+    });
+  } finally {
+    setResolvedAuthenticatorPassword(undefined);
   }
 });
